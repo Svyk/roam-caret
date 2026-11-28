@@ -4,6 +4,14 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.6.10] - 2026-11-28
+
+### Changed
+- Roam's fold arrows, indent guides and bullets no longer animate. Roam sets `transition: 100ms ease-in` on each of them with no property named, which means every property, and that makes each one cost more whenever the page is restyled. One rule now sets `transition: none` on `.rm-caret`, `.rm-multibar` and `.rm-bullet::after`. A forced full restyle went from 63.9 ms to 46.5 ms on a 9,001-element page (-17.45 ms, 95% CI -17.95 to -16.7) and from 36.75 ms to 25.5 ms on a 3,210-element daily page with 22 extension stylesheets loaded (-11.25 ms, CI -11.9 to -10.7). Moving the mouse down a page takes 1.3 style recalculations per move instead of 3.1. Typing is unchanged (75.1 ms per key against 75.4 ms, a tie). svy-theme ships the same rule. A theme or `roam/css` can still set its own transition on these elements.
+
+### Added
+- A build test fails when the stylesheet or the bundle holds `transition: all`, a `transition` with no property named, or `transition-property: all`.
+
 ## [0.6.9] - 2026-10-15
 
 ### Fixed

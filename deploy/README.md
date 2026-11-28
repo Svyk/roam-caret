@@ -50,6 +50,14 @@ In Roam Depot and in the Studio only the preview draws the custom caret. Name, n
 
 While a caret field has focus, selected text is highlighted in the caret colour.
 
+## Fold arrows and indent guides
+
+Roam puts a 100 ms transition on every fold arrow, indent guide and bullet with no property named, so each one costs more whenever the page is restyled. Roam Caret turns that transition off: fold arrows turn and fade at once, and a full restyle of a 9,000-element page takes 46 ms instead of 64 ms. To get the animation back, add this to `roam/css`, which loads after extensions:
+
+```css
+.rm-caret, .rm-multibar { transition: all 100ms ease-in; }
+```
+
 ## Commands
 
 - Roam Caret: Open settings

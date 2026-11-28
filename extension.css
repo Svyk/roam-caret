@@ -93,3 +93,14 @@ body.cs-active .svy-caret-overlay-ui {
 /* Text selected in the focused caret field uses the caret colour. The class
    and both properties sit on that one field while it has focus. */
 .cs-sel::selection { background: var(--cs-selection); color: var(--cs-selection-text); }
+
+/* Roam core sets `transition: 100ms ease-in` on every fold arrow and indent
+   guide, and 300ms on the bullet's ::after. No property is named, so it is
+   `all`, and each of those elements costs more on every style recalc. Same
+   rule as svy-theme, at the lowest specificity that beats Roam core, so a
+   theme or roam/css can still set its own transition. */
+.rm-caret,
+.rm-multibar,
+.rm-bullet::after {
+  transition: none;
+}
