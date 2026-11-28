@@ -15,6 +15,10 @@ export const EXTENSION_TOOLS_KEY = "roam-caret";
 
 const MAX_STYLE_NAME = 48;
 
+// In DEFAULTS, but no caret code reads them. A test fails if that stops being true.
+const INERT_KEYS = new Set(["overlayFlicker", "idleDrift"]);
+export const TOOL_LOOK_KEYS = Object.freeze(LOOK_KEYS.filter((key) => !INERT_KEYS.has(key)));
+
 const GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow, showChar and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
 
 export const LOOK_DESCRIPTIONS = Object.freeze({
@@ -89,14 +93,12 @@ export const LOOK_DESCRIPTIONS = Object.freeze({
   overlayDarkness: "Torch darkness outside the light.",
   overlayIntensity: "Torch warmth.",
   overlayColor: "Torch light colour. Hex.",
-  overlayFlicker: "Torch flicker.",
   overlayBlinkSync: "Torch light breathes with the caret's blink.",
   overlayBlinkDepth: "Torch blink depth.",
   overlaySpeed: "Torch follow speed.",
   idleFadeEnabled: "Dim the caret after typing stops.",
   idleFadeDelayMs: "Idle fade delay in ms.",
   idleFadeTo: "Idle fade: opacity to fade to.",
-  idleDrift: "Idle drift.",
   selectionColorEnabled: "Switch caret colour while text is selected.",
   selectionColorDark: "Selection caret colour for dark Roam. Hex.",
   selectionColorLight: "Selection caret colour for light Roam. Hex.",
@@ -131,7 +133,6 @@ const NEEDS = {
   comboGlow: [(s) => s.comboEnabled === true, "comboEnabled is on"],
   comboShower: [(s) => s.comboEnabled === true, "comboEnabled is on"],
   overlayBlinkSync: [(s) => s.torchEffect === true, "torchEffect is on"],
-  overlayFlicker: [(s) => s.torchEffect === true, "torchEffect is on"],
   smoothStopBlinking: [(s) => s.smoothEnabled === true, "smoothEnabled is on"],
   smoothAdaptive: [(s) => s.smoothEnabled === true, "smoothEnabled is on"],
   boxHollow: [(s) => s.cursorStyle === "Box", "cursorStyle is Box"],
@@ -139,7 +140,7 @@ const NEEDS = {
   lineSerifs: [(s) => s.cursorStyle === "Line", "cursorStyle is Line"],
 };
 
-const LOOK_KEY_SET = new Set(LOOK_KEYS);
+const LOOK_KEY_SET = new Set(TOOL_LOOK_KEYS);
 
 function hasOwn(obj, key) {
   return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
@@ -147,7 +148,7 @@ function hasOwn(obj, key) {
 
 export function lookSchemaProperties() {
   const props = {};
-  for (const key of LOOK_KEYS) {
+  for (const key of TOOL_LOOK_KEYS) {
     const def = DEFAULTS[key];
     const description = LOOK_DESCRIPTIONS[key];
     if (typeof def === "boolean") {
@@ -273,7 +274,7 @@ function createGetLookTool(runtime, version) {
       try {
         const { settings, mode, mobile } = runtime.lookState();
         const look = {};
-        for (const key of LOOK_KEYS) {
+        for (const key of TOOL_LOOK_KEYS) {
           if (include_defaults === true || settings[key] !== DEFAULTS[key]) look[key] = settings[key];
         }
         return {

@@ -1,4 +1,4 @@
-/* Roam Caret v0.7.0 | MIT | generated; edit src/ */
+/* Roam Caret v0.7.1 | MIT | generated; edit src/ */
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __esm = (fn, res, err) => function __init() {
@@ -60,6 +60,7 @@ function needsCanvas(settings) {
     if (settings[key] !== true) continue;
     if (key === "lineSerifs" && settings.cursorStyle !== "Line") continue;
     if (key === "blinkBreathing" && settings.blinkingEnabled === false) continue;
+    if ((key === "thunderstrike" || key === "backspaceDisintegrate") && settings.flameTrail !== true) continue;
     return true;
   }
   return settings.moveDelayMs > 0;
@@ -5923,6 +5924,8 @@ init_cursor_smith();
 init_cursor_smith();
 var EXTENSION_TOOLS_KEY = "roam-caret";
 var MAX_STYLE_NAME = 48;
+var INERT_KEYS = /* @__PURE__ */ new Set(["overlayFlicker", "idleDrift"]);
+var TOOL_LOOK_KEYS = Object.freeze(LOOK_KEYS.filter((key) => !INERT_KEYS.has(key)));
 var GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow, showChar and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
 var LOOK_DESCRIPTIONS = Object.freeze({
   cursorStyle: "Caret shape.",
@@ -5996,14 +5999,12 @@ var LOOK_DESCRIPTIONS = Object.freeze({
   overlayDarkness: "Torch darkness outside the light.",
   overlayIntensity: "Torch warmth.",
   overlayColor: "Torch light colour. Hex.",
-  overlayFlicker: "Torch flicker.",
   overlayBlinkSync: "Torch light breathes with the caret's blink.",
   overlayBlinkDepth: "Torch blink depth.",
   overlaySpeed: "Torch follow speed.",
   idleFadeEnabled: "Dim the caret after typing stops.",
   idleFadeDelayMs: "Idle fade delay in ms.",
   idleFadeTo: "Idle fade: opacity to fade to.",
-  idleDrift: "Idle drift.",
   selectionColorEnabled: "Switch caret colour while text is selected.",
   selectionColorDark: "Selection caret colour for dark Roam. Hex.",
   selectionColorLight: "Selection caret colour for light Roam. Hex.",
@@ -6037,20 +6038,19 @@ var NEEDS = {
   comboGlow: [(s) => s.comboEnabled === true, "comboEnabled is on"],
   comboShower: [(s) => s.comboEnabled === true, "comboEnabled is on"],
   overlayBlinkSync: [(s) => s.torchEffect === true, "torchEffect is on"],
-  overlayFlicker: [(s) => s.torchEffect === true, "torchEffect is on"],
   smoothStopBlinking: [(s) => s.smoothEnabled === true, "smoothEnabled is on"],
   smoothAdaptive: [(s) => s.smoothEnabled === true, "smoothEnabled is on"],
   boxHollow: [(s) => s.cursorStyle === "Box", "cursorStyle is Box"],
   showChar: [(s) => s.cursorStyle === "Box" && s.boxHollow !== true, "cursorStyle is Box and boxHollow is off"],
   lineSerifs: [(s) => s.cursorStyle === "Line", "cursorStyle is Line"]
 };
-var LOOK_KEY_SET = new Set(LOOK_KEYS);
+var LOOK_KEY_SET = new Set(TOOL_LOOK_KEYS);
 function hasOwn(obj, key) {
   return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
 }
 function lookSchemaProperties() {
   const props = {};
-  for (const key of LOOK_KEYS) {
+  for (const key of TOOL_LOOK_KEYS) {
     const def = DEFAULTS[key];
     const description = LOOK_DESCRIPTIONS[key];
     if (typeof def === "boolean") {
@@ -6168,7 +6168,7 @@ function createGetLookTool(runtime2, version) {
       try {
         const { settings, mode, mobile } = runtime2.lookState();
         const look = {};
-        for (const key of LOOK_KEYS) {
+        for (const key of TOOL_LOOK_KEYS) {
           if (include_defaults === true || settings[key] !== DEFAULTS[key]) look[key] = settings[key];
         }
         return {
@@ -6347,7 +6347,7 @@ function installCaretExtensionTools(win, registration) {
 }
 
 // src/extension.js
-var VERSION = "0.7.0";
+var VERSION = "0.7.1";
 var CANVAS_Z_INDEX = 40;
 var VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
 var DIAG_FLAG = "__ROAM_CARET_DIAG";

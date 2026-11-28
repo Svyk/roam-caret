@@ -216,6 +216,11 @@ test("needsCanvas is false for Fast defaults and true for each canvas effect", (
   assert.equal(needsCanvas({ ...DEFAULTS, ...BUILTIN_PRESETS.Fast }), false);
   assert.equal(needsCanvas({ ...DEFAULTS, ...BUILTIN_PRESETS["Jell-O"] }), true);
   for (const key of CANVAS_EFFECT_KEYS) {
+    if (key === "thunderstrike" || key === "backspaceDisintegrate") {
+      assert.equal(needsCanvas({ cursorStyle: "Line", [key]: true }), false, `${key} draws nothing without flameTrail`);
+      assert.equal(needsCanvas({ cursorStyle: "Line", [key]: true, flameTrail: true }), true, key);
+      continue;
+    }
     assert.equal(needsCanvas({ cursorStyle: "Line", [key]: true }), true, key);
   }
 });

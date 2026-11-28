@@ -36,7 +36,7 @@ import {
 import { renderStudio, STUDIO_CSS } from "./studio.js";
 import { createCaretExtensionTools, installCaretExtensionTools } from "./ai-tools.js";
 
-export const VERSION = "0.7.0";
+export const VERSION = "0.7.1";
 const CANVAS_Z_INDEX = 40; // PROVISIONAL
 const VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
 const DIAG_FLAG = "__ROAM_CARET_DIAG";

@@ -4,6 +4,12 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-11-28
+
+### Fixed
+- Thunderstrike or Backspace disintegration left on with Pixel trail off no longer switches the caret to the canvas engine. Neither draws anything without Pixel trail, so the caret was paying for the slower engine with nothing to show.
+- The AI tools no longer list `overlayFlicker` and `idleDrift`. Both are stored settings that no caret code reads, so an agent could set them and report an effect that never appeared. A test now fails if a tool lists a setting the caret does not read.
+
 ## [0.7.0] - 2026-11-28
 
 ### Added

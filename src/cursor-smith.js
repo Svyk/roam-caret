@@ -232,6 +232,7 @@ function needsCanvas(settings) {
     if (settings[key] !== true) continue;
     if (key === "lineSerifs" && settings.cursorStyle !== "Line") continue;
     if (key === "blinkBreathing" && settings.blinkingEnabled === false) continue;
+    if ((key === "thunderstrike" || key === "backspaceDisintegrate") && settings.flameTrail !== true) continue;
     return true;
   }
   return settings.moveDelayMs > 0;

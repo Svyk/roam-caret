@@ -15,6 +15,7 @@ import { OPTIONS_KEY } from "../src/settings.js";
 import {
   EXTENSION_TOOLS_KEY,
   LOOK_DESCRIPTIONS,
+  TOOL_LOOK_KEYS,
   createCaretExtensionTools,
   installCaretExtensionTools,
   lookSchemaProperties,
@@ -239,14 +240,28 @@ function snapshot(runtime) {
 
 test("every look key has a description and a schema property", () => {
   const props = lookSchemaProperties();
-  assert.deepEqual(Object.keys(LOOK_DESCRIPTIONS).sort(), [...LOOK_KEYS].sort());
-  assert.deepEqual(Object.keys(props).sort(), [...LOOK_KEYS].sort());
-  for (const key of LOOK_KEYS) {
+  assert.deepEqual(Object.keys(LOOK_DESCRIPTIONS).sort(), [...TOOL_LOOK_KEYS].sort());
+  assert.deepEqual(Object.keys(props).sort(), [...TOOL_LOOK_KEYS].sort());
+  for (const key of TOOL_LOOK_KEYS) {
     assert.equal(typeof LOOK_DESCRIPTIONS[key], "string");
     assert.ok(LOOK_DESCRIPTIONS[key].length > 0, key);
     assert.equal(props[key].description, LOOK_DESCRIPTIONS[key]);
   }
+  assert.deepEqual(LOOK_KEYS.filter((key) => !TOOL_LOOK_KEYS.includes(key)), ["overlayFlicker", "idleDrift"]);
   assert.notEqual(lookSchemaProperties(), props);
+});
+
+test("the tools list only settings the caret code reads", () => {
+  const dir = join(dirname(fileURLToPath(import.meta.url)), "../src");
+  const text = ["cursor-engine.js", "caret-lite.js", "caret-measure.js", "extension.js", "theme.js"]
+    .map((file) => readFileSync(join(dir, file), "utf8"))
+    .join("\n");
+  for (const key of TOOL_LOOK_KEYS) {
+    assert.ok(new RegExp("\\b" + key + "\\b").test(text), key);
+  }
+  for (const key of ["overlayFlicker", "idleDrift"]) {
+    assert.equal(new RegExp("\\b" + key + "\\b").test(text), false, `${key} is read now; expose it in ai-tools.js`);
+  }
 });
 
 test("schema shapes follow the defaults and specs", () => {
@@ -273,7 +288,7 @@ test("registry entry has the expected shape and limits", () => {
     for (const token of tool.name.split(/[^a-z0-9]+/i)) assert.ok(!DESTRUCTIVE.has(token.toLowerCase()), tool.name);
   }
   assert.equal(set.parameters.additionalProperties, false);
-  for (const key of ["style", "from_default", "save_as", "replace_saved", "enabled", ...LOOK_KEYS]) {
+  for (const key of ["style", "from_default", "save_as", "replace_saved", "enabled", ...TOOL_LOOK_KEYS]) {
     assert.ok(key in set.parameters.properties, key);
   }
   assert.ok(JSON.stringify(set.parameters).length < 20000);
@@ -318,7 +333,7 @@ test("caret_get_look reports only non-default keys unless asked", async () => {
     for (const [key, value] of Object.entries(out.look)) assert.notEqual(value, DEFAULTS[key], key);
     assert.deepEqual(out.styles.builtin, Object.keys(BUILTIN_PRESETS));
     const all = await tools.caret_get_look.execute({ include_defaults: true });
-    assert.deepEqual(Object.keys(all.look).sort(), [...LOOK_KEYS].sort());
+    assert.deepEqual(Object.keys(all.look).sort(), [...TOOL_LOOK_KEYS].sort());
   });
 });
 
@@ -349,6 +364,9 @@ test("caret_set_look refuses unknown settings, empty calls, unknown styles and r
     const unknown = await tools.caret_set_look.execute({ nope: 1 });
     assert.equal(unknown.code, "unknown-setting");
     assert.deepEqual(unknown.unknown, ["nope"]);
+    const inert = await tools.caret_set_look.execute({ overlayFlicker: true });
+    assert.equal(inert.code, "unknown-setting");
+    assert.deepEqual(inert.unknown, ["overlayFlicker"]);
     assert.equal((await tools.caret_set_look.execute({})).code, "nothing-to-do");
     const style = await tools.caret_set_look.execute({ style: "Nope" });
     assert.equal(style.code, "unknown-style");
@@ -423,6 +441,8 @@ test("notes explain effects that cannot show", async () => {
   await withRuntime(async ({ tools }) => {
     const sub = await tools.caret_set_look.execute({ thunderstrike: true });
     assert.ok(sub.notes.some((n) => n.includes("thunderstrike has no effect until flameTrail is on.")));
+    assert.equal(sub.usesCanvas, false);
+    assert.ok(!sub.notes.some((n) => n.includes("canvas engine")));
     const off = await tools.caret_set_look.execute({ enabled: false });
     assert.ok(off.notes.includes("Roam Caret is off. Pass enabled true to show the caret."));
     assert.equal(off.enabled, false);
