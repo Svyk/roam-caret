@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -1231,4 +1232,9 @@ test("canvas pump coalesces input, selectionchange and keyup into one frame", as
     runtime.stopPump();
     await cleanup();
   }
+});
+
+test("VERSION matches package.json, so the runtime flag names the running release", async () => {
+  const packageMetadata = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(VERSION, packageMetadata.version);
 });

@@ -4,6 +4,11 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.6.11] - 2026-11-28
+
+### Fixed
+- The running version reported by `__ROAM_CURSOR_SMITH_VERSION` and by Diagnose said 0.6.5 in every build since 0.6.5. It now names the release, and a test fails when it and `package.json` differ.
+
 ## [0.6.10] - 2026-11-28
 
 ### Changed

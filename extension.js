@@ -1,4 +1,4 @@
-/* Roam Caret v0.6.10 | MIT | generated; edit src/ */
+/* Roam Caret v0.6.11 | MIT | generated; edit src/ */
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __esm = (fn, res, err) => function __init() {
@@ -5918,7 +5918,7 @@ function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTi
 
 // src/extension.js
 init_cursor_smith();
-var VERSION = "0.6.5";
+var VERSION = "0.6.11";
 var CANVAS_Z_INDEX = 40;
 var VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
 var DIAG_FLAG = "__ROAM_CARET_DIAG";
