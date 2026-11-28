@@ -4,6 +4,11 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-28
+
+### Added
+- AI tools. Roam Caret publishes `caret_get_look` and `caret_set_look` on `window.RoamExtensionTools["roam-caret"]`, the registry Tool Hub and Chief of Staff read, so an agent can read the caret's look and change it live. `caret_set_look` takes any look setting, checks every value first and applies nothing if one is invalid, can start from a named style or from the defaults, and can save the result as a style (it will not replace a saved style unless `replace_saved` is true). In Tool Hub, switch on **Roam Caret — allow writing tools** to let an agent change the caret. Nothing runs until an agent calls a tool.
+
 ## [0.6.11] - 2026-11-28
 
 ### Fixed

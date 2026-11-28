@@ -50,6 +50,21 @@ In Roam Depot and in the Studio only the preview draws the custom caret. Name, n
 
 While a caret field has focus, selected text is highlighted in the caret colour.
 
+## AI tools
+
+Roam Caret publishes two tools on `window.RoamExtensionTools["roam-caret"]`, the registry that [Tool Hub](https://github.com/Svyk/roam-tool-hub) and Chief of Staff read. With Tool Hub installed, an AI agent can design a caret for you and you watch it change as it works. That covers agents on Roam's local MCP and, through Tool Hub's chat bridge, Roam's built-in chat.
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `caret_get_look` | read | Returns the current look, the active style, and the names of the built-in and saved styles. |
+| `caret_set_look` | write | Changes any look setting live: shape, colours, thickness, glow, blink and every Studio effect. It checks every value first and applies nothing if one is invalid. It can start from a named style or from the defaults, and can save the result as a style. It will not replace a saved style unless told to. |
+
+Changing the caret is a writing tool, and Tool Hub keeps writing tools off for a newly seen extension. In Tool Hub's settings, switch on **Roam Caret — allow writing tools**. The built-in chat still asks before each change unless you allow Roam Caret for that chat.
+
+Try: "Make my caret a thin teal beam with a soft glow, then save it as Teal."
+
+The tools are a plain object that runs only when an agent calls it. Roam Caret adds no listener, timer or network call for them.
+
 ## Fold arrows and indent guides
 
 Roam puts a 100 ms transition on every fold arrow, indent guide and bullet with no property named, so each one costs more whenever the page is restyled. Roam Caret turns that transition off: fold arrows turn and fade at once, and a full restyle of a 9,000-element page takes 46 ms instead of 64 ms. To get the animation back, add this to `roam/css`, which loads after extensions:

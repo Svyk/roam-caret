@@ -34,8 +34,9 @@ import {
   randomizeLook,
 } from "./cursor-smith.js";
 import { renderStudio, STUDIO_CSS } from "./studio.js";
+import { createCaretExtensionTools, installCaretExtensionTools } from "./ai-tools.js";
 
-export const VERSION = "0.6.11";
+export const VERSION = "0.7.0";
 const CANVAS_Z_INDEX = 40; // PROVISIONAL
 const VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
 const DIAG_FLAG = "__ROAM_CARET_DIAG";
@@ -629,6 +630,25 @@ class CursorSmithRuntime {
     return this._settings.cursorStyle || "Box";
   }
 
+  lookState() {
+    return { settings: this._settings, mode: this._mode, mobile: this.mobile };
+  }
+
+  applyLookPatch(patch) {
+    this._set(patch);
+    this.renderPanel();
+  }
+
+  // Why a style cannot be saved under this name, or null when it can.
+  styleSaveProblem(name) {
+    if (isReservedName(name)) return `"${name}" is already a Roam Caret look. Pick another style name.`;
+    const presets = this._settings.presets || {};
+    if (!hasOwn(presets, name) && Object.keys(presets).length >= MAX_PRESETS) {
+      return `Roam Caret keeps ${MAX_PRESETS} saved styles. Save over an existing name.`;
+    }
+    return null;
+  }
+
   // Saves the current look under the typed name (empty: the shape). An
   // existing saved style of that name is overwritten; built-in names are
   // refused. The Save row passes the name it shows; the button reads Style name.
@@ -637,15 +657,12 @@ class CursorSmithRuntime {
       ? this.styleName()
       : String(typedName).trim().slice(0, MAX_PRESET_NAME);
     const name = typed || this._settings.cursorStyle || "Box";
-    if (isReservedName(name)) {
-      this.toast(`"${name}" is already a Roam Caret look. Pick another style name.`);
+    const problem = this.styleSaveProblem(name);
+    if (problem) {
+      this.toast(problem);
       return null;
     }
     const presets = this._settings.presets || {};
-    if (!hasOwn(presets, name) && Object.keys(presets).length >= MAX_PRESETS) {
-      this.toast(`Roam Caret keeps ${MAX_PRESETS} saved styles. Save over an existing name.`);
-      return null;
-    }
     await this._setStyleName(name);
     this._set({ activePreset: name, presets: { ...presets, [name]: pickLook(this._settings) } });
     this.toast(`Saved "${name}".`);
@@ -1032,6 +1049,10 @@ export async function onload({ extensionAPI, extension }) {
       callback: () => runtime.diagnoseCaret(),
     });
     if (!mobile) runtime.applySettings();
+    lifecycle.add(installCaretExtensionTools(
+      typeof window !== "undefined" ? window : null,
+      createCaretExtensionTools({ runtime, version: VERSION }),
+    ));
     console.info(`[roam-caret] Loaded v${extension?.version || VERSION}`);
   } catch (error) {
     if (activeLifecycle === lifecycle) activeLifecycle = null;
