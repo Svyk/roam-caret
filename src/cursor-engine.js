@@ -1374,7 +1374,7 @@ function resolveClipChain(el2, fallbackDoc) {
 __name(resolveClipChain, "resolveClipChain");
 function getCaretClipRect(e, doc, targetEl) {
   const active = targetEl || (doc && doc.activeElement);
-  if (!active || active === doc?.body) return null;
+  if (!active || active === doc?.body || (!targetEl && active === e._keyNonHost)) return null;
   const win = doc.defaultView || window;
   const vw = Number(win?.innerWidth);
   const { top: chromeTop, bottom: chromeBottom, topbarZ } = chromeInsets(e, doc);
@@ -1433,6 +1433,7 @@ function installWakeListeners(e) {
   }, "onMouseMove");
   const onFocusChange = /* @__PURE__ */ __name(() => {
     e._keyHost = null;
+    e._keyNonHost = null;
     e._lastPrintableKey = "";
     e._lastPrintableKeyT = 0;
     e._lastPrintableKeyEl = null;
@@ -1445,11 +1446,15 @@ function installWakeListeners(e) {
     let inHost;
     if (host && host === e._keyHost) {
       inHost = isTextTarget(host);
+    } else if (host && host === e._keyNonHost) {
+      inHost = false;
     } else if (isCaretHost(host)) {
       e._keyHost = host;
+      e._keyNonHost = null;
       inHost = true;
     } else {
       e._keyHost = null;
+      e._keyNonHost = host && isTextTarget(host) ? host : null;
       inHost = false;
     }
     if (inHost || e.lastActive) e.markActivity();
@@ -1895,6 +1900,7 @@ var CursorEngine = class {
     this._frameClip = undefined;
     this._frameClipAt = 0;
     this._keyHost = null;
+    this._keyNonHost = null;
     this._detach = [];
   }
   /** Optional pre-frame hook (canvas follower flushes pending measure before draw). */
@@ -2783,6 +2789,7 @@ var CursorEngine = class {
     this._frameClip = undefined;
     this._frameClipAt = 0;
     this._keyHost = null;
+    this._keyNonHost = null;
     stopTorch(this);
     for (const detach of this._detach) {
       try {

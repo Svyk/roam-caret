@@ -3924,6 +3924,70 @@ test("H2: per-key DOM call counts stay within budget in browser, lite, and canva
         assert.ok(counts.getBoundingClientRect <= 6, `canvas: getBoundingClientRect (${counts.getBoundingClientRect}) <= 6`);
       }
 
+      // R2-F1: typing in non-host fields (CodeMirror code block at depth 25 and Roam Grid cell)
+      // must perform 0 closest, 0 matches, 0 hasAttribute, 0 getAttribute, 0 getRootNode, 0 elementFromPoint.
+      let parent = env.body;
+      for (let d = 0; d < 24; d += 1) {
+        const wrap = instrument(makeChainNode({ className: d === 0 ? "roam-article" : "", parent }));
+        parent = wrap;
+      }
+      const cmContent = instrument(makeChainNode({ tagName: "DIV", className: "cm-content", parent }));
+      cmContent.isContentEditable = true;
+      cmContent.isConnected = true;
+      cmContent.getAttribute = (k) => {
+        counts.getAttribute += 1;
+        return k === "contenteditable" ? "true" : null;
+      };
+      env.doc.activeElement = cmContent;
+      env.fireDoc("focusin", { target: cmContent });
+      env.fireWin("focusin", { target: cmContent });
+      runFrame();
+
+      for (const k of Object.keys(counts)) counts[k] = 0;
+      env.fireWin("keydown", { key: "x", target: cmContent });
+      env.fireDoc("input", { target: cmContent, isTrusted: true });
+      env.fireDoc("selectionchange", {});
+      runFrame();
+      env.fireDoc("keyup", { key: "x", target: cmContent, isTrusted: true });
+      results[`${mode}:codeblock`] = { ...counts };
+      assert.equal(counts.closest, 0, `${mode} codeblock: closest must be 0 per key`);
+      assert.equal(counts.matches, 0, `${mode} codeblock: matches must be 0 per key`);
+      assert.equal(counts.hasAttribute, 0, `${mode} codeblock: hasAttribute must be 0 per key`);
+      assert.equal(counts.getAttribute, 0, `${mode} codeblock: getAttribute must be 0 per key`);
+      assert.equal(counts.getRootNode, 0, `${mode} codeblock: getRootNode must be 0 per key`);
+      assert.equal(counts.elementFromPoint, 0, `${mode} codeblock: elementFromPoint must be 0 per key`);
+
+      const gridRoot = instrument(makeChainNode({ className: "rg-root", parent: env.body }));
+      const gridCell = instrument(makeField({ tagName: "TEXTAREA", parent: gridRoot, doc: env.doc }));
+      gridCell.value = "cell";
+      gridCell.selectionStart = 4;
+      gridCell.selectionEnd = 4;
+      env.doc.activeElement = gridCell;
+      env.fireDoc("focusin", { target: gridCell });
+      env.fireWin("focusin", { target: gridCell });
+      runFrame();
+      // Warm one key so engine's _keyNonHost is also populated for steady-state typing.
+      env.fireWin("keydown", { key: "1", target: gridCell });
+      env.fireDoc("input", { target: gridCell, isTrusted: true });
+      runFrame();
+
+      for (const k of Object.keys(counts)) counts[k] = 0;
+      env.fireWin("keydown", { key: "2", target: gridCell });
+      gridCell.value = "cell2";
+      gridCell.selectionStart = 5;
+      gridCell.selectionEnd = 5;
+      env.fireDoc("input", { target: gridCell, isTrusted: true });
+      env.fireDoc("selectionchange", {});
+      runFrame();
+      env.fireDoc("keyup", { key: "2", target: gridCell, isTrusted: true });
+      results[`${mode}:grid`] = { ...counts };
+      assert.equal(counts.closest, 0, `${mode} grid: closest must be 0 per key`);
+      assert.equal(counts.matches, 0, `${mode} grid: matches must be 0 per key`);
+      assert.equal(counts.hasAttribute, 0, `${mode} grid: hasAttribute must be 0 per key`);
+      assert.equal(counts.getAttribute, 0, `${mode} grid: getAttribute must be 0 per key`);
+      assert.equal(counts.getRootNode, 0, `${mode} grid: getRootNode must be 0 per key`);
+      assert.equal(counts.elementFromPoint, 0, `${mode} grid: elementFromPoint must be 0 per key`);
+
       ctrl.dispose();
       engine?.stop();
       measurer.dispose();
@@ -3965,4 +4029,47 @@ test("F5: a block that becomes readonly while focused and later unlocks repaints
   assert.equal(block.style.getPropertyValue("caret-color"), "transparent", "native caret hidden only while custom caret paints");
 
   lite.dispose();
+});
+
+test("R2-F7: blurring a field to body and refocusing the same field before its first frame reports Not measured yet", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    const settings = { ...DEFAULTS, hideNativeCaret: true, smoothEnabled: mode === "canvas" };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+
+    const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    block.value = "hello";
+    block.selectionStart = 0;
+    block.selectionEnd = 3;
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    raf.flush();
+    assert.equal(ctrl.diagnose().now.reason, DIAG_REASONS.SELECTION, `${mode}: initial selection recorded`);
+
+    // Blur to document.body (relatedTarget null, no focusin on body).
+    env.doc.activeElement = env.body;
+    env.fireDoc("focusout", { target: block, relatedTarget: null });
+    assert.equal(ctrl.diagnose().now.reason, DIAG_REASONS.NO_FIELD, `${mode}: blurred to body reports no field`);
+
+    // Refocus the SAME block with collapsed selection, diagnose BEFORE rAF runs.
+    block.selectionStart = 3;
+    block.selectionEnd = 3;
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    const beforeRaf = ctrl.diagnose();
+    assert.equal(beforeRaf.now.caret, "browser", `${mode}: refocused before rAF uses browser caret`);
+    assert.equal(beforeRaf.now.reason, DIAG_REASONS.NOT_MEASURED, `${mode}: refocused before rAF reports Not measured yet`);
+
+    // After rAF, reports Drawn.
+    raf.flush();
+    assert.equal(ctrl.diagnose().now.caret, "roam-caret", `${mode}: after rAF drawn`);
+    assert.equal(ctrl.diagnose().now.reason, DIAG_REASONS.DRAWN, `${mode}: after rAF reason Drawn`);
+
+    ctrl.dispose();
+  }
 });

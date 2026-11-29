@@ -4,7 +4,7 @@ import { hexToRgba } from "./settings.js";
 import { isRoamDark } from "./theme.js";
 
 function isPasswordField(el) {
-  if (!el) return false;
+  if (!el || String(el.tagName || "").toUpperCase() !== "INPUT") return false;
   const type = String(el.type || el.getAttribute?.("type") || "").toLowerCase();
   return type === "password";
 }
@@ -43,6 +43,7 @@ const CHAT_CONTAINER_SELECTOR = ".rm-ai-chat, .roam-ai-chat, [class*='ai-chat'],
 function isContentEditableField(el) {
   if (!el) return false;
   if (el.isContentEditable === true) return true;
+  if (el.isContentEditable === false) return false;
   const attr = String(el.getAttribute?.("contenteditable") ?? "").toLowerCase();
   return attr === "true" || attr === "plaintext-only";
 }
@@ -152,13 +153,39 @@ export function createOutcomeRecorder() {
   };
 
   const recordNonHost = (el, doc) => {
-    const id = idOf(el);
-    const quickCaret = !el || el === doc?.body || el === doc?.documentElement ? "none" : "check";
-    if (quickCaret === "none") {
+    if (!el || el.nodeType !== 1 || el === doc?.body || el === doc?.documentElement) {
       record(null, "none", DIAG_REASONS.NO_FIELD, doc);
       return;
     }
-    const { caret, reason } = classifyNonHost(el, doc);
+    const tag = el.tagName;
+    const isInput = tag === "INPUT" || tag === "input";
+    const isTextarea = tag === "TEXTAREA" || tag === "textarea";
+    if (!isInput && !isTextarea && !isContentEditableField(el)) {
+      record(null, "none", DIAG_REASONS.NO_FIELD, doc);
+      return;
+    }
+    let caret;
+    let reason;
+    if (isInput && isPasswordField(el)) {
+      caret = "browser";
+      reason = DIAG_REASONS.PASSWORD;
+    } else if (isReadOnlyOrDisabledField(el)) {
+      caret = "none";
+      reason = DIAG_REASONS.READONLY;
+    } else {
+      const id = idOf(el);
+      if (
+        id === lastElId
+        && lastCaret === "browser"
+        && (lastReason === DIAG_REASONS.ROAM_GRID || lastReason === DIAG_REASONS.UNMEASURABLE)
+      ) {
+        return;
+      }
+      caret = "browser";
+      reason = (isInput || isTextarea) && isSkippedHost(el)
+        ? DIAG_REASONS.ROAM_GRID
+        : DIAG_REASONS.UNMEASURABLE;
+    }
     record(el, caret, reason, doc);
   };
 
@@ -1415,6 +1442,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   let layerInModal = false;
   let layerTop = null;
   let layerHitRoot = null;
+  let skippedNonHost = null;
   const resolveHostContext = (el) => {
     if (el === contextFor) return;
     contextFor = el;
@@ -1526,6 +1554,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     layerInModal = false;
     layerTop = null;
     layerHitRoot = null;
+    skippedNonHost = null;
     layerFor = null;
     clipFor = null;
     clipChain = [];
@@ -1558,7 +1587,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     // A dialog that unmounts its focused field fires no focusout.
     if (active && active.isConnected === false) release();
     const target = el || documentRef.activeElement;
-    if (!target || target.isConnected === false || !isCaretHost(target)) {
+    if (!target || target.isConnected === false || target === skippedNonHost || !isCaretHost(target)) {
       blockedTarget = null;
       follow(null);
       stopSettle();
@@ -1778,9 +1807,15 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
     blockedTarget = null;
-    if (!target || !isCaretHost(target)) {
+    if (!target || !isTextTarget(target)) {
       outcomes.recordNonHost(target, documentRef);
       release();
+      return;
+    }
+    if (isSkippedHost(target)) {
+      outcomes.recordNonHost(target, documentRef);
+      release();
+      skippedNonHost = target;
       return;
     }
     active = target;
@@ -1808,6 +1843,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
     blockedTarget = null;
+    outcomes.recordNonHost(next && next.isConnected !== false ? next : null, documentRef);
     release();
   };
 

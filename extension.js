@@ -2206,7 +2206,7 @@ var init_theme = __esm({
 
 // src/caret-lite.js
 function isPasswordField(el) {
-  if (!el) return false;
+  if (!el || String(el.tagName || "").toUpperCase() !== "INPUT") return false;
   const type = String(el.type || el.getAttribute?.("type") || "").toLowerCase();
   return type === "password";
 }
@@ -2216,6 +2216,7 @@ function isReadOnlyOrDisabledField(el) {
 function isContentEditableField(el) {
   if (!el) return false;
   if (el.isContentEditable === true) return true;
+  if (el.isContentEditable === false) return false;
   const attr = String(el.getAttribute?.("contenteditable") ?? "").toLowerCase();
   return attr === "true" || attr === "plaintext-only";
 }
@@ -2313,13 +2314,33 @@ function createOutcomeRecorder() {
     if (recent.length > RECENT_OUTCOMES_MAX) recent.length = RECENT_OUTCOMES_MAX;
   };
   const recordNonHost = (el, doc) => {
-    const id = idOf(el);
-    const quickCaret = !el || el === doc?.body || el === doc?.documentElement ? "none" : "check";
-    if (quickCaret === "none") {
+    if (!el || el.nodeType !== 1 || el === doc?.body || el === doc?.documentElement) {
       record(null, "none", DIAG_REASONS.NO_FIELD, doc);
       return;
     }
-    const { caret, reason } = classifyNonHost(el, doc);
+    const tag = el.tagName;
+    const isInput = tag === "INPUT" || tag === "input";
+    const isTextarea = tag === "TEXTAREA" || tag === "textarea";
+    if (!isInput && !isTextarea && !isContentEditableField(el)) {
+      record(null, "none", DIAG_REASONS.NO_FIELD, doc);
+      return;
+    }
+    let caret;
+    let reason;
+    if (isInput && isPasswordField(el)) {
+      caret = "browser";
+      reason = DIAG_REASONS.PASSWORD;
+    } else if (isReadOnlyOrDisabledField(el)) {
+      caret = "none";
+      reason = DIAG_REASONS.READONLY;
+    } else {
+      const id = idOf(el);
+      if (id === lastElId && lastCaret === "browser" && (lastReason === DIAG_REASONS.ROAM_GRID || lastReason === DIAG_REASONS.UNMEASURABLE)) {
+        return;
+      }
+      caret = "browser";
+      reason = (isInput || isTextarea) && isSkippedHost(el) ? DIAG_REASONS.ROAM_GRID : DIAG_REASONS.UNMEASURABLE;
+    }
     record(el, caret, reason, doc);
   };
   const snapshot = (activeEl, doc) => {
@@ -3333,6 +3354,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let layerInModal = false;
   let layerTop = null;
   let layerHitRoot = null;
+  let skippedNonHost = null;
   const resolveHostContext = (el) => {
     if (el === contextFor) return;
     contextFor = el;
@@ -3423,6 +3445,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     layerInModal = false;
     layerTop = null;
     layerHitRoot = null;
+    skippedNonHost = null;
     layerFor = null;
     clipFor = null;
     clipChain = [];
@@ -3450,7 +3473,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     readSettings();
     if (active && active.isConnected === false) release();
     const target = el || documentRef.activeElement;
-    if (!target || target.isConnected === false || !isCaretHost(target)) {
+    if (!target || target.isConnected === false || target === skippedNonHost || !isCaretHost(target)) {
       blockedTarget = null;
       follow(null);
       stopSettle();
@@ -3650,9 +3673,15 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
     blockedTarget = null;
-    if (!target || !isCaretHost(target)) {
+    if (!target || !isTextTarget(target)) {
       outcomes.recordNonHost(target, documentRef);
       release();
+      return;
+    }
+    if (isSkippedHost(target)) {
+      outcomes.recordNonHost(target, documentRef);
+      release();
+      skippedNonHost = target;
       return;
     }
     active = target;
@@ -3675,6 +3704,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
     blockedTarget = null;
+    outcomes.recordNonHost(next && next.isConnected !== false ? next : null, documentRef);
     release();
   };
   const onHostResize = (entries) => {
@@ -5552,7 +5582,7 @@ function resolveClipChain2(el2, fallbackDoc) {
 }
 function getCaretClipRect(e, doc, targetEl) {
   const active = targetEl || doc && doc.activeElement;
-  if (!active || active === doc?.body) return null;
+  if (!active || active === doc?.body || !targetEl && active === e._keyNonHost) return null;
   const win = doc.defaultView || window;
   const vw = Number(win?.innerWidth);
   const { top: chromeTop, bottom: chromeBottom, topbarZ } = chromeInsets(e, doc);
@@ -5608,6 +5638,7 @@ function installWakeListeners(e) {
   }, "onMouseMove");
   const onFocusChange = /* @__PURE__ */ __name2(() => {
     e._keyHost = null;
+    e._keyNonHost = null;
     e._lastPrintableKey = "";
     e._lastPrintableKeyT = 0;
     e._lastPrintableKeyEl = null;
@@ -5620,11 +5651,15 @@ function installWakeListeners(e) {
     let inHost;
     if (host && host === e._keyHost) {
       inHost = isTextTarget(host);
+    } else if (host && host === e._keyNonHost) {
+      inHost = false;
     } else if (isCaretHost(host)) {
       e._keyHost = host;
+      e._keyNonHost = null;
       inHost = true;
     } else {
       e._keyHost = null;
+      e._keyNonHost = host && isTextTarget(host) ? host : null;
       inHost = false;
     }
     if (inHost || e.lastActive) e.markActivity();
@@ -6155,6 +6190,7 @@ var init_cursor_engine = __esm({
         this._frameClip = void 0;
         this._frameClipAt = 0;
         this._keyHost = null;
+        this._keyNonHost = null;
         this._detach = [];
       }
       /** Optional pre-frame hook (canvas follower flushes pending measure before draw). */
@@ -7032,6 +7068,7 @@ var init_cursor_engine = __esm({
         this._frameClip = void 0;
         this._frameClipAt = 0;
         this._keyHost = null;
+        this._keyNonHost = null;
         stopTorch(this);
         for (const detach of this._detach) {
           try {
