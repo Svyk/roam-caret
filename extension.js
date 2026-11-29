@@ -4787,8 +4787,14 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     restoreComposeCaret();
     schedule(true);
   };
+  const isPrimaryPointer = (event) => {
+    if (typeof event?.button === "number" && event.button !== 0) return false;
+    if (typeof event?.isPrimary === "boolean" && !event.isPrimary) return false;
+    return true;
+  };
   const onRefreshEvent = (event) => {
     const type = event?.type;
+    if (type === "mouseup" && !isPrimaryPointer(event)) return;
     if (type !== "selectionchange") noteUserInput(event);
     if (composing) return;
     if (type === "keyup" && (event.altKey || event.ctrlKey || event.metaKey || MOVING_KEYS.has(event.key))) {
@@ -4880,6 +4886,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (source.contains(followed)) settle();
   };
   const onPointerDown = (event) => {
+    if (!isPrimaryPointer(event)) return;
     clearLastKeyKind();
     const target = documentRef.activeElement;
     const src = event?.target;
@@ -4905,6 +4912,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (followed && event?.buttons) settle();
   };
   const onPointerUp = (event) => {
+    if (!isPrimaryPointer(event)) return;
     const pressedEl = pointerHint.el;
     const wasPressed = pointerHint.pressed;
     if (pressedEl && wasPressed && typeof event?.clientY === "number") {
@@ -4920,6 +4928,10 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       clearPointerHint();
     }
     if (followed) settle();
+  };
+  const onPointerCancel = (event) => {
+    if (typeof event?.isPrimary === "boolean" && !event.isPrimary) return;
+    clearPointerHint();
   };
   const onFullscreenChange = () => {
     if (disposed) return;
@@ -5167,6 +5179,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     ["animationstart", onMotionStart, true],
     ["pointermove", onPointerMove, true],
     ["pointerup", onPointerUp, true],
+    ["pointercancel", onPointerCancel, SCROLL_OPTS],
     ["fullscreenchange", onFullscreenChange, false],
     ["close", onTopLayerEvent, true],
     ["toggle", onTopLayerEvent, true]

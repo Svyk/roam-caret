@@ -2462,11 +2462,18 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     schedule(true);
   };
 
+  const isPrimaryPointer = (event) => {
+    if (typeof event?.button === "number" && event.button !== 0) return false;
+    if (typeof event?.isPrimary === "boolean" && !event.isPrimary) return false;
+    return true;
+  };
+
   // selectionchange / keyup / mouseup. A moved caret (arrow keys, click)
   // remeasures and restarts the blink; an unmoved click only restarts it.
   // The signature is value length and selection: no geometry read.
   const onRefreshEvent = (event) => {
     const type = event?.type;
+    if (type === "mouseup" && !isPrimaryPointer(event)) return;
     if (type !== "selectionchange") noteUserInput(event);
     if (composing) return;
     if (type === "keyup" && (event.altKey || event.ctrlKey || event.metaKey || MOVING_KEYS.has(event.key))) {
@@ -2599,6 +2606,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   };
 
   const onPointerDown = (event) => {
+    if (!isPrimaryPointer(event)) return;
     clearLastKeyKind();
     const target = documentRef.activeElement;
     const src = event?.target;
@@ -2640,6 +2648,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   };
 
   const onPointerUp = (event) => {
+    if (!isPrimaryPointer(event)) return;
     const pressedEl = pointerHint.el;
     const wasPressed = pointerHint.pressed;
     if (pressedEl && wasPressed && typeof event?.clientY === "number") {
@@ -2665,6 +2674,11 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       clearPointerHint();
     }
     if (followed) settle();
+  };
+
+  const onPointerCancel = (event) => {
+    if (typeof event?.isPrimary === "boolean" && !event.isPrimary) return;
+    clearPointerHint();
   };
 
   const onFullscreenChange = () => {
@@ -2928,6 +2942,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     ["animationstart", onMotionStart, true],
     ["pointermove", onPointerMove, true],
     ["pointerup", onPointerUp, true],
+    ["pointercancel", onPointerCancel, SCROLL_OPTS],
     ["fullscreenchange", onFullscreenChange, false],
     ["close", onTopLayerEvent, true],
     ["toggle", onTopLayerEvent, true],

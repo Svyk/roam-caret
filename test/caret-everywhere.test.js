@@ -6440,3 +6440,124 @@ test("R7-1: goal column matches Chromium across all truth-r6 sequences (lazy set
     f.lite.dispose();
   }
 });
+
+test("R7-2 (R6-F1): pointer hint records only primary button/pointer and clears on pointercancel; right-click leaves caret place unchanged", () => {
+  const text = "alpha bravo charlie delta ";
+  const lineH = 20;
+  const env = createFakeEnv();
+  const raf = rafQueue(env.win);
+  let latest = null;
+  let measureCalls = 0;
+  const subs = new Set();
+  const measurer = {
+    measure(el, opts) {
+      measureCalls += 1;
+      const pos = el.selectionStart ?? 0;
+      const box = el.getBoundingClientRect();
+      let rowIdx = pos < 12 ? 0 : 1;
+      let localX = pos < 12 ? pos * 8 : (pos - 12) * 8;
+      let wrapAffinity = null;
+      if (pos === 12) {
+        const aff = opts?.affinity;
+        let pickUp = false;
+        if (aff?.mode === "upstream") pickUp = true;
+        else if (aff?.mode === "pointer" && Number.isFinite(aff.clientY)) {
+          const upCenter = box.top + lineH / 2;
+          const downCenter = box.top + lineH + lineH / 2;
+          pickUp = Math.abs(aff.clientY - upCenter) < Math.abs(aff.clientY - downCenter);
+        }
+        if (pickUp) {
+          rowIdx = 0;
+          localX = 96;
+          wrapAffinity = "upstream";
+        } else {
+          rowIdx = 1;
+          localX = 0;
+          wrapAffinity = "downstream";
+        }
+      }
+      const rect = {
+        x: box.left + localX,
+        y: box.top + rowIdx * lineH,
+        width: 8,
+        height: lineH,
+        visible: true,
+        glyph: wrapAffinity === "upstream" ? "" : (text[pos] || ""),
+        color: "rgb(20, 20, 20)",
+        fontSize: "14px",
+        fontFamily: "Inter",
+        box,
+        el,
+        pos,
+        markerLeft: localX,
+        markerTop: rowIdx * lineH,
+        wrapAffinity,
+      };
+      latest = rect;
+      for (const fn of subs) fn(rect);
+      return rect;
+    },
+    latest() { return latest; },
+    clear() { latest = null; for (const fn of subs) fn(null); },
+    subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+    invalidate() {},
+  };
+  const settings = { ...DEFAULTS, cursorStyle: "Box", hideNativeCaret: true };
+  const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+  const block = makeField({
+    tagName: "TEXTAREA",
+    className: "rm-block__input",
+    parent: env.body,
+    doc: env.doc,
+    box: { left: 100, top: 100, width: 120, height: 60 },
+  });
+  block.value = text;
+  block.selectionStart = 12;
+  block.selectionEnd = 12;
+  env.doc.activeElement = block;
+  env.fireDoc("focusin", { target: block });
+  for (let i = 0; i < 6; i += 1) raf.flush();
+  assert.equal(measurer.latest().y, 120, "starts on Row 1 start (downstream)");
+  assert.equal(measurer.latest().x, 100);
+
+  // 1. Right-click (button: 2) over Row 0 leaves caret on Row 1 start and schedules no measure:
+  measureCalls = 0;
+  env.fireDoc("pointerdown", { target: block, button: 2, isPrimary: true, clientY: 105, isTrusted: true });
+  env.fireDoc("mousedown", { target: block, button: 2, clientY: 105, isTrusted: true });
+  raf.flush();
+  env.fireDoc("pointerup", { target: block, button: 2, isPrimary: true, clientY: 105, isTrusted: true });
+  env.fireDoc("mouseup", { target: block, button: 2, clientY: 105, isTrusted: true });
+  raf.flush();
+  assert.equal(measureCalls, 0, "right-click does not measure or disturb caret");
+  assert.equal(measurer.latest().y, 120, "right-click leaves caret on Row 1 start");
+  assert.equal(measurer.latest().x, 100);
+
+  // 2. Middle-click (button: 1) and secondary touch (isPrimary: false) over Row 0 leave caret on Row 1 start:
+  env.fireDoc("pointerdown", { target: block, button: 1, isPrimary: true, clientY: 105, isTrusted: true });
+  env.fireDoc("mousedown", { target: block, button: 1, clientY: 105, isTrusted: true });
+  env.fireDoc("pointerup", { target: block, button: 1, isPrimary: true, clientY: 105, isTrusted: true });
+  env.fireDoc("mouseup", { target: block, button: 1, clientY: 105, isTrusted: true });
+  env.fireDoc("pointerdown", { target: block, button: 0, isPrimary: false, clientY: 105, isTrusted: true });
+  env.fireDoc("pointerup", { target: block, button: 0, isPrimary: false, clientY: 105, isTrusted: true });
+  raf.flush();
+  assert.equal(measureCalls, 0, "middle-click and non-primary pointer do not measure");
+  assert.equal(measurer.latest().y, 120, "middle-click and non-primary pointer keep Row 1 start");
+
+  // 3. Cancelled primary touch press (pointercancel) drops the pointer hint before a later script selection:
+  block.selectionStart = 0;
+  block.selectionEnd = 0;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  env.fireDoc("pointerdown", { target: block, button: 0, isPrimary: true, pointerType: "touch", clientY: 105, isTrusted: true });
+  env.fireDoc("pointercancel", { target: block, isPrimary: true, pointerType: "touch", isTrusted: true });
+  raf.flush();
+  block.selectionStart = 12;
+  block.selectionEnd = 12;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  assert.equal(measurer.latest().y, 120, "cancelled touch press drops pointer hint so later selection lands downstream");
+  assert.equal(measurer.latest().x, 100);
+
+  lite.dispose();
+  assert.equal(env.docListeners.some((l) => l.type === "pointercancel"), false, "dispose removes pointercancel listener");
+});
