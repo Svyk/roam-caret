@@ -7305,8 +7305,9 @@ function findSavedStyleKey(presets, name) {
 function uniquePresetName(name, snap, presets = {}) {
   const key = lookKey(snap);
   const free = (candidate) => {
-    if (candidate === "Custom" || hasOwn2(BUILTIN_PRESETS, candidate)) return false;
-    return !hasOwn2(presets, candidate) || lookKey(presets[candidate]) === key;
+    if (isReservedName(candidate)) return false;
+    const existing = findSavedStyleKey(presets, candidate);
+    return !existing || lookKey(presets[existing]) === key;
   };
   const base = String(name || "").trim().slice(0, MAX_PRESET_NAME) || "Imported preset";
   if (free(base)) return base;
@@ -7859,8 +7860,17 @@ var CursorSmithRuntime = class {
       await this._setStyleName(decoded.name);
       this._set({ ...snap, activePreset: decoded.name });
     } else {
-      const name = uniquePresetName(decoded.name, snap, this._settings.presets);
-      const presets = { ...this._settings.presets || {}, [name]: snap };
+      const currentPresets = this._settings.presets || {};
+      const name = uniquePresetName(decoded.name, snap, currentPresets);
+      const problem = this.styleSaveProblem(name);
+      if (problem) {
+        this.toast(problem);
+        return;
+      }
+      const existing = findSavedStyleKey(currentPresets, name);
+      const presets = { ...currentPresets };
+      if (existing && existing !== name) delete presets[existing];
+      presets[name] = snap;
       await this._setStyleName(name);
       this._set({ ...snap, activePreset: name, presets });
     }

@@ -1336,3 +1336,42 @@ test("D13: Escape during IME composition keeps Studio open, and closing with a l
     await cleanup();
   }
 });
+
+test("D14: importShareCode at 60-style limit refuses without modifying styles, and uniquePresetName avoids Current and prototype keys", async () => {
+  const snap = { ...DEFAULTS, cursorStyle: "Beam", colorDark: "#123456" };
+  for (const reserved of ["Current", "current", "__proto__", "constructor", "prototype"]) {
+    const out = uniquePresetName(reserved, snap, {});
+    assert.notEqual(out.toLowerCase(), reserved.toLowerCase(), `uniquePresetName avoids ${reserved}`);
+    assert.equal(out, `${reserved} 2`);
+  }
+
+  installMinimalDom();
+  const presets = {};
+  for (let i = 1; i <= 60; i += 1) {
+    const id = `M${String(i).padStart(2, "0")}`;
+    presets[id] = { ...DEFAULTS, colorDark: `#${String(i).padStart(6, "0")}` };
+  }
+  const api = fakeExtensionApi();
+  await api.settings.set(OPTIONS_KEY, { ...DEFAULTS, presets });
+  const cleanup = await extension.onload({ extensionAPI: api });
+  try {
+    const runtime = getRuntime();
+    const toasts = [];
+    const origToast = runtime.toast.bind(runtime);
+    runtime.toast = (msg) => { toasts.push(msg); origToast(msg); };
+    const before = JSON.stringify(runtime._settings);
+
+    for (const incomingName of ["Zebra", "A00"]) {
+      const code = presetToCode(incomingName, { ...DEFAULTS, colorDark: "#abcdef" });
+      await api.settings.set("cs-import-code", code);
+      toasts.length = 0;
+      await runtime.importShareCode();
+      assert.equal(toasts[0], runtime.styleSaveProblem(incomingName), `${incomingName}: toasts styleSaveProblem`);
+      assert.equal(JSON.stringify(runtime._settings), before, `${incomingName}: changes nothing at 60-style limit`);
+      assert.equal(Object.keys(runtime._settings.presets).length, 60);
+      assert.ok("M60" in runtime._settings.presets, "M60 was not evicted");
+    }
+  } finally {
+    await cleanup();
+  }
+});
