@@ -2025,6 +2025,8 @@ function shouldPickUpstream({
   affinity,
   upTop,
   downTop,
+  upLeft,
+  downLeft,
   lineHeightPx,
   geom,
   metrics,
@@ -2042,11 +2044,8 @@ function shouldPickUpstream({
     const downCenterY = geom.box.top + (metrics.borderTop + downTop + line.top - geom.scrollTop) * scaleY + halfH;
     return Math.abs(affinity.clientY - upCenterY) < Math.abs(affinity.clientY - downCenterY);
   }
-  if (affinity.mode === "down" && Number.isFinite(affinity.prevTop)) {
-    return affinity.prevTop < upTop - lineHeightPx * 0.5;
-  }
-  if (affinity.mode === "up" && Number.isFinite(affinity.prevTop)) {
-    return Math.abs(affinity.prevTop - downTop) <= lineHeightPx * 0.5;
+  if ((affinity.mode === "up" || affinity.mode === "down") && Number.isFinite(affinity.goalX) && Number.isFinite(upLeft) && Number.isFinite(downLeft)) {
+    return Math.abs(affinity.goalX - upLeft) < Math.abs(affinity.goalX - downLeft);
   }
   return false;
 }
@@ -2397,6 +2396,14 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     let wrapAffinity = null;
     let placed;
     if (geom.usedRange) {
+      const clampRangeLeft = (x) => {
+        let v = x;
+        if (!metrics.singleLine && Number.isFinite(contentRight)) {
+          v = Math.min(v, contentRight);
+          if (metrics.isRtl) v = Math.max(v, metrics.padLeft);
+        }
+        return v;
+      };
       let chosen = geom.rangeGeom.downstream;
       if (geom.rangeGeom.twoPlace && geom.rangeGeom.upstream) {
         const up = geom.rangeGeom.upstream;
@@ -2405,6 +2412,8 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           affinity,
           upTop: up.rawTop,
           downTop: down.rawTop,
+          upLeft: clampRangeLeft(up.rawLeft),
+          downLeft: clampRangeLeft(down.rawLeft),
           lineHeightPx: metrics.lineHeightPx,
           geom,
           metrics,
@@ -2418,12 +2427,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           wrapAffinity = "downstream";
         }
       }
-      let rangeLeft = chosen.rawLeft;
-      if (!metrics.singleLine && Number.isFinite(contentRight)) {
-        rangeLeft = Math.min(rangeLeft, contentRight);
-        if (metrics.isRtl) rangeLeft = Math.max(rangeLeft, metrics.padLeft);
-      }
-      placed = { left: rangeLeft, top: chosen.rawTop };
+      placed = { left: clampRangeLeft(chosen.rawLeft), top: chosen.rawTop };
     } else if (useInlineMarker) {
       let downLeft = geom.rawLeft;
       if (Number.isFinite(contentRight)) downLeft = Math.min(downLeft, contentRight);
@@ -2431,39 +2435,62 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       const isTwoPlace = localPos > 0 && geom.rawLeft <= metrics.padLeft + 0.5 && downTop >= geom.lineTop + metrics.lineHeightPx * 0.5;
       if (isTwoPlace) {
         const approxUpTop = downTop - metrics.lineHeightPx;
-        const pickUpstream = shouldPickUpstream({
-          affinity,
-          upTop: approxUpTop,
-          downTop,
-          lineHeightPx: metrics.lineHeightPx,
-          geom,
-          metrics,
-          line,
-          ancestor
-        });
+        const isVertical = affinity?.mode === "up" || affinity?.mode === "down";
         let upPlaced = null;
-        if (pickUpstream && setLine.node && typeof documentRef.createRange === "function") {
+        let pickUpstream = false;
+        const readUpstream = () => {
+          if (!setLine.node || typeof documentRef.createRange !== "function") return null;
           if (!caretRange) caretRange = documentRef.createRange();
           const mirrorRect = mirror.getBoundingClientRect?.();
-          if (mirrorRect) {
-            let prevSpan = charSpanBefore(linePrefix, localPos);
-            let rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
-            let steps = 0;
-            while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
-              prevSpan = charSpanBefore(linePrefix, prevSpan.start);
-              rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
-            }
-            if (rPrev) {
-              const upTop = rPrev.top - (mirrorRect.top + metrics.borderTop) + (rPrev.height - metrics.lineHeightPx) / 2;
-              if (downTop - upTop > metrics.lineHeightPx * 0.5) {
-                let upLeft = rPrev.right - (mirrorRect.left + metrics.borderLeft);
-                if (Number.isFinite(contentRight)) upLeft = Math.min(upLeft, contentRight);
-                upPlaced = { left: upLeft, top: upTop };
-              }
+          if (!mirrorRect) return null;
+          let prevSpan = charSpanBefore(linePrefix, localPos);
+          let rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
+          let steps = 0;
+          while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
+            prevSpan = charSpanBefore(linePrefix, prevSpan.start);
+            rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
+          }
+          if (!rPrev) return null;
+          const upTop = rPrev.top - (mirrorRect.top + metrics.borderTop) + (rPrev.height - metrics.lineHeightPx) / 2;
+          if (downTop - upTop <= metrics.lineHeightPx * 0.5) return null;
+          let upLeft = rPrev.right - (mirrorRect.left + metrics.borderLeft);
+          if (Number.isFinite(contentRight)) upLeft = Math.min(upLeft, contentRight);
+          return { left: upLeft, top: upTop };
+        };
+        if (isVertical) {
+          if (Number.isFinite(affinity.goalX) && affinity.goalX > downLeft + 0.5) {
+            upPlaced = readUpstream();
+            if (upPlaced) {
+              pickUpstream = shouldPickUpstream({
+                affinity,
+                upTop: upPlaced.top,
+                downTop,
+                upLeft: upPlaced.left,
+                downLeft,
+                lineHeightPx: metrics.lineHeightPx,
+                geom,
+                metrics,
+                line,
+                ancestor
+              });
             }
           }
+        } else {
+          pickUpstream = shouldPickUpstream({
+            affinity,
+            upTop: approxUpTop,
+            downTop,
+            upLeft: NaN,
+            downLeft,
+            lineHeightPx: metrics.lineHeightPx,
+            geom,
+            metrics,
+            line,
+            ancestor
+          });
+          if (pickUpstream) upPlaced = readUpstream();
         }
-        if (upPlaced) {
+        if (pickUpstream && upPlaced) {
           placed = upPlaced;
           wrapAffinity = "upstream";
         } else {
@@ -2526,6 +2553,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       box: geom.box,
       el,
       pos: start,
+      markerLeft: placed.left,
       markerTop: placed.top,
       wrapAffinity
     };
@@ -3695,10 +3723,10 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let focusPulse = false;
   const nav = windowRef?.navigator || globalThis.navigator;
   const isMac = /Mac|iPhone|iPad|iPod/i.test(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
-  const lastPlaced = { el: null, len: -1, top: 0 };
+  const goalColumn = { el: null, len: -1, x: NaN, pos: -1, inRun: false };
   const pointerHint = { active: false, clientY: 0 };
   const savedUpstream = { el: null, pos: -1, len: -1 };
-  const affinitySpec = { mode: "", clientY: NaN, prevTop: NaN };
+  const affinitySpec = { mode: "", clientY: NaN, goalX: NaN };
   const affinityMeasureOpts = { verified: true, affinity: null };
   let lastKeyKind = "";
   let pointerPressedEl = null;
@@ -3735,9 +3763,15 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const clearLastKeyKind = () => {
     lastKeyKind = "";
   };
+  const clearGoalColumn = () => {
+    goalColumn.el = null;
+    goalColumn.len = -1;
+    goalColumn.x = NaN;
+    goalColumn.pos = -1;
+    goalColumn.inRun = false;
+  };
   const clearWrapAffinity = () => {
-    lastPlaced.el = null;
-    lastPlaced.len = -1;
+    clearGoalColumn();
     pointerPressedEl = null;
     clearPointerHint();
     clearSavedUpstream();
@@ -4077,17 +4111,17 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (hasPointer) {
       affinitySpec.mode = "pointer";
       affinitySpec.clientY = pointerY;
-      affinitySpec.prevTop = NaN;
+      affinitySpec.goalX = NaN;
       affinityMeasureOpts.affinity = affinitySpec;
       measureOpts = affinityMeasureOpts;
     } else if (keyKind) {
       if (keyKind === "line-end") {
         affinityMeasureOpts.affinity = UPSTREAM_AFFINITY;
         measureOpts = affinityMeasureOpts;
-      } else if ((keyKind === "up" || keyKind === "down") && lastPlaced.el === target && lastPlaced.len === curLen) {
+      } else if ((keyKind === "up" || keyKind === "down") && goalColumn.el === target && goalColumn.len === curLen && Number.isFinite(goalColumn.x)) {
         affinitySpec.mode = keyKind;
         affinitySpec.clientY = NaN;
-        affinitySpec.prevTop = lastPlaced.top;
+        affinitySpec.goalX = goalColumn.x;
         affinityMeasureOpts.affinity = affinitySpec;
         measureOpts = affinityMeasureOpts;
       }
@@ -4100,9 +4134,21 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const rect = measurer.measure(target, measureOpts);
     if (rect) {
       const placedPos = rect.pos ?? curPos;
-      lastPlaced.el = target;
-      lastPlaced.len = curLen;
-      lastPlaced.top = Number.isFinite(rect.markerTop) ? rect.markerTop : 0;
+      const placedX = Number.isFinite(rect.markerLeft) ? rect.markerLeft : NaN;
+      const isVerticalKey = keyKind === "up" || keyKind === "down";
+      const keepGoal = isVerticalKey && goalColumn.el === target && goalColumn.len === curLen && Number.isFinite(goalColumn.x) || !isVerticalKey && !keyKind && !hasPointer && goalColumn.inRun && goalColumn.el === target && goalColumn.len === curLen && goalColumn.pos === placedPos && Number.isFinite(goalColumn.x);
+      if (keepGoal) {
+        goalColumn.pos = placedPos;
+        goalColumn.inRun = true;
+      } else if (isVerticalKey) {
+        clearGoalColumn();
+      } else {
+        goalColumn.el = target;
+        goalColumn.len = curLen;
+        goalColumn.x = placedX;
+        goalColumn.pos = placedPos;
+        goalColumn.inRun = false;
+      }
       if (rect.wrapAffinity === "upstream") {
         savedUpstream.el = target;
         savedUpstream.pos = placedPos;
@@ -4110,8 +4156,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       } else if (savedUpstream.el !== null) {
         clearSavedUpstream();
       }
-    } else if (savedUpstream.el !== null) {
-      clearSavedUpstream();
+    } else {
+      clearGoalColumn();
+      if (savedUpstream.el !== null) clearSavedUpstream();
     }
     followedBox = rect?.box || null;
     if (rect?.color) {
@@ -4214,7 +4261,6 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (wasDirty) measureAndApply(documentRef.activeElement, ping);
     else settleCheck();
     clearPointerHint();
-    clearLastKeyKind();
     continueSettle();
   };
   function requestFrame() {
@@ -4526,7 +4572,16 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     if (!forceRemeasure && target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
       clearPointerHint();
-      if (type === "keyup") clearLastKeyKind();
+      if (type === "keyup") {
+        if (lastKeyKind && lastKeyKind !== "up" && lastKeyKind !== "down" && goalColumn.inRun) {
+          const latest = measurer.latest?.();
+          if (latest && latest.el === target && Number.isFinite(latest.markerLeft)) {
+            goalColumn.x = latest.markerLeft;
+          }
+          goalColumn.inRun = false;
+        }
+        clearLastKeyKind();
+      }
       if (type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }
@@ -4547,8 +4602,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       const contains = typeof source.contains === "function" ? source.contains(target) : source === target;
       if (!contains) return;
     }
-    clearPointerHint();
-    clearLastKeyKind();
+    if (!(frame && dirty)) clearPointerHint();
     invalidateHitTest();
     schedule(false);
   };
@@ -4568,6 +4622,13 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       hit = src;
     }
     if (hit && typeof event?.clientY === "number") {
+      if (hit === target && goalColumn.inRun) {
+        const latest = measurer.latest?.();
+        if (latest && latest.el === target && Number.isFinite(latest.markerLeft)) {
+          goalColumn.x = latest.markerLeft;
+        }
+        goalColumn.inRun = false;
+      }
       pointerHint.active = true;
       pointerHint.clientY = event.clientY;
       pointerPressedEl = hit;
@@ -4857,8 +4918,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const target = documentRef.activeElement || active;
     if (!target || !isCaretHost(target) || !target.closest?.(".pxd-root")) return;
     measurer.invalidate?.();
-    clearPointerHint();
-    clearLastKeyKind();
+    if (!(frame && dirty)) clearPointerHint();
     invalidateHitTest();
     hide();
     schedule(false);

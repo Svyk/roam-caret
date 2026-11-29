@@ -616,6 +616,8 @@ function shouldPickUpstream({
   affinity,
   upTop,
   downTop,
+  upLeft,
+  downLeft,
   lineHeightPx,
   geom,
   metrics,
@@ -635,11 +637,13 @@ function shouldPickUpstream({
     const downCenterY = geom.box.top + (metrics.borderTop + downTop + line.top - geom.scrollTop) * scaleY + halfH;
     return Math.abs(affinity.clientY - upCenterY) < Math.abs(affinity.clientY - downCenterY);
   }
-  if (affinity.mode === "down" && Number.isFinite(affinity.prevTop)) {
-    return affinity.prevTop < upTop - lineHeightPx * 0.5;
-  }
-  if (affinity.mode === "up" && Number.isFinite(affinity.prevTop)) {
-    return Math.abs(affinity.prevTop - downTop) <= lineHeightPx * 0.5;
+  if (
+    (affinity.mode === "up" || affinity.mode === "down")
+    && Number.isFinite(affinity.goalX)
+    && Number.isFinite(upLeft)
+    && Number.isFinite(downLeft)
+  ) {
+    return Math.abs(affinity.goalX - upLeft) < Math.abs(affinity.goalX - downLeft);
   }
   return false;
 }
@@ -1064,6 +1068,14 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     let wrapAffinity = null;
     let placed;
     if (geom.usedRange) {
+      const clampRangeLeft = (x) => {
+        let v = x;
+        if (!metrics.singleLine && Number.isFinite(contentRight)) {
+          v = Math.min(v, contentRight);
+          if (metrics.isRtl) v = Math.max(v, metrics.padLeft);
+        }
+        return v;
+      };
       let chosen = geom.rangeGeom.downstream;
       if (geom.rangeGeom.twoPlace && geom.rangeGeom.upstream) {
         const up = geom.rangeGeom.upstream;
@@ -1072,6 +1084,8 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           affinity,
           upTop: up.rawTop,
           downTop: down.rawTop,
+          upLeft: clampRangeLeft(up.rawLeft),
+          downLeft: clampRangeLeft(down.rawLeft),
           lineHeightPx: metrics.lineHeightPx,
           geom,
           metrics,
@@ -1085,12 +1099,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           wrapAffinity = "downstream";
         }
       }
-      let rangeLeft = chosen.rawLeft;
-      if (!metrics.singleLine && Number.isFinite(contentRight)) {
-        rangeLeft = Math.min(rangeLeft, contentRight);
-        if (metrics.isRtl) rangeLeft = Math.max(rangeLeft, metrics.padLeft);
-      }
-      placed = { left: rangeLeft, top: chosen.rawTop };
+      placed = { left: clampRangeLeft(chosen.rawLeft), top: chosen.rawTop };
     } else if (useInlineMarker) {
       let downLeft = geom.rawLeft;
       if (Number.isFinite(contentRight)) downLeft = Math.min(downLeft, contentRight);
@@ -1100,39 +1109,62 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         && downTop >= geom.lineTop + metrics.lineHeightPx * 0.5;
       if (isTwoPlace) {
         const approxUpTop = downTop - metrics.lineHeightPx;
-        const pickUpstream = shouldPickUpstream({
-          affinity,
-          upTop: approxUpTop,
-          downTop,
-          lineHeightPx: metrics.lineHeightPx,
-          geom,
-          metrics,
-          line,
-          ancestor,
-        });
+        const isVertical = affinity?.mode === "up" || affinity?.mode === "down";
         let upPlaced = null;
-        if (pickUpstream && setLine.node && typeof documentRef.createRange === "function") {
+        let pickUpstream = false;
+        const readUpstream = () => {
+          if (!setLine.node || typeof documentRef.createRange !== "function") return null;
           if (!caretRange) caretRange = documentRef.createRange();
           const mirrorRect = mirror.getBoundingClientRect?.();
-          if (mirrorRect) {
-            let prevSpan = charSpanBefore(linePrefix, localPos);
-            let rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
-            let steps = 0;
-            while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
-              prevSpan = charSpanBefore(linePrefix, prevSpan.start);
-              rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
-            }
-            if (rPrev) {
-              const upTop = rPrev.top - (mirrorRect.top + metrics.borderTop) + (rPrev.height - metrics.lineHeightPx) / 2;
-              if (downTop - upTop > metrics.lineHeightPx * 0.5) {
-                let upLeft = rPrev.right - (mirrorRect.left + metrics.borderLeft);
-                if (Number.isFinite(contentRight)) upLeft = Math.min(upLeft, contentRight);
-                upPlaced = { left: upLeft, top: upTop };
-              }
+          if (!mirrorRect) return null;
+          let prevSpan = charSpanBefore(linePrefix, localPos);
+          let rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
+          let steps = 0;
+          while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
+            prevSpan = charSpanBefore(linePrefix, prevSpan.start);
+            rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
+          }
+          if (!rPrev) return null;
+          const upTop = rPrev.top - (mirrorRect.top + metrics.borderTop) + (rPrev.height - metrics.lineHeightPx) / 2;
+          if (downTop - upTop <= metrics.lineHeightPx * 0.5) return null;
+          let upLeft = rPrev.right - (mirrorRect.left + metrics.borderLeft);
+          if (Number.isFinite(contentRight)) upLeft = Math.min(upLeft, contentRight);
+          return { left: upLeft, top: upTop };
+        };
+        if (isVertical) {
+          if (Number.isFinite(affinity.goalX) && affinity.goalX > downLeft + 0.5) {
+            upPlaced = readUpstream();
+            if (upPlaced) {
+              pickUpstream = shouldPickUpstream({
+                affinity,
+                upTop: upPlaced.top,
+                downTop,
+                upLeft: upPlaced.left,
+                downLeft,
+                lineHeightPx: metrics.lineHeightPx,
+                geom,
+                metrics,
+                line,
+                ancestor,
+              });
             }
           }
+        } else {
+          pickUpstream = shouldPickUpstream({
+            affinity,
+            upTop: approxUpTop,
+            downTop,
+            upLeft: NaN,
+            downLeft,
+            lineHeightPx: metrics.lineHeightPx,
+            geom,
+            metrics,
+            line,
+            ancestor,
+          });
+          if (pickUpstream) upPlaced = readUpstream();
         }
-        if (upPlaced) {
+        if (pickUpstream && upPlaced) {
           placed = upPlaced;
           wrapAffinity = "upstream";
         } else {
@@ -1195,6 +1227,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       box: geom.box,
       el,
       pos: start,
+      markerLeft: placed.left,
       markerTop: placed.top,
       wrapAffinity,
     };

@@ -4132,6 +4132,10 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
           const downRow = rows[boundary];
           const upTop = upRow.top;
           const downTop = downRow.top;
+          const upX = Math.min(boxLeft + contentW, rowStart(upRow.vis) + (upRow.vis + 1) * 8);
+          const downX = rowStart(downRow.vis);
+          const upLocalX = upX - boxLeft;
+          const downLocalX = downX - boxLeft;
           const aff = opts?.affinity;
           let pickUp = false;
           if (aff?.mode === "upstream") {
@@ -4140,18 +4144,16 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
             const upCenter = box.top + upTop + lineH / 2;
             const downCenter = box.top + downTop + lineH / 2;
             pickUp = Math.abs(aff.clientY - upCenter) < Math.abs(aff.clientY - downCenter);
-          } else if (aff?.mode === "down" && Number.isFinite(aff.prevTop)) {
-            pickUp = aff.prevTop < upTop - lineH * 0.5;
-          } else if (aff?.mode === "up" && Number.isFinite(aff.prevTop)) {
-            pickUp = Math.abs(aff.prevTop - downTop) <= lineH * 0.5;
+          } else if ((aff?.mode === "down" || aff?.mode === "up") && Number.isFinite(aff.goalX)) {
+            pickUp = Math.abs(aff.goalX - upLocalX) < Math.abs(aff.goalX - downLocalX);
           }
           if (pickUp) {
             rowIdx = boundary - 1;
-            x = Math.min(boxLeft + contentW, rowStart(upRow.vis) + (upRow.vis + 1) * 8);
+            x = upX;
             wrapAffinity = "upstream";
           } else {
             rowIdx = boundary;
-            x = rowStart(downRow.vis);
+            x = downX;
             wrapAffinity = "downstream";
           }
         } else {
@@ -4174,6 +4176,7 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
           box,
           el,
           pos,
+          markerLeft: x - boxLeft,
           markerTop,
           wrapAffinity,
         };
@@ -4286,9 +4289,9 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     raf.flush();
     assert.equal(measurer.latest().y, boxTop + lineH, `${align}: R3-F2 Cmd+Tab back into window never flips`);
 
-    // ArrowDown from 1 line above line N (Row 1, top=20 -> above Row 2): upstream (Row 2 end).
-    block.selectionStart = idxRow1 + 2;
-    block.selectionEnd = idxRow1 + 2;
+    // ArrowDown from right side of Row 1 into Row 2 end (goal column near right edge): upstream (Row 2 end).
+    block.selectionStart = idxRow2 - 2;
+    block.selectionEnd = idxRow2 - 2;
     env.fireDoc("selectionchange", {});
     raf.flush();
     env.fireDoc("keydown", { key: "ArrowDown", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
@@ -4296,11 +4299,11 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     block.selectionEnd = idxRow3;
     env.fireDoc("selectionchange", {});
     raf.flush();
-    assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}: ArrowDown from 1 line above line N picks line N end (even on key hold)`);
+    assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}: ArrowDown from right side of Row 1 picks Row 2 end (goal column)`);
 
-    // ArrowDown from 2 lines above line N (Row 0, top=0 -> above Row 2): upstream (Row 2 end).
-    block.selectionStart = 4;
-    block.selectionEnd = 4;
+    // PageDown from right side of Row 0 into Row 2 end (goal column near right edge): upstream (Row 2 end).
+    block.selectionStart = idxRow1 - 2;
+    block.selectionEnd = idxRow1 - 2;
     env.fireDoc("selectionchange", {});
     raf.flush();
     env.fireDoc("keydown", { key: "PageDown", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
@@ -4308,12 +4311,12 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     block.selectionEnd = idxRow3;
     env.fireDoc("selectionchange", {});
     raf.flush();
-    assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}: PageDown from 2 lines above line N picks line N end`);
+    assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}: PageDown from right side of Row 0 picks Row 2 end (goal column)`);
 
     // ArrowUp onto idxRow1 (between Row 0 top=0 and Row 1 top=20):
-    // From 1 line below line N+1 (Row 2, top=40 -> below Row 1): downstream (Row 1 start).
-    block.selectionStart = idxRow2 + 2;
-    block.selectionEnd = idxRow2 + 2;
+    // From left side of Row 2 (goal column near left edge): downstream (Row 1 start).
+    block.selectionStart = idxRow2;
+    block.selectionEnd = idxRow2;
     env.fireDoc("selectionchange", {});
     raf.flush();
     env.fireDoc("keydown", { key: "ArrowUp", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
@@ -4321,11 +4324,11 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     block.selectionEnd = idxRow1;
     env.fireDoc("selectionchange", {});
     raf.flush();
-    assert.equal(measurer.latest().y, boxTop + lineH, `${align}: ArrowUp from 1 line below line N+1 picks line N+1 start`);
+    assert.equal(measurer.latest().y, boxTop + lineH, `${align}: ArrowUp from left side of Row 2 picks Row 1 start (goal column)`);
 
-    // From 2 lines below line N+1 (Row 3, top=60 -> below Row 1): downstream (Row 1 start).
-    block.selectionStart = text.length - 1;
-    block.selectionEnd = text.length - 1;
+    // PageUp from left side of Row 3 (goal column near left edge): downstream (Row 1 start).
+    block.selectionStart = idxRow3;
+    block.selectionEnd = idxRow3;
     env.fireDoc("selectionchange", {});
     raf.flush();
     env.fireDoc("keydown", { key: "PageUp", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
@@ -4333,7 +4336,7 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     block.selectionEnd = idxRow1;
     env.fireDoc("selectionchange", {});
     raf.flush();
-    assert.equal(measurer.latest().y, boxTop + lineH, `${align}: PageUp from 2 lines below line N+1 picks line N+1 start`);
+    assert.equal(measurer.latest().y, boxTop + lineH, `${align}: PageUp from left side of Row 3 picks Row 1 start (goal column)`);
 
     // Rule 1: click at end of line N when caret is ALREADY at k (drawn on line N+1) -> moves to end of line N!
     measurer.resetCalls();
@@ -4928,26 +4931,28 @@ test("R5-2: passive capture keydown listener reads only allowed event fields and
           const downRow = rows[boundary];
           const upTop = upRow.top;
           const downTop = downRow.top;
+          const upX = Math.min(boxLeft + contentW, boxLeft + (upRow.vis + 1) * 8);
+          const downX = boxLeft;
+          const upLocalX = upX - boxLeft;
+          const downLocalX = downX - boxLeft;
           const aff = opts?.affinity;
           let pickUp = false;
           if (aff?.mode === "upstream") {
             pickUp = true;
           } else if (aff?.mode === "pointer" && Number.isFinite(aff.clientY)) {
-            const upCenter = box.top + upTop + lineH / 2;
-            const downCenter = box.top + downTop + lineH / 2;
+            const upCenter = box.top + upTop - (el.scrollTop || 0) + lineH / 2;
+            const downCenter = box.top + downTop - (el.scrollTop || 0) + lineH / 2;
             pickUp = Math.abs(aff.clientY - upCenter) < Math.abs(aff.clientY - downCenter);
-          } else if (aff?.mode === "down" && Number.isFinite(aff.prevTop)) {
-            pickUp = aff.prevTop < upTop - lineH * 0.5;
-          } else if (aff?.mode === "up" && Number.isFinite(aff.prevTop)) {
-            pickUp = Math.abs(aff.prevTop - downTop) <= lineH * 0.5;
+          } else if ((aff?.mode === "down" || aff?.mode === "up") && Number.isFinite(aff.goalX)) {
+            pickUp = Math.abs(aff.goalX - upLocalX) < Math.abs(aff.goalX - downLocalX);
           }
           if (pickUp) {
             rowIdx = boundary - 1;
-            x = Math.min(boxLeft + contentW, boxLeft + (upRow.vis + 1) * 8);
+            x = upX;
             wrapAffinity = "upstream";
           } else {
             rowIdx = boundary;
-            x = boxLeft;
+            x = downX;
             wrapAffinity = "downstream";
           }
         } else {
@@ -4958,7 +4963,7 @@ test("R5-2: passive capture keydown listener reads only allowed event fields and
         const markerTop = rows[rowIdx].top;
         const rect = {
           x,
-          y: box.top + markerTop,
+          y: box.top + markerTop - (el.scrollTop || 0),
           width: 8,
           height: lineH,
           visible: true,
@@ -4969,6 +4974,7 @@ test("R5-2: passive capture keydown listener reads only allowed event fields and
           box,
           el,
           pos,
+          markerLeft: x - boxLeft,
           markerTop,
           wrapAffinity,
         };
@@ -5415,4 +5421,299 @@ test("R5-4: existing ResizeObserver watches focused field's clip chain on focus,
     globalThis.requestAnimationFrame = origRaf;
     globalThis.cancelAnimationFrame = origCaf;
   }
+});
+
+test("R6-1: vertical moves use goal column across rows and keep key kind through the move's own scroll", () => {
+  // Six soft-wrapped rows (8px/char, 120px box, lineH=20):
+  // Row 0 (top   0): "alpha bravo "      ( 0..12, end localX  96)
+  // Row 1 (top  20): "charlie delta "    (12..26, end localX 112)
+  // Row 2 (top  40): "to "               (26..29, end localX  24 — very short! < half of Row 1's 112)
+  // Row 3 (top  60): "extraordinary "    (29..43, end localX 112)
+  // Row 4 (top  80): "tiny "             (43..48, end localX  40)
+  // Row 5 (top 100): "final"             (48..53, end localX  40)
+  const text = "alpha bravo charlie delta to extraordinary tiny final";
+  const rows = [
+    { start: 0, end: 12, endX: 96, top: 0 },
+    { start: 12, end: 26, endX: 112, top: 20 },
+    { start: 26, end: 29, endX: 24, top: 40 },
+    { start: 29, end: 43, endX: 112, top: 60 },
+    { start: 43, end: 48, endX: 40, top: 80 },
+    { start: 48, end: 53, endX: 40, top: 100 },
+  ];
+  const lineH = 20;
+  const boxLeft = 100;
+  const boxTop = 100;
+  const contentW = 120;
+
+  const makeSixRowMeasurer = () => {
+    let latest = null;
+    const subs = new Set();
+    return {
+      measure(el, opts) {
+        const pos = el.selectionStart ?? 0;
+        const box = el.getBoundingClientRect();
+        const scrollTop = el.scrollTop || 0;
+        const boundary = rows.findIndex((r, idx) => idx > 0 && r.start === pos);
+        let rowIdx;
+        let localX;
+        let wrapAffinity = null;
+        if (boundary > 0) {
+          const upRow = rows[boundary - 1];
+          const downRow = rows[boundary];
+          const upLocalX = upRow.endX;
+          const downLocalX = 0;
+          const aff = opts?.affinity;
+          let pickUp = false;
+          if (aff?.mode === "upstream") {
+            pickUp = true;
+          } else if (aff?.mode === "pointer" && Number.isFinite(aff.clientY)) {
+            const upCenter = box.top + upRow.top - scrollTop + lineH / 2;
+            const downCenter = box.top + downRow.top - scrollTop + lineH / 2;
+            pickUp = Math.abs(aff.clientY - upCenter) < Math.abs(aff.clientY - downCenter);
+          } else if ((aff?.mode === "up" || aff?.mode === "down") && Number.isFinite(aff.goalX)) {
+            pickUp = Math.abs(aff.goalX - upLocalX) < Math.abs(aff.goalX - downLocalX);
+          }
+          if (pickUp) {
+            rowIdx = boundary - 1;
+            localX = upLocalX;
+            wrapAffinity = "upstream";
+          } else {
+            rowIdx = boundary;
+            localX = downLocalX;
+            wrapAffinity = "downstream";
+          }
+        } else {
+          rowIdx = rows.findIndex((r) => pos >= r.start && pos < r.end);
+          if (rowIdx < 0) rowIdx = rows.length - 1;
+          localX = (pos - rows[rowIdx].start) * 8;
+        }
+        const markerTop = rows[rowIdx].top;
+        const rect = {
+          x: box.left + localX,
+          y: box.top + markerTop - scrollTop,
+          width: 8,
+          height: lineH,
+          visible: true,
+          glyph: wrapAffinity === "upstream" ? "" : (text[pos] || ""),
+          color: "rgb(20, 20, 20)",
+          fontSize: "14px",
+          fontFamily: "Inter",
+          box,
+          el,
+          pos,
+          markerLeft: localX,
+          markerTop,
+          wrapAffinity,
+        };
+        latest = rect;
+        for (const fn of subs) fn(rect);
+        return rect;
+      },
+      latest() { return latest; },
+      clear() { latest = null; for (const fn of subs) fn(null); },
+      subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+      invalidate() {},
+    };
+  };
+
+  const env = createFakeEnv();
+  env.win.navigator = { platform: "MacIntel" };
+  const raf = rafQueue(env.win);
+  const measurer = makeSixRowMeasurer();
+  const settings = { ...DEFAULTS, cursorStyle: "Box", hideNativeCaret: true };
+  const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+
+  const block = makeField({
+    tagName: "TEXTAREA",
+    className: "rm-block__input",
+    parent: env.body,
+    doc: env.doc,
+    box: { left: boxLeft, top: boxTop, width: contentW, height: 120 },
+  });
+  block.value = text;
+  block.selectionStart = 0;
+  block.selectionEnd = 0;
+  block.scrollTop = 0;
+  env.doc.activeElement = block;
+  env.fireDoc("focusin", { target: block });
+  for (let i = 0; i < 6; i += 1) raf.flush();
+
+  const pressKeyBrowserOrder = (key, newPos, { scrollTop = null, flush = true, keyup = true, metaKey = false } = {}) => {
+    env.fireDoc("keydown", { key, metaKey, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
+    if (newPos != null) {
+      block.selectionStart = newPos;
+      block.selectionEnd = newPos;
+      env.fireDoc("selectionchange", {});
+    }
+    if (scrollTop != null) {
+      block.scrollTop = scrollTop;
+      env.fireWin("scroll", { target: block });
+    }
+    if (flush) raf.flush();
+    if (keyup) env.fireDoc("keyup", { key, metaKey, target: block, isTrusted: true });
+  };
+
+  // 1. ArrowDown held from index 0 down five rows with 1, 2, and 3 presses per frame: always start of row.
+  for (const batch of [1, 2, 3]) {
+    block.selectionStart = 0;
+    block.selectionEnd = 0;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    let row = 0;
+    while (row < rows.length - 1) {
+      const steps = Math.min(batch, rows.length - 1 - row);
+      for (let s = 0; s < steps; s += 1) {
+        row += 1;
+        pressKeyBrowserOrder("ArrowDown", rows[row].start, { flush: false, keyup: false });
+      }
+      raf.flush();
+      assert.equal(measurer.latest().x, boxLeft, `batch=${batch} ArrowDown to row ${row} stays at left edge`);
+      assert.equal(measurer.latest().y, boxTop + row * lineH, `batch=${batch} ArrowDown lands on row ${row}`);
+    }
+    env.fireDoc("keyup", { key: "ArrowDown", target: block, isTrusted: true });
+  }
+
+  // Also coalesced 2 ArrowUp presses in one frame from index at left edge (Row 5 -> Row 3) and from right end (Row 3 -> Row 1).
+  block.selectionStart = rows[5].start;
+  block.selectionEnd = rows[5].start;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("ArrowUp", rows[4].start, { flush: false, keyup: false });
+  pressKeyBrowserOrder("ArrowUp", rows[3].start, { flush: false, keyup: false });
+  raf.flush();
+  env.fireDoc("keyup", { key: "ArrowUp", target: block, isTrusted: true });
+  assert.equal(measurer.latest().x, boxLeft, "2 coalesced ArrowUp from left edge stays at Row 3 start");
+  assert.equal(measurer.latest().y, boxTop + 3 * lineH);
+
+  // 2. Goal column kept through a very short row and back to a long row, then reversed with ArrowDown:
+  //    Start at right end of long Row 3 (pos=41, localX=96).
+  //    ArrowUp #1 -> Row 2 ("to ", end localX=24): lands on Row 2 end (x=124, y=140).
+  //    ArrowUp #2 -> Row 1 ("charlie delta ", end localX=112): goal column is STILL 96 (NOT 24!),
+  //      so |96-112|=16 < |96-0|=96 -> lands on Row 1 end (x=212, y=120), NOT Row 2 start!
+  //    ArrowDown #1 -> Row 2 end (x=124, y=140).
+  //    ArrowDown #2 -> Row 3 end (pos=43, end localX=112 -> x=212, y=160).
+  block.selectionStart = 41; // Row 3 localX = 96
+  block.selectionEnd = 41;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  assert.equal(measurer.latest().x, boxLeft + 96);
+
+  pressKeyBrowserOrder("ArrowUp", rows[3].start); // boundary 29 (Row 2 end vs Row 3 start)
+  assert.equal(measurer.latest().y, boxTop + 2 * lineH, "ArrowUp into short Row 2 lands on Row 2 end");
+  assert.equal(measurer.latest().x, boxLeft + 24);
+
+  pressKeyBrowserOrder("ArrowUp", rows[2].start); // boundary 26 (Row 1 end vs Row 2 start)
+  assert.equal(measurer.latest().y, boxTop + 1 * lineH, "ArrowUp into long Row 1 keeps goal column 96 (lands on Row 1 end, not Row 2 start)");
+  assert.equal(measurer.latest().x, boxLeft + 112);
+
+  pressKeyBrowserOrder("ArrowDown", rows[3].start); // back to boundary 29 (Row 2 end)
+  assert.equal(measurer.latest().y, boxTop + 2 * lineH, "ArrowDown back into short Row 2 lands on Row 2 end");
+  assert.equal(measurer.latest().x, boxLeft + 24);
+
+  pressKeyBrowserOrder("ArrowDown", rows[4].start); // boundary 43 (Row 3 end vs Row 4 start)
+  assert.equal(measurer.latest().y, boxTop + 3 * lineH, "second ArrowDown into long Row 3 lands on Row 3 end");
+  assert.equal(measurer.latest().x, boxLeft + 112);
+
+  // 3. PageDown and PageUp across 3 rows from left edge AND from x past the end of the landing row:
+  //    (a) PageDown from left edge Row 0 (pos=0, goalX=0) -> Row 3 start (pos=29): lands on Row 3 start!
+  block.selectionStart = 0;
+  block.selectionEnd = 0;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("PageDown", rows[3].start);
+  assert.equal(measurer.latest().y, boxTop + 3 * lineH, "PageDown 3 rows from left edge lands on Row 3 start");
+  assert.equal(measurer.latest().x, boxLeft);
+
+  //    (b) PageUp from left edge Row 4 (pos=43 downstream, goalX=0) -> Row 1 start (pos=12): lands on Row 1 start!
+  block.selectionStart = rows[4].start;
+  block.selectionEnd = rows[4].start;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("PageUp", rows[1].start);
+  assert.equal(measurer.latest().y, boxTop + lineH, "PageUp 3 rows from left edge lands on Row 1 start");
+  assert.equal(measurer.latest().x, boxLeft);
+
+  //    (c) PageDown from right side of Row 1 (pos=24, localX=96) across 3 rows into short Row 4 end (pos=48, endX=40): lands on Row 4 end!
+  block.selectionStart = 24;
+  block.selectionEnd = 24;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("PageDown", rows[5].start);
+  assert.equal(measurer.latest().y, boxTop + 4 * lineH, "PageDown 3 rows from right side lands on Row 4 end");
+  assert.equal(measurer.latest().x, boxLeft + 40);
+
+  //    (d) PageUp from right side of Row 3 (pos=41, localX=96) across 3 rows into Row 0 end (pos=12, endX=96): lands on Row 0 end!
+  block.selectionStart = 41;
+  block.selectionEnd = 41;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("PageUp", rows[1].start);
+  assert.equal(measurer.latest().y, boxTop, "PageUp 3 rows from right side lands on Row 0 end");
+  assert.equal(measurer.latest().x, boxLeft + 96);
+
+  // 4. ArrowUp that scrolls the field by 1px and by a whole row (20px), plus End/PageUp that scrolls:
+  //    (a) 1px scroll during ArrowUp from right side of Row 1 (pos=24) into Row 0 end (pos=12):
+  block.scrollTop = 1;
+  block.selectionStart = 24;
+  block.selectionEnd = 24;
+  env.fireWin("scroll", { target: block });
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("ArrowUp", rows[1].start, { scrollTop: 0 });
+  assert.equal(measurer.latest().y, boxTop, "ArrowUp with 1px scroll keeps key kind and lands on Row 0 end");
+  assert.equal(measurer.latest().x, boxLeft + 96);
+
+  //    (b) Whole-row (20px) scroll during ArrowUp from right side of Row 1 (pos=24) into Row 0 end (pos=12):
+  block.scrollTop = 20;
+  block.selectionStart = 24;
+  block.selectionEnd = 24;
+  env.fireWin("scroll", { target: block });
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("ArrowUp", rows[1].start, { scrollTop: 0 });
+  assert.equal(measurer.latest().y, boxTop, "ArrowUp with whole-row scroll keeps key kind and lands on Row 0 end");
+  assert.equal(measurer.latest().x, boxLeft + 96);
+
+  //    (c) Line-end key (End) that scrolls by 1px keeps line-end key kind:
+  block.scrollTop = 1;
+  block.selectionStart = 0;
+  block.selectionEnd = 0;
+  env.fireWin("scroll", { target: block });
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("End", rows[1].start, { scrollTop: 0 });
+  assert.equal(measurer.latest().y, boxTop, "End with 1px scroll keeps line-end kind and lands on Row 0 end");
+  assert.equal(measurer.latest().x, boxLeft + 96);
+
+  //    (d) PageUp that scrolls by 20px keeps up key kind:
+  block.scrollTop = 20;
+  block.selectionStart = 41;
+  block.selectionEnd = 41;
+  env.fireWin("scroll", { target: block });
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("PageUp", rows[1].start, { scrollTop: 0 });
+  assert.equal(measurer.latest().y, boxTop, "PageUp with scroll keeps up kind and lands on Row 0 end");
+  assert.equal(measurer.latest().x, boxLeft + 96);
+
+  // 5. Scroll with NO key pending changes nothing (keeps upstream wrap affinity AND goal column):
+  //    Put caret at Row 2 end (upstream) during a vertical run with goal column 96, scroll, then ArrowUp to Row 1 end!
+  block.scrollTop = 0;
+  block.selectionStart = 41;
+  block.selectionEnd = 41;
+  env.fireDoc("selectionchange", {});
+  raf.flush();
+  pressKeyBrowserOrder("ArrowUp", rows[3].start); // Row 2 end (x=124, y=140), goalColumn=96
+  assert.equal(measurer.latest().x, boxLeft + 24);
+  assert.equal(measurer.latest().y, boxTop + 2 * lineH);
+  block.scrollTop = 5;
+  env.fireWin("scroll", { target: block });
+  raf.flush();
+  assert.equal(measurer.latest().x, boxLeft + 24, "scroll with no key pending preserves upstream place");
+  assert.equal(measurer.latest().y, boxTop + 2 * lineH - 5, "scroll shifts y by scrollTop only");
+  pressKeyBrowserOrder("ArrowUp", rows[2].start, { scrollTop: 0 }); // Row 1 end (goal column STILL 96!)
+  assert.equal(measurer.latest().y, boxTop + lineH, "goal column survived idle scroll and still lands on Row 1 end");
+  assert.equal(measurer.latest().x, boxLeft + 112);
+
+  lite.dispose();
 });
