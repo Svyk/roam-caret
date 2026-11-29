@@ -1945,6 +1945,8 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     if (computedStyle.wordBreak) style.wordBreak = computedStyle.wordBreak;
     metrics.singleLine = el.tagName === "INPUT";
     style.whiteSpace = metrics.singleLine ? "pre" : "pre-wrap";
+    lineBlock.style.minWidth = metrics.singleLine ? "100%" : "";
+    lineBlock.style.width = metrics.singleLine ? "max-content" : "";
     cachedWorld = el?.closest?.(".pxd-world") || null;
     cachedEditor = el?.closest?.(".pxd-item__editor") || null;
     cachedEl = el;

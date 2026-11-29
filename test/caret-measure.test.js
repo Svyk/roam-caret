@@ -870,12 +870,18 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
         visibleW += row[k].width;
         if (row[k].kind === "space") spaceCount += 1;
       }
+      // Model real CSS block sizing on lineBlock: width: max-content + min-width: 100%
+      // expands the box to fit overflowing single-line text; without it, an
+      // overflow: visible div aligns inside maxW and shifts overflowing text left.
+      const lineBoxW = !wraps && lineBlock.style.width === "max-content"
+        ? Math.max(lineBlock.style.minWidth === "100%" ? maxW : 0, visibleW)
+        : maxW;
       let x = m.padL;
       let extraPerSpace = 0;
-      if (align === "center" && (wraps || visibleW < maxW)) {
-        x = m.padL + (maxW - visibleW) / 2;
-      } else if ((align === "right" || align === "end") && (wraps || visibleW < maxW)) {
-        x = m.padL + (maxW - visibleW);
+      if (align === "center") {
+        x = m.padL + (lineBoxW - visibleW) / 2;
+      } else if (align === "right" || align === "end") {
+        x = m.padL + (lineBoxW - visibleW);
       } else if (align === "justify" && wraps && !isLastRow && spaceCount > 0 && visibleW < maxW) {
         extraPerSpace = (maxW - visibleW) / spaceCount;
       }
@@ -1237,4 +1243,84 @@ test("D3: projectCaretRect uses borderRight/borderBottom and allows half-pixel t
   const asymBottom = projectCaretRect(zeros({ borderTop: 0, borderBottom: 4, markerTop: 37 }));
   assert.equal(asymBottom.y, 87);
   assert.equal(asymBottom.visible, false, "borderBottom=4 clips below 86 instead of using borderTop=0");
+});
+
+test("R2-F2: overflowing centered and right-aligned single-line inputs stay start-aligned and scrolled without negative shift", () => {
+  const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
+  let align = "center";
+  const win = {
+    getComputedStyle: () => ({
+      ...fakeComputed(),
+      boxSizing: "border-box",
+      width: "200px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      textAlign: align,
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  const lineBlock = mirror.children[1];
+  attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 15 });
+
+  const input = fakeTextEl(doc, {
+    tagName: "INPUT",
+    type: "text",
+    value: "a".repeat(36), // 288px > 200px
+    selectionStart: 35,    // 280px
+    scrollLeft: 88,
+    offsetWidth: 200,
+    clientWidth: 200,
+    offsetHeight: 30,
+    getBoundingClientRect: () => ({ left: 100, top: 50, right: 300, bottom: 80, width: 200, height: 30 }),
+  });
+
+  // Expected screen x = box.left (100) + 35*8 (280) - scrollLeft (88) = 292.
+  for (const nextAlign of ["center", "right"]) {
+    align = nextAlign;
+    measurer.invalidate();
+    const overflowEnd = measurer.measure(input);
+    assert.equal(lineBlock.style.minWidth, "100%", `${nextAlign}: single-line sets minWidth 100%`);
+    assert.equal(lineBlock.style.width, "max-content", `${nextAlign}: single-line sets width max-content`);
+    assert.equal(overflowEnd.x, 292, `${nextAlign}: overflowing input caret at index 35 with scrollLeft=88`);
+    assert.equal(overflowEnd.visible, true, `${nextAlign}: overflowing input caret stays visible`);
+
+    // Scrolled back to index 0 while text still overflows: still starts at box.left (100), not shifted negative.
+    input.selectionStart = 0;
+    input.scrollLeft = 0;
+    const overflowStart = measurer.measure(input);
+    assert.equal(overflowStart.x, 100, `${nextAlign}: overflowing input at index 0 sits at start edge`);
+
+    // Short non-overflowing text still aligns inside 200px.
+    input.value = "abcd"; // 32px
+    input.selectionStart = 4;
+    const shortEnd = measurer.measure(input);
+    const expectedShortX = nextAlign === "center" ? 100 + (200 - 32) / 2 + 32 : 100 + 200;
+    assert.equal(shortEnd.x, expectedShortX, `${nextAlign}: non-overflowing input stays aligned`);
+
+    input.value = "a".repeat(36);
+    input.selectionStart = 35;
+    input.scrollLeft = 88;
+  }
+
+  // Switching to a multi-line textarea resets lineBlock width/minWidth so wrapping works normally.
+  const ta = fakeTextEl(doc, {
+    tagName: "TEXTAREA",
+    value: "hello world",
+    selectionStart: 5,
+    offsetWidth: 200,
+    clientWidth: 200,
+    offsetHeight: 80,
+    getBoundingClientRect: () => ({ left: 100, top: 50, right: 300, bottom: 130, width: 200, height: 80 }),
+  });
+  measurer.measure(ta);
+  assert.equal(lineBlock.style.minWidth, "", "multi-line textarea clears minWidth");
+  assert.equal(lineBlock.style.width, "", "multi-line textarea clears width");
+
+  measurer.dispose();
 });

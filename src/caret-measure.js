@@ -548,6 +548,12 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     if (computedStyle.wordBreak) style.wordBreak = computedStyle.wordBreak;
     metrics.singleLine = el.tagName === "INPUT";
     style.whiteSpace = metrics.singleLine ? "pre" : "pre-wrap";
+    // A single-line <input> whose text overflows aligns from the start edge and
+    // scrolls, whereas an overflow:visible div shifts overflowing center/right
+    // text into negative coordinates. min-width:100% + width:max-content keeps
+    // short text aligned inside the box and expands overflowing text to fit.
+    lineBlock.style.minWidth = metrics.singleLine ? "100%" : "";
+    lineBlock.style.width = metrics.singleLine ? "max-content" : "";
     cachedWorld = el?.closest?.(".pxd-world") || null;
     cachedEditor = el?.closest?.(".pxd-item__editor") || null;
     cachedEl = el;
