@@ -11,14 +11,19 @@ import {
   ENUMS,
   LOOK_KEYS,
 } from "../src/cursor-smith.js";
+import { DIAG_REASONS } from "../src/caret-lite.js";
 import { OPTIONS_KEY } from "../src/settings.js";
 import {
+  DESCRIBE_ENUM,
+  DESCRIBE_GROUPS,
   EXTENSION_TOOLS_KEY,
   LOOK_DESCRIPTIONS,
+  LOOK_GROUPS,
   TOOL_LOOK_KEYS,
   createCaretExtensionTools,
+  describeLookSettings,
   installCaretExtensionTools,
-  lookSchemaProperties,
+  suggestLookKeys,
   validateLookPatch,
 } from "../src/ai-tools.js";
 
@@ -72,7 +77,7 @@ function installMinimalDom() {
         for (let n = node; n; n = n.parentNode) if (n === this) return true;
         return false;
       },
-      style: { setProperty() {}, getPropertyValue: () => "", getPropertyPriority: () => "" },
+      style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => "", getPropertyPriority: () => "" },
       getContext: tag.toLowerCase() === "canvas" ? () => ({
         setTransform() {},
         clearRect() {},
@@ -177,7 +182,7 @@ function installMinimalDom() {
   });
   globalThis.window.addEventListener = () => {};
   globalThis.window.removeEventListener = () => {};
-  globalThis.requestAnimationFrame = (fn) => {
+  globalThis.requestAnimationFrame = () => {
     globalThis.__rafCount = (globalThis.__rafCount || 0) + 1;
     return 1;
   };
@@ -218,6 +223,11 @@ const EXTENSION_SRC = readFileSync(
 );
 
 const DESTRUCTIVE = new Set(["delete", "remove", "clear", "drop", "destroy", "purge", "wipe", "reset", "restore", "archive", "bulk"]);
+const BANNED_PARAM_TOKENS = new Set([
+  "idle", "speed", "line", "color", "colour", "gradient", "glow", "blink",
+  "smooth", "sound", "torch", "trail", "ghost", "combo", "shake", "energy",
+  "selection", "opacity", "width", "shape",
+]);
 
 async function withRuntime(fn) {
   installMinimalDom();
@@ -229,6 +239,7 @@ async function withRuntime(fn) {
     const tools = Object.fromEntries(registration.tools.map((t) => [t.name, t]));
     await fn({ api, runtime, tools, registration });
   } finally {
+    globalThis.document.activeElement = globalThis.document.body;
     await cleanup();
     await extension.onunload();
   }
@@ -238,63 +249,123 @@ function snapshot(runtime) {
   return JSON.stringify(runtime._settings);
 }
 
-test("every look key has a description and a schema property", () => {
-  const props = lookSchemaProperties();
+test("every look key has a description, belongs to exactly one describe group, and no group is empty", () => {
   assert.deepEqual(Object.keys(LOOK_DESCRIPTIONS).sort(), [...TOOL_LOOK_KEYS].sort());
-  assert.deepEqual(Object.keys(props).sort(), [...TOOL_LOOK_KEYS].sort());
+  assert.deepEqual(Object.keys(LOOK_GROUPS).sort(), [...TOOL_LOOK_KEYS].sort());
+
+  const groupCounts = Object.fromEntries(DESCRIBE_GROUPS.map((g) => [g, 0]));
   for (const key of TOOL_LOOK_KEYS) {
     assert.equal(typeof LOOK_DESCRIPTIONS[key], "string");
     assert.ok(LOOK_DESCRIPTIONS[key].length > 0, key);
-    assert.equal(props[key].description, LOOK_DESCRIPTIONS[key]);
+    const group = LOOK_GROUPS[key];
+    assert.ok(DESCRIBE_GROUPS.includes(group), `${key} has valid group ${group}`);
+    groupCounts[group] += 1;
   }
+  for (const group of DESCRIBE_GROUPS) {
+    assert.ok(groupCounts[group] > 0, `group ${group} is non-empty`);
+  }
+
   assert.deepEqual(
     LOOK_KEYS.filter((key) => !TOOL_LOOK_KEYS.includes(key)),
     ["overlayFlicker", "idleDrift", "rowTypeTint", "rowTypeTintAmount"],
   );
-  assert.notEqual(lookSchemaProperties(), props);
 });
 
-test("the tools list only settings the caret code reads", () => {
+test("the describe catalogue lists only settings the caret code reads", () => {
   const dir = join(dirname(fileURLToPath(import.meta.url)), "../src");
   const text = ["cursor-engine.js", "caret-lite.js", "caret-measure.js", "extension.js", "theme.js"]
     .map((file) => readFileSync(join(dir, file), "utf8"))
     .join("\n");
-  for (const key of TOOL_LOOK_KEYS) {
-    assert.ok(new RegExp("\\b" + key + "\\b").test(text), key);
+  const catalogue = describeLookSettings("all", DEFAULTS);
+  assert.deepEqual(catalogue.map((s) => s.key).sort(), [...TOOL_LOOK_KEYS].sort());
+  for (const entry of catalogue) {
+    assert.ok(new RegExp("\\b" + entry.key + "\\b").test(text), entry.key);
   }
   for (const key of ["overlayFlicker", "idleDrift", "rowTypeTint", "rowTypeTintAmount"]) {
     assert.equal(new RegExp("\\b" + key + "\\b").test(text), false, `${key} is read now; expose it in ai-tools.js`);
   }
 });
 
-test("schema shapes follow the defaults and specs", () => {
-  const props = lookSchemaProperties();
-  assert.deepEqual(props.cursorStyle.enum, ENUMS.cursorStyle);
-  assert.equal(props.caretWidthPx.type, "number");
-  assert.equal(props.caretWidthPx.minimum, 1);
-  assert.equal(props.caretWidthPx.maximum, 12);
-  assert.equal(props.glow.type, "boolean");
-  assert.equal(props.colorDark.type, "string");
+test("describe catalogue shapes follow defaults, specs, and enums", () => {
+  const byKey = Object.fromEntries(describeLookSettings("all", DEFAULTS).map((s) => [s.key, s]));
+  assert.deepEqual(byKey.cursorStyle.options, ENUMS.cursorStyle);
+  assert.equal(byKey.cursorStyle.group, "shape");
+  assert.equal(byKey.caretWidthPx.type, "number");
+  assert.equal(byKey.caretWidthPx.min, 1);
+  assert.equal(byKey.caretWidthPx.max, 12);
+  assert.equal(byKey.caretWidthPx.step, 0.5);
+  assert.equal(byKey.glow.type, "boolean");
+  assert.equal(byKey.colorDark.type, "string");
+  assert.equal(byKey.colorDark.group, "colour");
 });
 
-test("registry entry has the expected shape and limits", () => {
+test("registry entry has the 0.9 shape, limits, guide keys, and banned-token hygiene", () => {
   const entry = createCaretExtensionTools({ runtime: null, version: "x" });
   assert.equal(EXTENSION_TOOLS_KEY, "roam-caret");
-  assert.equal(entry.name, "Roam Caret");
-  assert.ok(entry.description.length <= 140);
-  assert.ok(entry.guide.length <= 900);
-  assert.deepEqual(entry.tools.map((t) => t.name), ["caret_get_look", "caret_set_look"]);
-  const [get, set] = entry.tools;
+  assert.equal(entry.name, "Roam Caret (text cursor)");
+  assert.equal(entry.group, "Appearance");
+  assert.ok(entry.description.length <= 140, `description length ${entry.description.length}`);
+  assert.ok(entry.guide.length <= 900, `guide length ${entry.guide.length}`);
+
+  // Every camelCase setting key named in GUIDE must exist in TOOL_LOOK_KEYS.
+  const guideCamelKeys = entry.guide.match(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g) || [];
+  assert.ok(guideCamelKeys.length >= 9, "guide names everyday keys");
+  for (const key of guideCamelKeys) {
+    assert.ok(TOOL_LOOK_KEYS.includes(key), `guide key ${key} exists in TOOL_LOOK_KEYS`);
+  }
+
+  assert.deepEqual(
+    entry.tools.map((t) => t.name),
+    ["caret_get_look", "caret_set_look", "caret_diagnose", "caret_delete_style"],
+  );
+  const [get, set, diag, del] = entry.tools;
   assert.equal(get.readOnly, true);
   assert.notEqual(set.readOnly, true);
+  assert.equal(diag.readOnly, true);
+  assert.notEqual(del.readOnly, true);
+
+  // Every tool description <= 300 chars and contains "text cursor (caret)" once.
   for (const tool of entry.tools) {
-    for (const token of tool.name.split(/[^a-z0-9]+/i)) assert.ok(!DESTRUCTIVE.has(token.toLowerCase()), tool.name);
+    assert.ok(tool.description.length <= 300, `${tool.name} description is ${tool.description.length} chars`);
+    const matches = tool.description.match(/text cursor \(caret\)/g) || [];
+    assert.equal(matches.length, 1, `${tool.name} mentions "text cursor (caret)" once`);
   }
-  assert.equal(set.parameters.additionalProperties, false);
-  for (const key of ["style", "from_default", "save_as", "replace_saved", "enabled", ...TOOL_LOOK_KEYS]) {
-    assert.ok(key in set.parameters.properties, key);
+
+  // Only caret_delete_style carries a destructive token in its name.
+  for (const tool of [get, set, diag]) {
+    for (const token of tool.name.split(/[^a-z0-9]+/i)) {
+      assert.ok(!DESTRUCTIVE.has(token.toLowerCase()), tool.name);
+    }
   }
-  assert.ok(JSON.stringify(set.parameters).length < 20000);
+  assert.ok(del.name.includes("delete"));
+
+  // Serialized registration of all four tools < 4,000 chars.
+  const serialized = JSON.stringify(
+    entry.tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+  );
+  assert.ok(serialized.length < 4000, `serialized registration is ${serialized.length} chars`);
+
+  // caret_set_look top-level schema: only the 7 params, no additionalProperties: false, no maxLength on save_as.
+  assert.deepEqual(
+    Object.keys(set.parameters.properties),
+    ["look", "style", "from_default", "save_as", "replace_saved", "enabled", "undo"],
+  );
+  assert.notEqual(set.parameters.additionalProperties, false);
+  assert.equal("maxLength" in set.parameters.properties.save_as, false);
+  assert.deepEqual(Object.keys(set.parameters.properties.look), ["type", "description"]);
+
+  // C8: top-level parameter names of the four tools contain none of the banned tokens.
+  for (const tool of entry.tools) {
+    for (const paramName of Object.keys(tool.parameters.properties || {})) {
+      for (const token of paramName.toLowerCase().split("_")) {
+        assert.equal(
+          BANNED_PARAM_TOKENS.has(token),
+          false,
+          `banned parameter token "${token}" in ${tool.name}.${paramName}`,
+        );
+      }
+    }
+  }
 });
 
 test("validateLookPatch accepts, clamps, snaps and normalizes", () => {
@@ -329,56 +400,201 @@ test("validateLookPatch accepts, clamps, snaps and normalizes", () => {
   assert.deepEqual(unknown.unknown, ["nope"]);
 });
 
-test("caret_get_look reports only non-default keys unless asked", async () => {
+test("suggestLookKeys orders case-insensitive exact first, then substring/superstring, then edit distance", () => {
+  assert.deepEqual(suggestLookKeys("cursorstyle"), ["cursorStyle"]);
+  assert.deepEqual(suggestLookKeys("cursor_style"), ["cursorStyle"]);
+  const colorHits = suggestLookKeys("color");
+  assert.ok(colorHits.length > 0 && colorHits.length <= 3);
+  assert.ok(colorHits.includes("colorDark"));
+  assert.ok(colorHits.includes("colorLight"));
+  const typoHits = suggestLookKeys("glwo");
+  assert.equal(typoHits[0], "glow");
+});
+
+test("caret_get_look reports theme, canvasBecause, defaults, and describe catalogue under 16,000 chars", async () => {
   await withRuntime(async ({ tools }) => {
     const out = await tools.caret_get_look.execute({});
     assert.equal(out.ok, true);
+    assert.ok(out.theme === "dark" || out.theme === "light");
+    assert.deepEqual(out.canvasBecause, []);
+    assert.equal(out.usesCanvas, false);
     for (const [key, value] of Object.entries(out.look)) assert.notEqual(value, DEFAULTS[key], key);
     assert.deepEqual(out.styles.builtin, Object.keys(BUILTIN_PRESETS));
-    const all = await tools.caret_get_look.execute({ include_defaults: true });
-    assert.deepEqual(Object.keys(all.look).sort(), [...TOOL_LOOK_KEYS].sort());
+
+    const allDefaults = await tools.caret_get_look.execute({ include_defaults: true });
+    assert.deepEqual(Object.keys(allDefaults.look).sort(), [...TOOL_LOOK_KEYS].sort());
+
+    await tools.caret_set_look.execute({ look: { glow: true, smoothEnabled: true } });
+    const shape = await tools.caret_get_look.execute({ describe: "shape" });
+    assert.equal(shape.ok, true);
+    assert.deepEqual(shape.canvasBecause, ["smoothEnabled"]);
+    assert.equal(shape.usesCanvas, true);
+    assert.ok(shape.settings.every((s) => s.group === "shape"));
+    const glowItem = shape.settings.find((s) => s.key === "glow");
+    assert.equal(glowItem.value, true);
+    assert.equal(glowItem.default, DEFAULTS.glow);
+
+    const allDesc = await tools.caret_get_look.execute({ describe: "all" });
+    assert.equal(allDesc.ok, true);
+    assert.equal(allDesc.settings.length, TOOL_LOOK_KEYS.length);
+    const size = JSON.stringify(allDesc).length;
+    assert.ok(size < 16000, `describe: all serialized to ${size} chars`);
+
+    for (const group of DESCRIBE_ENUM) {
+      const gOut = await tools.caret_get_look.execute({ describe: group });
+      assert.equal(gOut.ok, true, group);
+      assert.ok(gOut.settings.length > 0, group);
+    }
+
+    const badDesc = await tools.caret_get_look.execute({ describe: "bogus" });
+    assert.equal(badDesc.ok, false);
+    assert.equal(badDesc.code, "invalid-value");
+    assert.ok(badDesc.error.length > 0);
   });
 });
 
-test("caret_set_look applies live and persists", async () => {
+test("caret_set_look accepts look object and legacy top-level keys, returns previous and canvasBecause, and flags conflicts", async () => {
   await withRuntime(async ({ api, runtime, tools }) => {
-    const out = await tools.caret_set_look.execute({ cursorStyle: "Beam", colorDark: "#ff00aa", glow: true });
+    const out = await tools.caret_set_look.execute({
+      look: { cursorStyle: "beam", colorDark: "f0a", glow: true, caretWidthPx: 99 },
+    });
     assert.equal(out.ok, true);
     assert.equal(runtime._settings.cursorStyle, "Beam");
     assert.equal(runtime._settings.colorDark, "#ff00aa");
     assert.equal(runtime._settings.glow, true);
+    assert.equal(runtime._settings.caretWidthPx, 12);
+    assert.deepEqual(out.adjusted, [{ key: "caretWidthPx", requested: 99, applied: 12 }]);
+    assert.equal(out.previous.cursorStyle, DEFAULTS.cursorStyle);
+    assert.equal(out.previous.colorDark, DEFAULTS.colorDark);
+    assert.equal(out.previous.caretWidthPx, DEFAULTS.caretWidthPx);
+    assert.deepEqual(out.canvasBecause, []);
     assert.ok(api.calls.some(([name, key]) => name === "setting:set" && key === OPTIONS_KEY));
+
+    // Legacy 0.7/0.8 top-level look keys still work.
+    const legacy = await tools.caret_set_look.execute({ cursorStyle: "Box", smoothEnabled: true });
+    assert.equal(legacy.ok, true);
+    assert.equal(runtime._settings.cursorStyle, "Box");
+    assert.equal(legacy.previous.cursorStyle, "Beam");
+    assert.equal(legacy.previous.smoothEnabled, false);
+    assert.deepEqual(legacy.canvasBecause, ["smoothEnabled"]);
+
+    // Identical key in both places succeeds; differing values return invalid-value naming the key.
+    const same = await tools.caret_set_look.execute({ look: { glow: true }, glow: true });
+    assert.equal(same.ok, true);
+    assert.deepEqual(same.previous, {});
+
+    const conflict = await tools.caret_set_look.execute({ look: { cursorStyle: "Line" }, cursorStyle: "Box" });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.code, "invalid-value");
+    assert.equal(conflict.errors[0].key, "cursorStyle");
+    assert.ok(conflict.error.includes("cursorStyle"));
   });
 });
 
 test("caret_set_look is all or nothing", async () => {
   await withRuntime(async ({ runtime, tools }) => {
     const before = snapshot(runtime);
-    const out = await tools.caret_set_look.execute({ cursorStyle: "Beam", colorDark: "pink" });
+    const out = await tools.caret_set_look.execute({ look: { cursorStyle: "Beam", colorDark: "pink" } });
     assert.equal(out.ok, false);
     assert.equal(out.code, "invalid-value");
     assert.equal(snapshot(runtime), before);
   });
 });
 
-test("caret_set_look refuses unknown settings, empty calls, unknown styles and reserved names", async () => {
+test("caret_set_look refuses unknown settings with did_you_mean, empty calls, unknown styles, and reserved names", async () => {
   await withRuntime(async ({ runtime, tools }) => {
     const before = snapshot(runtime);
-    const unknown = await tools.caret_set_look.execute({ nope: 1 });
+    const unknown = await tools.caret_set_look.execute({ look: { cursor_style: "Beam", glwo: true } });
+    assert.equal(unknown.ok, false);
     assert.equal(unknown.code, "unknown-setting");
-    assert.deepEqual(unknown.unknown, ["nope"]);
-    const inert = await tools.caret_set_look.execute({ overlayFlicker: true });
+    assert.deepEqual(unknown.unknown, ["cursor_style", "glwo"]);
+    assert.deepEqual(unknown.did_you_mean.cursor_style, ["cursorStyle"]);
+    assert.equal(unknown.did_you_mean.glwo[0], "glow");
+    assert.ok(unknown.error.includes("caret_get_look"));
+    assert.ok(unknown.error.includes("describe"));
+
+    const topUnknown = await tools.caret_set_look.execute({ nope: 1 });
+    assert.equal(topUnknown.code, "unknown-setting");
+    assert.deepEqual(topUnknown.unknown, ["nope"]);
+    assert.ok(Array.isArray(topUnknown.did_you_mean.nope));
+
+    const inert = await tools.caret_set_look.execute({ look: { overlayFlicker: true } });
     assert.equal(inert.code, "unknown-setting");
     assert.deepEqual(inert.unknown, ["overlayFlicker"]);
+
     assert.equal((await tools.caret_set_look.execute({})).code, "nothing-to-do");
+    assert.equal((await tools.caret_set_look.execute({ look: {} })).code, "nothing-to-do");
+
     const style = await tools.caret_set_look.execute({ style: "Nope" });
     assert.equal(style.code, "unknown-style");
     assert.deepEqual(style.styles.builtin, Object.keys(BUILTIN_PRESETS));
     assert.deepEqual(style.styles.saved, []);
-    const reserved = await tools.caret_set_look.execute({ glow: true, save_as: "Custom" });
+
+    const reserved = await tools.caret_set_look.execute({ look: { glow: true }, save_as: "Custom" });
     assert.equal(reserved.code, "cannot-save-style");
-    assert.equal((await tools.caret_set_look.execute("x")).code, "invalid-arguments");
+
+    // save_as counts Unicode code points: 48 emoji OK, 49 refused.
+    const fortyEightEmoji = "🔥".repeat(48);
+    const fortyNineEmoji = "🔥".repeat(49);
+    const tooLong = await tools.caret_set_look.execute({ look: { glow: true }, save_as: fortyNineEmoji });
+    assert.equal(tooLong.ok, false);
+    assert.equal(tooLong.code, "invalid-value");
     assert.equal(snapshot(runtime), before);
+
+    const exact48 = await tools.caret_set_look.execute({ look: { glow: true }, save_as: fortyEightEmoji });
+    assert.equal(exact48.ok, true);
+    assert.equal(exact48.saved, fortyEightEmoji);
+
+    assert.equal((await tools.caret_set_look.execute("x")).code, "invalid-arguments");
+  });
+});
+
+test("caret_set_look undo restores previous look/style/enabled, redoes on second undo, and notes kept saved style", async () => {
+  await withRuntime(async ({ runtime, tools }) => {
+    const empty = await tools.caret_set_look.execute({ undo: true });
+    assert.equal(empty.ok, false);
+    assert.equal(empty.code, "nothing-to-undo");
+    assert.ok(empty.error.length > 0);
+
+    const mixed = await tools.caret_set_look.execute({ undo: true, look: { glow: false } });
+    assert.equal(mixed.ok, false);
+    assert.equal(mixed.code, "invalid-value");
+    assert.ok(mixed.error.length > 0);
+
+    // First change: start from a style and save as a new style.
+    const origStyle = runtime._settings.cursorStyle;
+    const origColor = runtime._settings.colorDark;
+    const changed = await tools.caret_set_look.execute({
+      look: { cursorStyle: "Underline", colorDark: "#123456" },
+      enabled: false,
+      save_as: "SavedBeforeUndo",
+    });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.saved, "SavedBeforeUndo");
+
+    // No-op call must not overwrite the undo snapshot.
+    const noop = await tools.caret_set_look.execute({ look: { cursorStyle: "Underline" } });
+    assert.equal(noop.ok, true);
+    assert.deepEqual(noop.previous, {});
+
+    // Undo restores look, activeStyle, and enabled, keeps the saved style, and notes it.
+    const undone = await tools.caret_set_look.execute({ undo: true });
+    assert.equal(undone.ok, true);
+    assert.equal(undone.undone, true);
+    assert.equal(runtime._settings.cursorStyle, origStyle);
+    assert.equal(runtime._settings.colorDark, origColor);
+    assert.equal(runtime._settings.enabled, true);
+    assert.equal(undone.activeStyle, null);
+    assert.ok(undone.notes.some((n) => n.includes("SavedBeforeUndo")));
+    assert.ok("SavedBeforeUndo" in runtime._settings.presets, "undo does not delete the saved style");
+
+    // Second undo redoes the undone change.
+    const redone = await tools.caret_set_look.execute({ undo: true });
+    assert.equal(redone.ok, true);
+    assert.equal(runtime._settings.cursorStyle, "Underline");
+    assert.equal(runtime._settings.colorDark, "#123456");
+    assert.equal(runtime._settings.enabled, false);
+    assert.equal(redone.activeStyle, "SavedBeforeUndo");
   });
 });
 
@@ -391,7 +607,7 @@ test("style starts from a named look and keeps it active only when untouched", a
     assert.equal(lower.ok, true);
     assert.equal(lower.activeStyle, "Jell-O");
 
-    const tweaked = await tools.caret_set_look.execute({ style: "Jell-O", colorDark: "#112233" });
+    const tweaked = await tools.caret_set_look.execute({ style: "Jell-O", look: { colorDark: "#112233" } });
     assert.equal(tweaked.ok, true);
     assert.equal(tweaked.activeStyle, null);
     assert.equal(tweaked.applied.colorDark, "#112233");
@@ -400,7 +616,7 @@ test("style starts from a named look and keeps it active only when untouched", a
 
 test("from_default returns the look to the defaults", async () => {
   await withRuntime(async ({ runtime, tools }) => {
-    await tools.caret_set_look.execute({ cursorStyle: "Beam", glow: true });
+    await tools.caret_set_look.execute({ look: { cursorStyle: "Beam", glow: true } });
     const out = await tools.caret_set_look.execute({ from_default: true });
     assert.equal(out.ok, true);
     assert.equal(out.activeStyle, null);
@@ -408,29 +624,27 @@ test("from_default returns the look to the defaults", async () => {
   });
 });
 
-test("save_as keeps the look under a name", async () => {
-  await withRuntime(async ({ tools }) => {
-    const out = await tools.caret_set_look.execute({ cursorStyle: "Underline", save_as: "Neon" });
+test("save_as keeps the look under a name and respects replace_saved", async () => {
+  await withRuntime(async ({ tools, runtime }) => {
+    const out = await tools.caret_set_look.execute({ look: { cursorStyle: "Underline" }, save_as: "Neon" });
     assert.equal(out.ok, true);
     assert.equal(out.saved, "Neon");
     const look = await tools.caret_get_look.execute({});
     assert.ok(look.styles.saved.includes("Neon"));
     assert.equal(look.activeStyle, "Neon");
-  });
-});
 
-test("save_as does not replace a saved style unless replace_saved is true", async () => {
-  await withRuntime(async ({ tools, runtime }) => {
-    await tools.caret_set_look.execute({ cursorStyle: "Underline", save_as: "Neon" });
     const savedBefore = JSON.stringify(runtime._settings.presets.Neon);
-
-    const refused = await tools.caret_set_look.execute({ cursorStyle: "Beam", save_as: "Neon" });
+    const refused = await tools.caret_set_look.execute({ look: { cursorStyle: "Beam" }, save_as: "Neon" });
     assert.equal(refused.ok, false);
     assert.equal(refused.code, "style-exists");
     assert.equal(runtime._settings.cursorStyle, "Underline");
     assert.equal(JSON.stringify(runtime._settings.presets.Neon), savedBefore);
 
-    const replaced = await tools.caret_set_look.execute({ cursorStyle: "Beam", save_as: "Neon", replace_saved: true });
+    const replaced = await tools.caret_set_look.execute({
+      look: { cursorStyle: "Beam" },
+      save_as: "Neon",
+      replace_saved: true,
+    });
     assert.equal(replaced.ok, true);
     assert.equal(replaced.saved, "Neon");
     assert.equal(runtime._settings.presets.Neon.cursorStyle, "Beam");
@@ -442,16 +656,103 @@ test("save_as does not replace a saved style unless replace_saved is true", asyn
 
 test("notes explain effects that cannot show", async () => {
   await withRuntime(async ({ tools }) => {
-    const sub = await tools.caret_set_look.execute({ thunderstrike: true });
+    const sub = await tools.caret_set_look.execute({ look: { thunderstrike: true } });
     assert.ok(sub.notes.some((n) => n.includes("thunderstrike has no effect until flameTrail is on.")));
     assert.equal(sub.usesCanvas, false);
+    assert.deepEqual(sub.canvasBecause, []);
     assert.ok(!sub.notes.some((n) => n.includes("canvas engine")));
     const off = await tools.caret_set_look.execute({ enabled: false });
     assert.ok(off.notes.includes("Roam Caret is off. Pass enabled true to show the caret."));
     assert.equal(off.enabled, false);
-    const canvas = await tools.caret_set_look.execute({ enabled: true, flameTrail: true });
+    const canvas = await tools.caret_set_look.execute({ enabled: true, look: { flameTrail: true } });
     assert.equal(canvas.usesCanvas, true);
+    assert.deepEqual(canvas.canvasBecause, ["flameTrail", "thunderstrike"]);
     assert.ok(canvas.notes.includes("This look uses the canvas engine (effects on)."));
+  });
+});
+
+test("caret_diagnose reports engine, theme, now, recent, timing samples, chat note, and off/suspended states", async () => {
+  await withRuntime(async ({ runtime, tools }) => {
+    const initial = await tools.caret_diagnose.execute();
+    assert.equal(initial.ok, true);
+    assert.equal(initial.version, VERSION);
+    assert.equal(initial.enabled, true);
+    assert.equal(initial.engine, "lite");
+    assert.ok(initial.theme === "dark" || initial.theme === "light");
+    assert.equal(initial.cost.msPerUpdate, null);
+    assert.deepEqual(initial.cost.canvasBecause, []);
+    assert.ok(initial.notes.some((n) => n.includes("recent")));
+
+    // Feed timing samples and verify median/p90/samples.
+    for (const ms of [0.4, 0.6, 0.8, 1.0, 2.0]) runtime.recordTiming(ms);
+    const withTiming = await tools.caret_diagnose.execute({});
+    assert.deepEqual(withTiming.cost.msPerUpdate, { median: 0.8, p90: 2, samples: 5 });
+
+    // Switch to plain Line (browser engine) and focus a chat field.
+    await tools.caret_set_look.execute({ look: { cursorStyle: "Line", glow: false } });
+    const chatInput = globalThis.document.createElement("textarea");
+    chatInput.className = "ai-chat-input";
+    chatInput.attributes["aria-label"] = "Ask AI chat";
+    chatInput.closest = (sel) => (sel.includes("ai-chat") ? chatInput : null);
+    globalThis.document.activeElement = chatInput;
+    runtime._native?.refresh();
+
+    const chatDiag = await tools.caret_diagnose.execute(null);
+    assert.equal(chatDiag.ok, true);
+    assert.equal(chatDiag.engine, "browser");
+    assert.equal(chatDiag.now.caret, "browser");
+    assert.equal(chatDiag.now.reason, DIAG_REASONS.BROWSER_MODE);
+    assert.equal(chatDiag.now.field.label, "Ask AI chat");
+    assert.ok(chatDiag.notes.some((n) => n.toLowerCase().includes("chat")));
+
+    // Off state reports OFF reason.
+    await tools.caret_set_look.execute({ enabled: false });
+    const offDiag = await tools.caret_diagnose.execute({});
+    assert.equal(offDiag.enabled, false);
+    assert.equal(offDiag.now.reason, DIAG_REASONS.OFF);
+  });
+});
+
+test("caret_delete_style deletes exact or case-insensitive saved style, clears activeStyle, refuses built-ins and unknowns", async () => {
+  await withRuntime(async ({ runtime, tools }) => {
+    await tools.caret_set_look.execute({ look: { cursorStyle: "Beam", colorDark: "#00ffee" }, save_as: "Mint" });
+    await tools.caret_set_look.execute({ look: { cursorStyle: "Underline" }, save_as: "Sky" });
+    assert.equal(runtime._settings.activePreset, "Sky");
+
+    // Built-in refused (exact and case-insensitive).
+    const builtin = await tools.caret_delete_style.execute({ name: "jell-o" });
+    assert.equal(builtin.ok, false);
+    assert.equal(builtin.code, "builtin-style");
+    assert.ok(builtin.error.length > 0);
+
+    // Unknown refused with styles list.
+    const missing = await tools.caret_delete_style.execute({ name: "NoSuchStyle" });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, "unknown-style");
+    assert.ok(missing.styles.saved.includes("Mint"));
+    assert.ok(missing.error.length > 0);
+
+    // Deleting active style clears activePreset while keeping the current look.
+    const delActive = await tools.caret_delete_style.execute({ name: "sky" });
+    assert.equal(delActive.ok, true);
+    assert.equal(delActive.deleted, "Sky");
+    assert.equal(delActive.styles.saved.includes("Sky"), false);
+    assert.equal(runtime._settings.activePreset, "");
+    assert.equal(runtime._settings.cursorStyle, "Underline");
+
+    // Exact deletion of another saved style.
+    const delExact = await tools.caret_delete_style.execute({ name: "Mint" });
+    assert.equal(delExact.ok, true);
+    assert.equal(delExact.deleted, "Mint");
+    assert.deepEqual(delExact.styles.saved, []);
+
+    // Null / empty arg returns invalid-value with error string.
+    for (const bad of [null, undefined, {}, { name: "  " }]) {
+      const res = await tools.caret_delete_style.execute(bad);
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "invalid-value");
+      assert.ok(res.error.length > 0);
+    }
   });
 });
 
@@ -474,11 +775,11 @@ test("installCaretExtensionTools registers and removes only its own entry", () =
   assert.equal(typeof installCaretExtensionTools(null, first), "function");
 });
 
-test("onload registers the tools and unload removes them", async () => {
+test("onload registers the four tools and unload removes them", async () => {
   installMinimalDom();
   const api = fakeExtensionApi();
   const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
-  assert.equal(globalThis.window.RoamExtensionTools[EXTENSION_TOOLS_KEY].tools.length, 2);
+  assert.equal(globalThis.window.RoamExtensionTools[EXTENSION_TOOLS_KEY].tools.length, 4);
   assert.ok(EXTENSION_SRC.includes("installCaretExtensionTools("));
   await cleanup();
   await extension.onunload();
@@ -488,45 +789,46 @@ test("onload registers the tools and unload removes them", async () => {
 test("tools report not-running without a runtime", async () => {
   const entry = createCaretExtensionTools({ runtime: null, version: "x" });
   for (const tool of entry.tools) {
-    const out = await tool.execute({ glow: true });
+    const out = await tool.execute({ look: { glow: true } });
     assert.equal(out.ok, false);
     assert.equal(out.code, "not-running");
+    assert.ok(out.error.length > 0);
   }
 });
 
 test("D12: save_as refuses prototype keys, is atomic on storage failure, handles concurrent calls, matches case-insensitively, and every execute accepts null/undefined with error strings", async () => {
   await withRuntime(async ({ api, runtime, tools }) => {
-    // Prototype keys and case-insensitive reserved/built-in names refused.
     for (const bad of ["__proto__", "constructor", "prototype", "fast", "JELL-O", "custom", "current"]) {
-      const res = await tools.caret_set_look.execute({ cursorStyle: "Beam", save_as: bad });
+      const res = await tools.caret_set_look.execute({ look: { cursorStyle: "Beam" }, save_as: bad });
       assert.equal(res.ok, false, `refuses ${bad}`);
       assert.equal(res.code, "cannot-save-style", bad);
       assert.equal(typeof res.error, "string", `${bad} has error`);
       assert.ok(res.error.length > 0);
     }
 
-    // Atomic on storage failure: look stays untouched.
     const beforeSnap = snapshot(runtime);
     const origSet = api.settings.set;
     api.settings.set = async (key, value) => {
       if (key === "cs-style-name" || key === OPTIONS_KEY) throw new Error("disk full");
       return origSet(key, value);
     };
-    const failedSave = await tools.caret_set_look.execute({ cursorStyle: "Beam", colorDark: "#ff00aa", save_as: "AtomicTest" });
+    const failedSave = await tools.caret_set_look.execute({
+      look: { cursorStyle: "Beam", colorDark: "#ff00aa" },
+      save_as: "AtomicTest",
+    });
     assert.equal(failedSave.ok, false);
     assert.equal(typeof failedSave.error, "string");
     assert.equal(snapshot(runtime), beforeSnap, "look is unchanged when storage rejects");
     api.settings.set = origSet;
 
-    // Concurrent calls close together: second sees first's style.
     const slowSet = api.settings.set;
     api.settings.set = async (key, value) => {
       await new Promise((r) => setTimeout(r, 5));
       return slowSet(key, value);
     };
     const [r1, r2] = await Promise.all([
-      tools.caret_set_look.execute({ colorDark: "#ff0000", save_as: "Red" }),
-      tools.caret_set_look.execute({ colorDark: "#0000ff", save_as: "Blue" }),
+      tools.caret_set_look.execute({ look: { colorDark: "#ff0000" }, save_as: "Red" }),
+      tools.caret_set_look.execute({ look: { colorDark: "#0000ff" }, save_as: "Blue" }),
     ]);
     assert.equal(r1.ok, true);
     assert.equal(r2.ok, true);
@@ -534,10 +836,9 @@ test("D12: save_as refuses prototype keys, is atomic on storage failure, handles
     assert.ok(afterConcurrent.styles.saved.includes("Red"), "Red persisted");
     assert.ok(afterConcurrent.styles.saved.includes("Blue"), "Blue persisted");
 
-    // Concurrent duplicate name: second hits style-exists.
     const [d1, d2] = await Promise.all([
-      tools.caret_set_look.execute({ colorDark: "#111111", save_as: "Twin" }),
-      tools.caret_set_look.execute({ colorDark: "#222222", save_as: "twin" }),
+      tools.caret_set_look.execute({ look: { colorDark: "#111111" }, save_as: "Twin" }),
+      tools.caret_set_look.execute({ look: { colorDark: "#222222" }, save_as: "twin" }),
     ]);
     assert.equal(d1.ok, true);
     assert.equal(d2.ok, false);
@@ -545,30 +846,37 @@ test("D12: save_as refuses prototype keys, is atomic on storage failure, handles
     assert.equal(typeof d2.error, "string");
     api.settings.set = slowSet;
 
-    // Case-insensitive replace_saved replaces the one style and takes the new spelling.
-    const savedNeon = await tools.caret_set_look.execute({ cursorStyle: "Underline", save_as: "Neon" });
+    const savedNeon = await tools.caret_set_look.execute({ look: { cursorStyle: "Underline" }, save_as: "Neon" });
     assert.equal(savedNeon.ok, true);
-    const dupCase = await tools.caret_set_look.execute({ cursorStyle: "Beam", save_as: "neon" });
+    const dupCase = await tools.caret_set_look.execute({ look: { cursorStyle: "Beam" }, save_as: "neon" });
     assert.equal(dupCase.ok, false);
     assert.equal(dupCase.code, "style-exists");
     assert.equal(typeof dupCase.error, "string");
 
-    const repCase = await tools.caret_set_look.execute({ cursorStyle: "Beam", save_as: "neon", replace_saved: true });
+    const repCase = await tools.caret_set_look.execute({
+      look: { cursorStyle: "Beam" },
+      save_as: "neon",
+      replace_saved: true,
+    });
     assert.equal(repCase.ok, true);
     assert.equal(repCase.saved, "neon");
     const stylesNow = (await tools.caret_get_look.execute(null)).styles.saved;
     assert.equal(stylesNow.includes("Neon"), false, "old spelling removed");
     assert.equal(stylesNow.includes("neon"), true, "new spelling stored");
 
-    // execute(null) and execute() accepted by every tool; every { ok: false } carries error.
+    // execute(null) and execute() accepted by all 4 tools; every { ok: false } carries error.
     assert.equal((await tools.caret_get_look.execute(null)).ok, true);
     assert.equal((await tools.caret_get_look.execute()).ok, true);
+    assert.equal((await tools.caret_diagnose.execute(null)).ok, true);
+    assert.equal((await tools.caret_diagnose.execute()).ok, true);
     for (const errRes of [
       await tools.caret_set_look.execute(null),
       await tools.caret_set_look.execute(),
-      await tools.caret_set_look.execute({ colorDark: "not-a-hex" }),
+      await tools.caret_set_look.execute({ look: { colorDark: "not-a-hex" } }),
       await tools.caret_set_look.execute({ style: "NoSuchStyle" }),
       await tools.caret_set_look.execute({ save_as: "" }),
+      await tools.caret_delete_style.execute(null),
+      await tools.caret_delete_style.execute(),
     ]) {
       assert.equal(errRes.ok, false);
       assert.equal(typeof errRes.error, "string");

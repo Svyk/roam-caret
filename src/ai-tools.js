@@ -5,7 +5,7 @@ import {
   HEX_KEYS,
   LOOK_KEYS,
   NUM_SPECS,
-  needsCanvas,
+  canvasBecause,
   normalizeHex,
   normalizePresetSnapshot,
   pickLook,
@@ -19,7 +19,124 @@ const MAX_STYLE_NAME = 48;
 const INERT_KEYS = new Set(["overlayFlicker", "idleDrift", "rowTypeTint", "rowTypeTintAmount"]);
 export const TOOL_LOOK_KEYS = Object.freeze(LOOK_KEYS.filter((key) => !INERT_KEYS.has(key)));
 
-const GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
+export const DESCRIBE_GROUPS = Object.freeze([
+  "shape",
+  "colour",
+  "blink",
+  "movement",
+  "effects",
+  "torch",
+  "selection",
+  "sound",
+]);
+
+export const DESCRIBE_ENUM = Object.freeze(["all", ...DESCRIBE_GROUPS]);
+
+const GUIDE = "Roam Caret draws the text cursor (caret). Call caret_get_look first, then caret_set_look with changes inside `look`. Everyday keys: cursorStyle (Line, Beam, Box, Underline), colorDark and colorLight (hex; set both unless one theme is named), caretWidthPx, cursorOpacity, glow, boxHollow, blinkingEnabled, blinkSpeed, smoothEnabled. Find other settings and effects with caret_get_look using `describe`. Any effect switches to the canvas engine, which costs more while typing, so add effects only when asked. Use `style` to start from a named style, `from_default` for the plain look, `save_as` to keep a named style, and `undo` to revert the last change. Use caret_diagnose to see why a caret is not showing in a field.";
+
+export const LOOK_GROUPS = Object.freeze({
+  cursorStyle: "shape",
+  caretWidthPx: "shape",
+  cursorOpacity: "shape",
+  glow: "shape",
+  showChar: "shape",
+  lineSerifs: "shape",
+  underlineWidthPx: "shape",
+  boxHollow: "shape",
+  boxHollowWidth: "shape",
+
+  colorDark: "colour",
+  colorLight: "colour",
+  gradientEnabled: "colour",
+  gradientCount: "colour",
+  gradientDark1: "colour",
+  gradientDark2: "colour",
+  gradientDark3: "colour",
+  gradientDark4: "colour",
+  gradientLight1: "colour",
+  gradientLight2: "colour",
+  gradientLight3: "colour",
+  gradientLight4: "colour",
+
+  blinkingEnabled: "blink",
+  blinkSpeed: "blink",
+  blinkOnOffBalance: "blink",
+  blinkDelayMs: "blink",
+  blinkBreathing: "blink",
+  blinkBreathDepth: "blink",
+
+  smoothEnabled: "movement",
+  smoothStopBlinking: "movement",
+  smoothness: "movement",
+  catchUpSpeed: "movement",
+  maxCatchUpSpeed: "movement",
+  smoothAdaptive: "movement",
+  snapOnNewline: "movement",
+  moveDelayMs: "movement",
+  smear: "movement",
+  smearStiffness: "movement",
+  smearTrailingStiffness: "movement",
+  smearDamping: "movement",
+  smearTaper: "movement",
+  smearTaperAmount: "movement",
+  ghostEnabled: "movement",
+  ghostOpacity: "movement",
+  ghostLag: "movement",
+
+  popLetters: "effects",
+  popRainbow: "effects",
+  flameTrail: "effects",
+  backspaceDisintegrate: "effects",
+  thunderstrike: "effects",
+  thunderstrikeSize: "effects",
+  thunderstrikeStrength: "effects",
+  stardustEnabled: "effects",
+  stardustAlwaysOn: "effects",
+  stardustDelayMs: "effects",
+  stardustRate: "effects",
+  stardustOrbit: "effects",
+  stardustOrbitRadius: "effects",
+  speedDemon: "effects",
+  speedDemonSparks: "effects",
+  speedDemonSensitivity: "effects",
+  speedDemonSparkQuantity: "effects",
+  speedDemonSparkTrail: "effects",
+  energyEffect: "effects",
+  energySpeed: "effects",
+  energyAurora: "effects",
+  crtEffect: "effects",
+  trailLength: "effects",
+  trailFadeMs: "effects",
+  idleFadeEnabled: "effects",
+  idleFadeDelayMs: "effects",
+  idleFadeTo: "effects",
+  comboEnabled: "effects",
+  comboThreshold: "effects",
+  comboGlow: "effects",
+  comboShower: "effects",
+  shakeEnabled: "effects",
+  shakeStrength: "effects",
+  shakeDurationMs: "effects",
+
+  torchEffect: "torch",
+  overlayFollowMode: "torch",
+  overlayRadius: "torch",
+  overlayDarkness: "torch",
+  overlayIntensity: "torch",
+  overlayColor: "torch",
+  overlayBlinkSync: "torch",
+  overlayBlinkDepth: "torch",
+  overlaySpeed: "torch",
+
+  selectionColorEnabled: "selection",
+  selectionColorDark: "selection",
+  selectionColorLight: "selection",
+
+  soundEnabled: "sound",
+  soundVolume: "sound",
+  soundPitch: "sound",
+  soundVariation: "sound",
+});
 
 export const LOOK_DESCRIPTIONS = Object.freeze({
   cursorStyle: "Caret shape.",
@@ -145,25 +262,95 @@ function hasOwn(obj, key) {
   return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
 }
 
-export function lookSchemaProperties() {
-  const props = {};
+export function describeLookSettings(group, settings = DEFAULTS) {
+  const list = [];
   for (const key of TOOL_LOOK_KEYS) {
+    const keyGroup = LOOK_GROUPS[key];
+    if (group !== "all" && keyGroup !== group) continue;
     const def = DEFAULTS[key];
+    const value = hasOwn(settings, key) ? settings[key] : def;
     const description = LOOK_DESCRIPTIONS[key];
     if (typeof def === "boolean") {
-      props[key] = { type: "boolean", description };
+      list.push({ key, group: keyGroup, type: "boolean", default: def, value, description });
     } else if (typeof def === "number") {
       const spec = NUM_SPECS[key];
-      props[key] = spec
-        ? { type: "number", minimum: spec.min, maximum: spec.max, description }
-        : { type: "number", description };
+      const item = { key, group: keyGroup, type: "number" };
+      if (spec) {
+        item.min = spec.min;
+        item.max = spec.max;
+        item.step = spec.step;
+      }
+      item.default = def;
+      item.value = value;
+      item.description = description;
+      list.push(item);
     } else if (ENUMS[key]) {
-      props[key] = { type: "string", enum: [...ENUMS[key]], description };
+      list.push({
+        key,
+        group: keyGroup,
+        type: "string",
+        options: [...ENUMS[key]],
+        default: def,
+        value,
+        description,
+      });
     } else {
-      props[key] = { type: "string", description };
+      list.push({ key, group: keyGroup, type: "string", default: def, value, description });
     }
   }
-  return props;
+  return list;
+}
+
+function editDistance(a, b) {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    const ca = a[i - 1];
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
+export function suggestLookKeys(rawKey) {
+  const raw = String(rawKey || "").toLowerCase();
+  const norm = raw.replace(/[_-\s]+/g, "");
+  if (!norm) return [];
+  const exact = [];
+  const sub = [];
+  const near = [];
+  const maxDist = Math.max(2, Math.min(4, Math.ceil(norm.length * 0.45)));
+  for (const key of TOOL_LOOK_KEYS) {
+    const kLow = key.toLowerCase();
+    if (kLow === raw || kLow === norm) {
+      exact.push(key);
+    } else if (kLow.includes(norm) || norm.includes(kLow)) {
+      sub.push({ key, diff: Math.abs(kLow.length - norm.length) });
+    } else {
+      const dist = editDistance(norm, kLow);
+      if (dist <= maxDist) near.push({ key, dist, diff: Math.abs(kLow.length - norm.length) });
+    }
+  }
+  sub.sort((a, b) => a.diff - b.diff || a.key.localeCompare(b.key));
+  near.sort((a, b) => a.dist - b.dist || a.diff - b.diff || a.key.localeCompare(b.key));
+  const out = [...exact];
+  for (const item of sub) {
+    if (out.length >= 3) break;
+    if (!out.includes(item.key)) out.push(item.key);
+  }
+  for (const item of near) {
+    if (out.length >= 3) break;
+    if (!out.includes(item.key)) out.push(item.key);
+  }
+  return out.slice(0, 3);
 }
 
 export function validateLookPatch(patch) {
@@ -269,17 +456,43 @@ function findSavedCaseInsensitive(presets, name) {
   return null;
 }
 
+function findBuiltinCaseInsensitive(name) {
+  if (!name) return null;
+  if (hasOwn(BUILTIN_PRESETS, name)) return name;
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(BUILTIN_PRESETS)) {
+    if (key.toLowerCase() === lower) return key;
+  }
+  return null;
+}
+
+function diffPrevious(before, after) {
+  const previous = {};
+  for (const key of TOOL_LOOK_KEYS) {
+    if (before[key] !== after[key]) previous[key] = before[key];
+  }
+  const beforeEnabled = before.enabled !== false;
+  const afterEnabled = after.enabled !== false;
+  if (beforeEnabled !== afterEnabled) previous.enabled = beforeEnabled;
+  return previous;
+}
+
 function createGetLookTool(runtime, version) {
   return {
     name: "caret_get_look",
-    description: "Read the current Roam Caret text cursor look: shape, colours, glow, blink and effects, the active style, and the names of the built-in and saved styles. Returns only the settings that differ from the defaults unless include_defaults is true.",
+    description: "Read how the text cursor (caret) looks now: its shape, colour (color), glow, blink and effects where they differ from the usual values, the active style, the built-in and stored style names, the theme, and what the look costs while typing. With describe, also explains every setting.",
     readOnly: true,
     parameters: {
       type: "object",
       properties: {
         include_defaults: {
           type: "boolean",
-          description: "Return every look setting, not only the ones changed from the defaults.",
+          description: "Return every setting, not only the changed ones.",
+        },
+        describe: {
+          type: "string",
+          enum: [...DESCRIBE_ENUM],
+          description: "Also return the settings of this group with type, range, options and meaning.",
         },
       },
       additionalProperties: false,
@@ -292,23 +505,47 @@ function createGetLookTool(runtime, version) {
         if (typeof args !== "object" || Array.isArray(args)) {
           return { ok: false, code: "invalid-arguments", error: "Arguments must be an object." };
         }
-        const { include_defaults } = args;
-        const { settings, mode, mobile } = runtime.lookState();
+        const { include_defaults, describe } = args;
+        const typeErrors = [];
+        if (include_defaults !== undefined && typeof include_defaults !== "boolean") {
+          typeErrors.push({ key: "include_defaults", value: include_defaults, expected: "true or false" });
+        }
+        let describeGroup = null;
+        if (describe !== undefined) {
+          if (typeof describe === "string") {
+            const lower = describe.toLowerCase();
+            const match = DESCRIBE_ENUM.find((g) => g === lower);
+            if (match) describeGroup = match;
+          }
+          if (!describeGroup) {
+            typeErrors.push({ key: "describe", value: describe, expected: `one of ${DESCRIBE_ENUM.join(", ")}` });
+          }
+        }
+        if (typeErrors.length) {
+          return { ok: false, code: "invalid-value", errors: typeErrors, error: formatInvalidErrors(typeErrors) };
+        }
+
+        const { settings, mode, mobile, theme } = runtime.lookState();
         const look = {};
         for (const key of TOOL_LOOK_KEYS) {
           if (include_defaults === true || settings[key] !== DEFAULTS[key]) look[key] = settings[key];
         }
-        return {
+        const because = canvasBecause(settings);
+        const result = {
           ok: true,
           version,
           enabled: settings.enabled !== false,
           mode,
           mobile,
-          usesCanvas: needsCanvas(settings),
+          theme: theme || "light",
+          usesCanvas: because.length > 0,
+          canvasBecause: because,
           activeStyle: settings.activePreset || null,
           look,
           styles: styleLists(settings),
         };
+        if (describeGroup) result.settings = describeLookSettings(describeGroup, settings);
+        return result;
       } catch (error) {
         return failed(error);
       }
@@ -319,31 +556,39 @@ function createGetLookTool(runtime, version) {
 function createSetLookTool(runtime) {
   return {
     name: "caret_set_look",
-    description: "Change the Roam Caret text cursor live: shape (Line, Beam, Box, Underline), colour, thickness, glow, blink, and effects such as trails, smear, stardust or a torch spotlight. Pass only the keys to change. Every value is checked first and nothing is applied if one is invalid. Can start from a named style or from the defaults, and can save the result as a named style.",
+    description: "Change the text cursor (caret) live and keep the change. Put the settings in `look`, for example {\"cursorStyle\":\"Box\",\"colorDark\":\"#8fd3ff\",\"glow\":true}. Nothing is applied if a value is invalid. Can start from a named style, keep the result as a named style, or undo the last change.",
     parameters: {
       type: "object",
       properties: {
+        look: {
+          type: "object",
+          description: "Settings to change, by key. Keys not given stay as they are. caret_get_look with describe names them all.",
+        },
         style: {
           type: "string",
-          description: "Start from this built-in or saved style (names come from caret_get_look), then apply the other keys.",
+          description: "Start from this built-in or stored style, then apply `look`.",
         },
         from_default: {
           type: "boolean",
-          description: "Start from the default look, then apply the other keys.",
+          description: "Start from the plain look, then apply `look`.",
         },
         save_as: {
           type: "string",
-          maxLength: MAX_STYLE_NAME,
-          description: "Save the resulting look as a style with this name. It then shows in the Look menu.",
+          description: "Keep the result as a style with this name.",
         },
         replace_saved: {
           type: "boolean",
-          description: "Let save_as replace a saved style that already has that name.",
+          description: "Let save_as replace a stored style of the same name.",
         },
-        enabled: { type: "boolean", description: "Turn Roam Caret on or off." },
-        ...lookSchemaProperties(),
+        enabled: {
+          type: "boolean",
+          description: "Turn Roam Caret on or off.",
+        },
+        undo: {
+          type: "boolean",
+          description: "Put back the look from before the last caret_set_look call. Pass nothing else.",
+        },
       },
-      additionalProperties: false,
     },
     async execute(rawArgs) {
       const missing = notRunning(runtime);
@@ -353,9 +598,21 @@ function createSetLookTool(runtime) {
         if (typeof args !== "object" || Array.isArray(args)) {
           return { ok: false, code: "invalid-arguments", error: "Arguments must be an object." };
         }
-        const { style, from_default, save_as, replace_saved, enabled, ...lookPatch } = args;
+        const { look, style, from_default, save_as, replace_saved, enabled, undo, ...topRest } = args;
 
         const typeErrors = [];
+        if (undo !== undefined && typeof undo !== "boolean") {
+          typeErrors.push({ key: "undo", value: undo, expected: "true or false" });
+        }
+        if (undo !== undefined) {
+          const hasOther = Object.keys(args).some((k) => k !== "undo" && args[k] !== undefined);
+          if (hasOther) {
+            typeErrors.push({ key: "undo", value: undo, expected: "undo alone with no other arguments" });
+          }
+        }
+        if (look !== undefined && (look === null || typeof look !== "object" || Array.isArray(look))) {
+          typeErrors.push({ key: "look", value: look, expected: "an object of settings" });
+        }
         if (style !== undefined && (typeof style !== "string" || !style.trim())) {
           typeErrors.push({ key: "style", value: style, expected: "a style name" });
         }
@@ -372,8 +629,80 @@ function createSetLookTool(runtime) {
           && (typeof save_as !== "string" || [...save_as.trim()].length < 1 || [...save_as.trim()].length > MAX_STYLE_NAME)) {
           typeErrors.push({ key: "save_as", value: save_as, expected: `a style name of 1 to ${MAX_STYLE_NAME} characters` });
         }
+
+        // Merge `look` with legacy top-level look keys; reject differing values for the same key.
+        const lookPatch = {};
+        if (look && typeof look === "object" && !Array.isArray(look)) {
+          for (const [k, v] of Object.entries(look)) lookPatch[k] = v;
+        }
+        for (const [k, v] of Object.entries(topRest)) {
+          if (hasOwn(lookPatch, k) && !Object.is(lookPatch[k], v)) {
+            typeErrors.push({ key: k, value: v, expected: "one value (given in both look and top level)" });
+          } else {
+            lookPatch[k] = v;
+          }
+        }
+
         if (typeErrors.length) {
           return { ok: false, code: "invalid-value", errors: typeErrors, error: formatInvalidErrors(typeErrors) };
+        }
+
+        if (undo === true) {
+          const runUndo = async () => {
+            const snap = runtime.getUndoSnapshot?.();
+            if (!snap) {
+              return { ok: false, code: "nothing-to-undo", error: "There is no previous caret_set_look change to undo." };
+            }
+            const before = runtime.lookState().settings;
+            const restorePatch = {
+              ...pickLook(snap.look),
+              activePreset: snap.activePreset || "",
+              enabled: snap.enabled !== false,
+            };
+            if (typeof runtime.commitLookPatch === "function") {
+              await runtime.commitLookPatch(restorePatch);
+            } else {
+              runtime.applyLookPatch(restorePatch);
+            }
+            const { settings, mode, mobile } = runtime.lookState();
+            const previous = diffPrevious(before, settings);
+            const applied = {};
+            for (const key of Object.keys(previous)) {
+              if (LOOK_KEY_SET.has(key)) applied[key] = settings[key];
+            }
+            runtime.setUndoSnapshot?.({
+              look: pickLook(before),
+              activePreset: before.activePreset || "",
+              enabled: before.enabled !== false,
+              savedStyle: null,
+            });
+            const because = canvasBecause(settings);
+            const usesCanvas = because.length > 0;
+            const notes = [];
+            if (snap.savedStyle) {
+              notes.push(`The saved style "${snap.savedStyle}" was kept; use caret_delete_style to delete it.`);
+            }
+            if (settings.enabled === false) notes.push("Roam Caret is off. Pass enabled true to show the caret.");
+            if (mobile) notes.push("The caret does not draw on mobile. The look is saved for desktop.");
+            if (usesCanvas) notes.push("This look uses the canvas engine (effects on).");
+            return {
+              ok: true,
+              undone: true,
+              applied,
+              previous,
+              adjusted: [],
+              enabled: settings.enabled !== false,
+              mode,
+              usesCanvas,
+              canvasBecause: because,
+              activeStyle: settings.activePreset || null,
+              saved: null,
+              notes,
+            };
+          };
+          return typeof runtime.runToolSerialized === "function"
+            ? await runtime.runToolSerialized(runUndo)
+            : await runUndo();
         }
 
         if (
@@ -388,11 +717,14 @@ function createSetLookTool(runtime) {
 
         const checked = validateLookPatch(lookPatch);
         if (checked.unknown.length) {
+          const did_you_mean = {};
+          for (const key of checked.unknown) did_you_mean[key] = suggestLookKeys(key);
           return {
             ok: false,
             code: "unknown-setting",
             unknown: checked.unknown,
-            error: "Unknown setting. caret_set_look lists every setting in its parameters.",
+            did_you_mean,
+            error: "Unknown setting. Call caret_get_look with describe to see every setting key.",
           };
         }
         if (checked.errors.length) {
@@ -448,6 +780,18 @@ function createSetLookTool(runtime) {
           }
 
           const { settings, mode, mobile } = runtime.lookState();
+          const previous = diffPrevious(before, settings);
+          const changedAnything = Object.keys(previous).length > 0
+            || (before.activePreset || "") !== (settings.activePreset || "");
+          if (changedAnything) {
+            runtime.setUndoSnapshot?.({
+              look: pickLook(before),
+              activePreset: before.activePreset || "",
+              enabled: before.enabled !== false,
+              savedStyle: saved,
+            });
+          }
+
           const applied = {};
           for (const key of Object.keys(patch)) {
             if (!LOOK_KEY_SET.has(key)) continue;
@@ -458,10 +802,11 @@ function createSetLookTool(runtime) {
             }
           }
 
+          const because = canvasBecause(settings);
+          const usesCanvas = because.length > 0;
           const notes = [];
           if (settings.enabled === false) notes.push("Roam Caret is off. Pass enabled true to show the caret.");
           if (mobile) notes.push("The caret does not draw on mobile. The look is saved for desktop.");
-          const usesCanvas = needsCanvas(settings);
           if (usesCanvas) notes.push("This look uses the canvas engine (effects on).");
           for (const key of Object.keys(values)) {
             const need = NEEDS[key];
@@ -473,10 +818,12 @@ function createSetLookTool(runtime) {
           return {
             ok: true,
             applied,
+            previous,
             adjusted,
             enabled: settings.enabled !== false,
             mode,
             usesCanvas,
+            canvasBecause: because,
             activeStyle: settings.activePreset || null,
             saved,
             notes,
@@ -493,14 +840,144 @@ function createSetLookTool(runtime) {
   };
 }
 
+function createDiagnoseTool(runtime, version) {
+  return {
+    name: "caret_diagnose",
+    description: "Explain where Roam Caret draws the text cursor (caret) and where it leaves the browser's own: the field in focus now, the fields used most recently, the reason for each (a password field, a dialog on top, selected text and so on), and the time one caret update takes.",
+    readOnly: true,
+    parameters: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    async execute(rawArgs) {
+      const missing = notRunning(runtime);
+      if (missing) return missing;
+      try {
+        const args = rawArgs == null ? {} : rawArgs;
+        if (typeof args !== "object" || Array.isArray(args)) {
+          return { ok: false, code: "invalid-arguments", error: "Arguments must be an object." };
+        }
+        if (typeof runtime.diagnoseState !== "function") {
+          return { ok: false, code: "not-running", error: "Roam Caret diagnostics are not available." };
+        }
+        const diag = runtime.diagnoseState();
+        const notes = [];
+        if (diag.nowInChat) {
+          notes.push("Focus is currently in the chat input; see `recent` for the field used before it.");
+        } else {
+          notes.push("`recent` lists the fields used most recently, newest first.");
+        }
+        return {
+          ok: true,
+          version: diag.version ?? version,
+          enabled: diag.enabled,
+          mobile: diag.mobile,
+          engine: diag.engine,
+          theme: diag.theme,
+          now: diag.now,
+          recent: diag.recent,
+          cost: diag.cost,
+          notes,
+        };
+      } catch (error) {
+        return failed(error);
+      }
+    },
+  };
+}
+
+function createDeleteStyleTool(runtime) {
+  return {
+    name: "caret_delete_style",
+    description: "Delete one stored text cursor (caret) style by name. Built-in styles cannot be deleted.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "The stored style to delete.",
+        },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    async execute(rawArgs) {
+      const missing = notRunning(runtime);
+      if (missing) return missing;
+      try {
+        const args = rawArgs == null ? {} : rawArgs;
+        if (typeof args !== "object" || Array.isArray(args)) {
+          return { ok: false, code: "invalid-arguments", error: "Arguments must be an object." };
+        }
+        const rawName = args.name;
+        if (typeof rawName !== "string" || !rawName.trim()) {
+          return {
+            ok: false,
+            code: "invalid-value",
+            errors: [{ key: "name", value: rawName, expected: "a stored style name" }],
+            error: "Pass the name of a stored style to delete.",
+          };
+        }
+        const trimmed = rawName.trim();
+        const run = async () => {
+          const before = runtime.lookState().settings;
+          const presets = before.presets || {};
+          let matched = null;
+          if (hasOwn(presets, trimmed)) {
+            matched = trimmed;
+          } else {
+            const lower = trimmed.toLowerCase();
+            const hits = Object.keys(presets).filter((k) => k.toLowerCase() === lower);
+            if (hits.length === 1) matched = hits[0];
+          }
+          if (!matched) {
+            const builtin = findBuiltinCaseInsensitive(trimmed);
+            if (builtin) {
+              return {
+                ok: false,
+                code: "builtin-style",
+                error: `"${builtin}" is a built-in style and cannot be deleted.`,
+              };
+            }
+            return {
+              ok: false,
+              code: "unknown-style",
+              styles: styleLists(before),
+              error: `No stored style named "${trimmed}" was found.`,
+            };
+          }
+          await runtime.deleteSavedStyle(matched);
+          const after = runtime.lookState().settings;
+          return {
+            ok: true,
+            deleted: matched,
+            styles: styleLists(after),
+          };
+        };
+        return typeof runtime.runToolSerialized === "function"
+          ? await runtime.runToolSerialized(run)
+          : await run();
+      } catch (error) {
+        return failed(error);
+      }
+    },
+  };
+}
+
 export function createCaretExtensionTools({ runtime, version }) {
   return {
-    name: "Roam Caret",
+    name: "Roam Caret (text cursor)",
     version,
-    description: "Read and change the text cursor's look live: shape, colours, glow, blink and effects.",
+    description: "The text cursor (caret): read and change how it looks, and check why it is not showing in a field.",
     group: "Appearance",
     guide: GUIDE,
-    tools: [createGetLookTool(runtime, version), createSetLookTool(runtime)],
+    tools: [
+      createGetLookTool(runtime, version),
+      createSetLookTool(runtime),
+      createDiagnoseTool(runtime, version),
+      createDeleteStyleTool(runtime),
+    ],
   };
 }
 
