@@ -173,6 +173,8 @@ export function projectCaretRect({
   scrollTop,
   borderLeft,
   borderTop,
+  borderRight = borderLeft,
+  borderBottom = borderTop,
   padLeft,
   padTop,
   padRight,
@@ -201,12 +203,12 @@ export function projectCaretRect({
   const content = {
     left: box.left + (borderLeft + padLeft) * scaleX,
     top: box.top + (borderTop + padTop) * scaleY,
-    right: boxRight - (borderLeft + padRight) * scaleX,
-    bottom: boxBottom - (borderTop + padBottom) * scaleY,
+    right: boxRight - (borderRight + padRight) * scaleX,
+    bottom: boxBottom - (borderBottom + padBottom) * scaleY,
   };
   const visible =
-    x + width > content.left &&
-    x < content.right &&
+    x + width >= content.left - 0.5 &&
+    x <= content.right + 0.5 &&
     y + height > content.top &&
     y < content.bottom;
   return {
@@ -558,6 +560,8 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         scrollTop: geom.scrollTop,
         borderLeft: metrics.borderLeft,
         borderTop: metrics.borderTop,
+        borderRight: metrics.borderRight,
+        borderBottom: metrics.borderBottom,
         padLeft: metrics.padLeft,
         padTop: metrics.padTop,
         padRight: metrics.padRight,

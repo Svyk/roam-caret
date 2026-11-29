@@ -593,6 +593,7 @@ test("end of text paints no letter and stays on the last real line", () => {
   assert.equal(rect.glyph, "");
   assert.equal(rect.x, 100 + (200 - 16), "the caret sits at the end of the line, not the wrapped padding edge");
   assert.equal(rect.y, 50, "a wrapped end marker is pulled up off the phantom line");
+  assert.equal(rect.visible, true, "D3: end-of-line caret at exact content.right stays visible");
   assert.equal(body.children[0].style.overflowWrap, "anywhere");
 
   const middle = fakeTextEl(doc, { value: "awake.", selectionStart: 2 });
@@ -763,4 +764,21 @@ test("D1: mirror copies textAlign and wordSpacing, keeps line suffix for non-sta
   assert.equal(leftRect.x, 116);
 
   measurer.dispose();
+});
+
+test("D3: projectCaretRect uses borderRight/borderBottom and allows half-pixel tolerance at edges", () => {
+  // Exact right content edge (x === content.right = 300) and within 0.5px stays visible; 0.6px outside is hidden.
+  assert.equal(projectCaretRect(zeros({ markerLeft: 200 })).visible, true, "x === content.right is visible");
+  assert.equal(projectCaretRect(zeros({ markerLeft: 200.5 })).visible, true, "within 0.5px of content.right is visible");
+  assert.equal(projectCaretRect(zeros({ markerLeft: 200.6 })).visible, false, "beyond 0.5px of content.right is hidden");
+
+  // Asymmetric borders: borderLeft=4, borderRight=0 -> content.right = 300, not 296.
+  const asymRight = projectCaretRect(zeros({ borderLeft: 4, borderRight: 0, markerLeft: 194 }));
+  assert.equal(asymRight.x, 298);
+  assert.equal(asymRight.visible, true, "borderRight=0 does not clip using borderLeft=4");
+
+  // Asymmetric vertical borders: borderTop=0, borderBottom=4 -> content.bottom = 86, not 90.
+  const asymBottom = projectCaretRect(zeros({ borderTop: 0, borderBottom: 4, markerTop: 37 }));
+  assert.equal(asymBottom.y, 87);
+  assert.equal(asymBottom.visible, false, "borderBottom=4 clips below 86 instead of using borderTop=0");
 });
