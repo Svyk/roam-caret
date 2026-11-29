@@ -347,7 +347,7 @@ export function renderStudio(root, ctl) {
   ];
 
   const contextBody = [
-    check("selectionColorEnabled", "Selection colour", "Switch colour while text is selected."),
+    check("selectionColorEnabled", "Selection colour", "Selected text takes this colour instead of the caret colour."),
     ...(s.selectionColorEnabled ? [sub([
       hex("selectionColorDark", "Dark theme"),
       hex("selectionColorLight", "Light theme"),

@@ -226,9 +226,11 @@ test("needsCanvas is false for Fast defaults and true for each canvas effect", (
 });
 
 test("canvas-only Studio controls load the engine; lite-only looks do not", () => {
-  for (const key of ["gradientEnabled", "lineSerifs", "idleFadeEnabled", "soundEnabled", "blinkBreathing", "selectionColorEnabled", "rowTypeTint"]) {
+  for (const key of ["gradientEnabled", "lineSerifs", "idleFadeEnabled", "soundEnabled", "blinkBreathing", "rowTypeTint"]) {
     assert.ok(CANVAS_EFFECT_KEYS.includes(key), key);
   }
+  assert.equal(CANVAS_EFFECT_KEYS.includes("selectionColorEnabled"), false);
+  assert.equal(needsCanvas({ ...DEFAULTS, selectionColorEnabled: true }), false, "selection colour draws nothing on canvas");
   assert.equal(needsCanvas({ ...DEFAULTS, cursorStyle: "Line", lineSerifs: true }), true);
   assert.equal(needsCanvas({ ...DEFAULTS, cursorStyle: "Box", lineSerifs: true }), false, "serifs only draw on Line");
   assert.equal(needsCanvas({ ...DEFAULTS, blinkingEnabled: false, blinkBreathing: true }), false);

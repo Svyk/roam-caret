@@ -10,6 +10,7 @@ import {
   installCanvasCaret,
   installCaretFollower,
   installLiteCaret,
+  installNativeCaret,
   isCaretHost,
 } from "../src/caret-lite.js";
 import {
@@ -2919,6 +2920,91 @@ test("window blur safety net: a real key or click while the window is still mark
     env.fireDoc("mouseup", { target: block, isTrusted: true });
     frame();
     assert.equal(shown(), true, `${mode}: a real click brings the caret back`);
+
+    ctrl.dispose();
+  }
+});
+
+test("Part A: selectionColorEnabled applies selection colour (with opacity) in native, lite and canvas modes, and follows theme and settings changes while selected", () => {
+  for (const mode of ["native", "lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    let settings = {
+      ...DEFAULTS,
+      cursorStyle: mode === "native" ? "Line" : "Box",
+      glow: mode !== "native",
+      smoothEnabled: mode === "canvas",
+      colorDark: "#39ff14",
+      colorLight: "#112233",
+      selectionColorEnabled: false,
+      selectionColorDark: "#ff2d55",
+      selectionColorLight: "#0055cc",
+      cursorOpacity: 1,
+    };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "native"
+      ? installNativeCaret({ doc: env.doc, win: env.win, getSettings: () => settings })
+      : mode === "lite"
+        ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+        : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+
+    const field = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    field.value = "abcdef";
+    field.selectionStart = 3;
+    field.selectionEnd = 6;
+    env.doc.activeElement = field;
+    env.fireDoc("focusin", { target: field });
+    raf.flush();
+
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "#112233", `${mode}: off uses light caret colour`);
+
+    // Enable selection colour via settings update without a new selection.
+    settings = { ...settings, selectionColorEnabled: true };
+    ctrl.refresh();
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "#0055cc", `${mode}: on uses selectionColorLight`);
+
+    // Apply opacity to selection colour the same way caret colour gets it.
+    settings = { ...settings, cursorOpacity: 0.5 };
+    ctrl.refresh();
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "rgba(0, 85, 204, 0.5)", `${mode}: opacity applied to light selection colour`);
+
+    const fireThemeMutation = (target) => {
+      let delivered = false;
+      for (const obs of env.observers) {
+        if (obs.targets.some((t) => t.target === target && t.opts?.attributes)) {
+          obs.cb([{ type: "attributes", target, attributeName: "class", addedNodes: [], removedNodes: [] }]);
+          delivered = true;
+        }
+      }
+      assert.equal(delivered, true, `${mode}: theme observer watches ${target === env.documentElement ? "documentElement" : "body"}`);
+    };
+
+    // Theme flip on documentElement (bp3-dark) while text remains selected.
+    env.documentElement.classList.add("bp3-dark");
+    fireThemeMutation(env.documentElement);
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "rgba(255, 45, 85, 0.5)", `${mode}: theme flip to dark updates selection colour without new selection`);
+
+    // Theme flip back to light via body class removal/addition.
+    env.documentElement.classList.remove("bp3-dark");
+    env.body.classList.add("rm-dark-theme");
+    fireThemeMutation(env.documentElement);
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "rgba(255, 45, 85, 0.5)", `${mode}: still dark via body class`);
+
+    env.body.classList.remove("rm-dark-theme");
+    fireThemeMutation(env.body);
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "rgba(0, 85, 204, 0.5)", `${mode}: body class removal flips back to light`);
+
+    // Turning selectionColorEnabled back off returns to caret colour with opacity.
+    settings = { ...settings, selectionColorEnabled: false };
+    ctrl.refresh();
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "rgba(17, 34, 51, 0.5)", `${mode}: off restores caret colour with opacity`);
 
     ctrl.dispose();
   }

@@ -431,7 +431,6 @@ var init_cursor_smith = __esm({
       "lineSerifs",
       "blinkBreathing",
       "idleFadeEnabled",
-      "selectionColorEnabled",
       "rowTypeTint",
       "soundEnabled"
     ]);
@@ -1008,7 +1007,7 @@ function renderStudio(root, ctl) {
     ])] : []
   ];
   const contextBody = [
-    check("selectionColorEnabled", "Selection colour", "Switch colour while text is selected."),
+    check("selectionColorEnabled", "Selection colour", "Selected text takes this colour instead of the caret colour."),
     ...s.selectionColorEnabled ? [sub([
       hex("selectionColorDark", "Dark theme"),
       hex("selectionColorLight", "Light theme")
@@ -2175,6 +2174,19 @@ function opacityOf(settings) {
   const value = Number(settings?.cursorOpacity);
   return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
 }
+function withOpacity(color, settings) {
+  if (!color) return "";
+  const opacity = opacityOf(settings);
+  return opacity < 1 ? hexToRgba(color, opacity) : color;
+}
+function caretHexFor(settings, doc) {
+  return isRoamDark(doc) ? settings?.colorDark || "" : settings?.colorLight || "";
+}
+function selectionHighlightColor(settings, doc) {
+  const caretHex = caretHexFor(settings, doc);
+  const hex = settings?.selectionColorEnabled ? isRoamDark(doc) ? settings?.selectionColorDark || caretHex : settings?.selectionColorLight || caretHex : caretHex;
+  return withOpacity(hex, settings);
+}
 function hasCommandPaletteElement(node) {
   if (!node || node.nodeType !== 1) return false;
   if (node.classList?.contains(COMMAND_PALETTE_CLASS)) return true;
@@ -2326,13 +2338,6 @@ function installNativeCaret({ doc, win, getSettings } = {}) {
   const painted = /* @__PURE__ */ new Set();
   const selection = createSelectionPainter();
   let disposed = false;
-  const colorFor = () => {
-    const settings = typeof getSettings === "function" && getSettings() || {};
-    const hex = isRoamDark(documentRef) ? settings.colorDark : settings.colorLight;
-    if (!hex) return "";
-    const opacity = opacityOf(settings);
-    return opacity < 1 ? hexToRgba(hex, opacity) : hex;
-  };
   const clear = (el) => {
     painted.delete(el);
     if (el === selection.host) selection.clear();
@@ -2342,7 +2347,8 @@ function installNativeCaret({ doc, win, getSettings } = {}) {
     }
   };
   const paint = (el) => {
-    const color = colorFor();
+    const settings = typeof getSettings === "function" && getSettings() || {};
+    const color = withOpacity(caretHexFor(settings, documentRef), settings);
     if (!color) {
       clear(el);
       return;
@@ -2352,7 +2358,7 @@ function installNativeCaret({ doc, win, getSettings } = {}) {
       painted.add(el);
     } catch {
     }
-    selection.paint(el, color);
+    selection.paint(el, selectionHighlightColor(settings, documentRef));
   };
   const refresh = () => {
     if (disposed) return;
@@ -2662,6 +2668,7 @@ function createLitePainter({ doc, win, lifecycle, reducedMotion: initialReducedM
 function createCanvasPainter({ measurer, getEngine } = {}) {
   let lastWrap = null;
   let lastZ = "";
+  let lastColor = "";
   let lastTarget = null;
   const getWrap = () => (typeof getEngine === "function" ? getEngine()?.canvasWrapper : null) || null;
   const topLayer = createTopLayerPromoter(getWrap);
@@ -2684,7 +2691,7 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
     if (wrap) writeZ(wrap, BASE_Z_INDEX);
     lastTarget = null;
   };
-  const show = (rect, el, _color, layer) => {
+  const show = (rect, el, color, layer) => {
     const engine = typeof getEngine === "function" ? getEngine() : null;
     const wrap = engine?.canvasWrapper || null;
     if (!engine || !wrap || wrap.isConnected === false) {
@@ -2715,7 +2722,9 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
       return false;
     }
     const zChanged = writeZ(wrap, layer?.zIndex ?? BASE_Z_INDEX);
-    if (zChanged || wasPromoted !== topLayer.promoted) {
+    const colorChanged = color !== lastColor;
+    lastColor = color || "";
+    if (zChanged || colorChanged || wasPromoted !== topLayer.promoted) {
       engine.markActivity?.();
     }
     return true;
@@ -2849,11 +2858,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     restoreNativeCaret();
     if (!keepFallbackFor || fallbackCaretEl !== keepFallbackFor) restoreFallbackCaret();
   };
-  const caretColor = () => isRoamDark(documentRef) ? settings.colorDark || "" : settings.colorLight || "";
-  const selectionColor = (color) => {
-    const opacity = opacityOf(settings);
-    return color && opacity < 1 ? hexToRgba(color, opacity) : color;
-  };
+  const caretColor = () => caretHexFor(settings, documentRef);
+  const selectionColor = () => selectionHighlightColor(settings, documentRef);
+  let lastDark = isRoamDark(documentRef);
   const innerTopLayer = (el) => {
     const top = topLayerAncestor(el);
     return isInnerTopLayer(top, documentRef) ? top : null;
@@ -2917,7 +2924,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       const st = el.style;
       const value = st.getPropertyValue("caret-color");
       composePrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
-      st.setProperty("caret-color", selectionColor(color), "important");
+      st.setProperty("caret-color", withOpacity(color, settings), "important");
       composeEl = el;
     } catch {
       composePrev = null;
@@ -2995,6 +3002,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     const color = caretColor();
+    const selColor = selectionColor();
+    lastDark = isRoamDark(documentRef);
     if (hasRangeSelection(target)) {
       active = target;
       blockedTarget = null;
@@ -3003,7 +3012,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       const last = measurer.latest?.();
       const textColor = (last?.el === target ? last.color || "" : "") || (measuredColorEl === target ? measuredColor : "");
       hide();
-      selection.paint(target, selectionColor(color), textColor);
+      selection.paint(target, selColor, textColor);
       clearRemembered();
       return;
     }
@@ -3048,7 +3057,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
         hide();
       }
     }
-    selection.paint(target, selectionColor(color), rect?.color || "");
+    selection.paint(target, selColor, rect?.color || "");
     if (painted) rememberTarget(target);
     else clearRemembered();
     if (t0 != null) recordTiming(now() - t0);
@@ -3340,7 +3349,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
         const color = caretColor();
         if (color) {
           try {
-            target.style.setProperty("caret-color", selectionColor(color), "important");
+            target.style.setProperty("caret-color", withOpacity(color, settings), "important");
           } catch {
           }
         }
@@ -3369,9 +3378,15 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       let childAdded = false;
       let childRemoved = false;
       let bodyClassChanged = false;
+      let themeAttrChanged = false;
       for (const record of records) {
         if (record.type === "attributes" && record.target === documentRef.body) {
           bodyClassChanged = true;
+          themeAttrChanged = true;
+          continue;
+        }
+        if (record.type === "attributes" && record.target === documentRef.documentElement) {
+          themeAttrChanged = true;
           continue;
         }
         const removed = record.removedNodes || [];
@@ -3438,12 +3453,29 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
         }
         return;
       }
+      const darkNow = isRoamDark(documentRef);
+      const themeChanged = themeAttrChanged && darkNow !== lastDark;
+      if (themeChanged) lastDark = darkNow;
       if (followedFocused && (childAdded || childRemoved)) settle();
       if (paletteChanged) {
         const target = documentRef.activeElement;
         if (!composing && target && isCaretHost(target)) schedule(true);
         else hide();
         return;
+      }
+      if (themeChanged) {
+        if (!composing) {
+          const target = documentRef.activeElement;
+          if (target && target.isConnected !== false && isCaretHost(target)) schedule(false);
+        } else if (composeEl && composeEl === documentRef.activeElement) {
+          const color = caretColor();
+          if (color) {
+            try {
+              composeEl.style.setProperty("caret-color", withOpacity(color, settings), "important");
+            } catch {
+            }
+          }
+        }
       }
       if (bodyClassChanged && !followedFocused && !composing) {
         const target = documentRef.activeElement;
@@ -3461,6 +3493,15 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       attributes: true,
       attributeFilter: ["class"]
     });
+    if (documentRef.documentElement && documentRef.documentElement !== documentRef.body) {
+      try {
+        portalObserver.observe(documentRef.documentElement, {
+          attributes: true,
+          attributeFilter: ["class"]
+        });
+      } catch {
+      }
+    }
     attachModalPortal(findModalPortal());
   }
   const docListeners = [
@@ -5411,7 +5452,6 @@ var init_cursor_engine = __esm({
         this._chromeCache = null;
         this._modalOpen = false;
         this._rowType = "text";
-        this._selectionActive = false;
         this._ghost = null;
         this.combo = 0;
         this._comboLastT = 0;
@@ -5468,40 +5508,11 @@ var init_cursor_engine = __esm({
        */
       getBaseColor() {
         const dark = this.isDarkTheme();
-        if (this.settings.selectionColorEnabled && this._selectionActive) {
-          return dark ? this.settings.selectionColorDark : this.settings.selectionColorLight;
-        }
         const base = this.settings.gradientEnabled ? gradientStops(this)[0] : dark ? this.settings.colorDark : this.settings.colorLight;
         if (!this.settings.rowTypeTint) return base;
         const amount = this.settings.rowTypeTintAmount || 0;
         const step = ROW_TYPE_STEP[this._rowType || "text"] || 0;
         return step ? shiftHue(base, amount * step) : base;
-      }
-      /**
-       * Whether a non-collapsed selection exists. Cached per frame: this runs
-       * inside the colour path, which several primitives call per draw.
-       */
-      refreshSelectionState() {
-        if (!this.settings.selectionColorEnabled) {
-          this._selectionActive = false;
-          return;
-        }
-        const doc = this._doc || document;
-        let active = false;
-        try {
-          const sel = (doc.defaultView || window).getSelection();
-          if (sel && sel.isCollapsed) {
-            this._selKey = null;
-            this._selectionActive = false;
-            return;
-          }
-          const k = this._selKey;
-          if (sel && k && k.a === sel.anchorNode && k.ao === sel.anchorOffset && k.f === sel.focusNode && k.fo === sel.focusOffset) return;
-          active = !!(sel && String(sel).length > 0);
-          this._selKey = sel ? { a: sel.anchorNode, ao: sel.anchorOffset, f: sel.focusNode, fo: sel.focusOffset } : null;
-        } catch {
-        }
-        this._selectionActive = active;
       }
       getActiveColor() {
         const base = this.getBaseColor();
@@ -6186,7 +6197,6 @@ var init_cursor_engine = __esm({
           applyClipRect(this, r);
           if (prev !== this._lastWrapperRect) this._dirtyFull = true;
         }
-        this.refreshSelectionState();
         this.updateActivePoint();
         this._rowType = this.lastActive && this.lastActive.rowType || "text";
         this.updateSmoothCursor();
@@ -6254,8 +6264,6 @@ var init_cursor_engine = __esm({
             eff.rowTypeTint,
             eff.rowTypeTintAmount,
             this._rowType,
-            eff.selectionColorEnabled,
-            this._selectionActive,
             eff.idleFadeEnabled,
             Math.round(this.idleAlpha() * 20),
             eff.comboEnabled,
@@ -6546,9 +6554,9 @@ var LOOK_DESCRIPTIONS = Object.freeze({
   idleFadeEnabled: "Dim the caret after typing stops.",
   idleFadeDelayMs: "Idle fade delay in ms.",
   idleFadeTo: "Idle fade: opacity to fade to.",
-  selectionColorEnabled: "Switch caret colour while text is selected.",
-  selectionColorDark: "Selection caret colour for dark Roam. Hex.",
-  selectionColorLight: "Selection caret colour for light Roam. Hex.",
+  selectionColorEnabled: "Selected text takes this colour instead of the caret colour.",
+  selectionColorDark: "Selected text highlight colour for dark Roam. Hex.",
+  selectionColorLight: "Selected text highlight colour for light Roam. Hex.",
   rowTypeTint: "Headings, tasks, code and quotes each shift the caret's hue.",
   rowTypeTintAmount: "Row tint hue shift in degrees.",
   ghostEnabled: "Ghost: a second, fainter caret trailing behind the real one.",

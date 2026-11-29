@@ -222,7 +222,6 @@ var CANVAS_EFFECT_KEYS = Object.freeze([
   "lineSerifs",
   "blinkBreathing",
   "idleFadeEnabled",
-  "selectionColorEnabled",
   "rowTypeTint",
   "soundEnabled"
 ]);

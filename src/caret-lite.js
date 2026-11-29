@@ -236,6 +236,24 @@ function opacityOf(settings) {
   return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
 }
 
+function withOpacity(color, settings) {
+  if (!color) return "";
+  const opacity = opacityOf(settings);
+  return opacity < 1 ? hexToRgba(color, opacity) : color;
+}
+
+function caretHexFor(settings, doc) {
+  return isRoamDark(doc) ? settings?.colorDark || "" : settings?.colorLight || "";
+}
+
+function selectionHighlightColor(settings, doc) {
+  const caretHex = caretHexFor(settings, doc);
+  const hex = settings?.selectionColorEnabled
+    ? (isRoamDark(doc) ? settings?.selectionColorDark || caretHex : settings?.selectionColorLight || caretHex)
+    : caretHex;
+  return withOpacity(hex, settings);
+}
+
 function hasCommandPaletteElement(node) {
   if (!node || node.nodeType !== 1) return false;
   if (node.classList?.contains(COMMAND_PALETTE_CLASS)) return true;
@@ -424,14 +442,6 @@ export function installNativeCaret({ doc, win, getSettings } = {}) {
   const selection = createSelectionPainter();
   let disposed = false;
 
-  const colorFor = () => {
-    const settings = (typeof getSettings === "function" && getSettings()) || {};
-    const hex = isRoamDark(documentRef) ? settings.colorDark : settings.colorLight;
-    if (!hex) return "";
-    const opacity = opacityOf(settings);
-    return opacity < 1 ? hexToRgba(hex, opacity) : hex;
-  };
-
   const clear = (el) => {
     painted.delete(el);
     if (el === selection.host) selection.clear();
@@ -442,9 +452,10 @@ export function installNativeCaret({ doc, win, getSettings } = {}) {
   };
 
   // No layout or style read: the selection text is black or white, picked
-  // from the caret colour alone.
+  // from the highlight colour alone.
   const paint = (el) => {
-    const color = colorFor();
+    const settings = (typeof getSettings === "function" && getSettings()) || {};
+    const color = withOpacity(caretHexFor(settings, documentRef), settings);
     if (!color) {
       clear(el);
       return;
@@ -454,7 +465,7 @@ export function installNativeCaret({ doc, win, getSettings } = {}) {
       painted.add(el);
     } catch {
     }
-    selection.paint(el, color);
+    selection.paint(el, selectionHighlightColor(settings, documentRef));
   };
 
   const refresh = () => {
@@ -806,6 +817,7 @@ export function createLitePainter({ doc, win, lifecycle, reducedMotion: initialR
 export function createCanvasPainter({ measurer, getEngine } = {}) {
   let lastWrap = null;
   let lastZ = "";
+  let lastColor = "";
   let lastTarget = null;
   const getWrap = () => (typeof getEngine === "function" ? getEngine()?.canvasWrapper : null) || null;
   const topLayer = createTopLayerPromoter(getWrap);
@@ -831,7 +843,7 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
     lastTarget = null;
   };
 
-  const show = (rect, el, _color, layer) => {
+  const show = (rect, el, color, layer) => {
     const engine = typeof getEngine === "function" ? getEngine() : null;
     const wrap = engine?.canvasWrapper || null;
     if (!engine || !wrap || wrap.isConnected === false) {
@@ -869,7 +881,9 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
       return false;
     }
     const zChanged = writeZ(wrap, layer?.zIndex ?? BASE_Z_INDEX);
-    if (zChanged || wasPromoted !== topLayer.promoted) {
+    const colorChanged = color !== lastColor;
+    lastColor = color || "";
+    if (zChanged || colorChanged || wasPromoted !== topLayer.promoted) {
       engine.markActivity?.();
     }
     return true;
@@ -1034,12 +1048,9 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (!keepFallbackFor || fallbackCaretEl !== keepFallbackFor) restoreFallbackCaret();
   };
 
-  const caretColor = () => (isRoamDark(documentRef) ? settings.colorDark || "" : settings.colorLight || "");
-
-  const selectionColor = (color) => {
-    const opacity = opacityOf(settings);
-    return color && opacity < 1 ? hexToRgba(color, opacity) : color;
-  };
+  const caretColor = () => caretHexFor(settings, documentRef);
+  const selectionColor = () => selectionHighlightColor(settings, documentRef);
+  let lastDark = isRoamDark(documentRef);
 
   const innerTopLayer = (el) => {
     const top = topLayerAncestor(el);
@@ -1122,7 +1133,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       const st = el.style;
       const value = st.getPropertyValue("caret-color");
       composePrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
-      st.setProperty("caret-color", selectionColor(color), "important");
+      st.setProperty("caret-color", withOpacity(color, settings), "important");
       composeEl = el;
     } catch {
       composePrev = null;
@@ -1213,6 +1224,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       return;
     }
     const color = caretColor();
+    const selColor = selectionColor();
+    lastDark = isRoamDark(documentRef);
     if (hasRangeSelection(target)) {
       active = target;
       blockedTarget = null;
@@ -1222,7 +1235,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       const textColor = (last?.el === target ? last.color || "" : "")
         || (measuredColorEl === target ? measuredColor : "");
       hide();
-      selection.paint(target, selectionColor(color), textColor);
+      selection.paint(target, selColor, textColor);
       clearRemembered();
       return;
     }
@@ -1273,7 +1286,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         hide();
       }
     }
-    selection.paint(target, selectionColor(color), rect?.color || "");
+    selection.paint(target, selColor, rect?.color || "");
     if (painted) rememberTarget(target);
     else clearRemembered();
     if (t0 != null) recordTiming(now() - t0);
@@ -1633,7 +1646,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         const color = caretColor();
         if (color) {
           try {
-            target.style.setProperty("caret-color", selectionColor(color), "important");
+            target.style.setProperty("caret-color", withOpacity(color, settings), "important");
           } catch {
           }
         }
@@ -1668,9 +1681,15 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       let childAdded = false;
       let childRemoved = false;
       let bodyClassChanged = false;
+      let themeAttrChanged = false;
       for (const record of records) {
         if (record.type === "attributes" && record.target === documentRef.body) {
           bodyClassChanged = true;
+          themeAttrChanged = true;
+          continue;
+        }
+        if (record.type === "attributes" && record.target === documentRef.documentElement) {
+          themeAttrChanged = true;
           continue;
         }
         const removed = record.removedNodes || [];
@@ -1737,12 +1756,29 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         }
         return;
       }
+      const darkNow = isRoamDark(documentRef);
+      const themeChanged = themeAttrChanged && darkNow !== lastDark;
+      if (themeChanged) lastDark = darkNow;
       if (followedFocused && (childAdded || childRemoved)) settle();
       if (paletteChanged) {
         const target = documentRef.activeElement;
         if (!composing && target && isCaretHost(target)) schedule(true);
         else hide();
         return;
+      }
+      if (themeChanged) {
+        if (!composing) {
+          const target = documentRef.activeElement;
+          if (target && target.isConnected !== false && isCaretHost(target)) schedule(false);
+        } else if (composeEl && composeEl === documentRef.activeElement) {
+          const color = caretColor();
+          if (color) {
+            try {
+              composeEl.style.setProperty("caret-color", withOpacity(color, settings), "important");
+            } catch {
+            }
+          }
+        }
       }
       if (bodyClassChanged && !followedFocused && !composing) {
         const target = documentRef.activeElement;
@@ -1760,6 +1796,15 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       attributes: true,
       attributeFilter: ["class"],
     });
+    if (documentRef.documentElement && documentRef.documentElement !== documentRef.body) {
+      try {
+        portalObserver.observe(documentRef.documentElement, {
+          attributes: true,
+          attributeFilter: ["class"],
+        });
+      } catch {
+      }
+    }
     attachModalPortal(findModalPortal());
   }
 

@@ -1801,7 +1801,6 @@ var CursorEngine = class {
     this._chromeCache = null;
     this._modalOpen = false;
     this._rowType = "text";
-    this._selectionActive = false;
     this._ghost = null;
     this.combo = 0;
     this._comboLastT = 0;
@@ -1858,40 +1857,11 @@ var CursorEngine = class {
    */
   getBaseColor() {
     const dark = this.isDarkTheme();
-    if (this.settings.selectionColorEnabled && this._selectionActive) {
-      return dark ? this.settings.selectionColorDark : this.settings.selectionColorLight;
-    }
     const base = this.settings.gradientEnabled ? gradientStops(this)[0] : dark ? this.settings.colorDark : this.settings.colorLight;
     if (!this.settings.rowTypeTint) return base;
     const amount = this.settings.rowTypeTintAmount || 0;
     const step = ROW_TYPE_STEP[this._rowType || "text"] || 0;
     return step ? shiftHue(base, amount * step) : base;
-  }
-  /**
-   * Whether a non-collapsed selection exists. Cached per frame: this runs
-   * inside the colour path, which several primitives call per draw.
-   */
-  refreshSelectionState() {
-    if (!this.settings.selectionColorEnabled) {
-      this._selectionActive = false;
-      return;
-    }
-    const doc = this._doc || document;
-    let active = false;
-    try {
-      const sel = (doc.defaultView || window).getSelection();
-      if (sel && sel.isCollapsed) {
-        this._selKey = null;
-        this._selectionActive = false;
-        return;
-      }
-      const k = this._selKey;
-      if (sel && k && k.a === sel.anchorNode && k.ao === sel.anchorOffset && k.f === sel.focusNode && k.fo === sel.focusOffset) return;
-      active = !!(sel && String(sel).length > 0);
-      this._selKey = sel ? { a: sel.anchorNode, ao: sel.anchorOffset, f: sel.focusNode, fo: sel.focusOffset } : null;
-    } catch {
-    }
-    this._selectionActive = active;
   }
   getActiveColor() {
     const base = this.getBaseColor();
@@ -2581,7 +2551,6 @@ var CursorEngine = class {
       applyClipRect(this, r);
       if (prev !== this._lastWrapperRect) this._dirtyFull = true;
     }
-    this.refreshSelectionState();
     this.updateActivePoint();
     this._rowType = this.lastActive && this.lastActive.rowType || "text";
     this.updateSmoothCursor();
@@ -2649,8 +2618,6 @@ var CursorEngine = class {
         eff.rowTypeTint,
         eff.rowTypeTintAmount,
         this._rowType,
-        eff.selectionColorEnabled,
-        this._selectionActive,
         eff.idleFadeEnabled,
         Math.round(this.idleAlpha() * 20),
         eff.comboEnabled,
