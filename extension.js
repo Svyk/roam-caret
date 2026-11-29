@@ -2742,13 +2742,31 @@ function createLitePainter({ doc, win, lifecycle, reducedMotion: initialReducedM
     }
   };
 }
+function rectOutsideClipRect(rect, clip) {
+  if (!clip) return false;
+  return clip.width <= 0 || clip.height <= 0 || rect.x < clip.left - 1 || rect.x > clip.right + 1 || rect.y < clip.top - 1 || rect.y + rect.height > clip.bottom + 1;
+}
 function createCanvasPainter({ measurer, getEngine } = {}) {
   let lastWrap = null;
   let lastZ = "";
   let lastColor = "";
   let lastTarget = null;
+  let boundEngine = null;
+  let beforeFrameFn = null;
   const getWrap = () => (typeof getEngine === "function" ? getEngine()?.canvasWrapper : null) || null;
   const topLayer = createTopLayerPromoter(getWrap);
+  const syncBeforeFrame = () => {
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    if (engine === boundEngine) return;
+    if (boundEngine) boundEngine.setBeforeFrame?.(null);
+    boundEngine = engine || null;
+    if (boundEngine && beforeFrameFn) boundEngine.setBeforeFrame?.(beforeFrameFn);
+  };
+  const bindBeforeFrame = (fn) => {
+    beforeFrameFn = typeof fn === "function" ? fn : null;
+    if (boundEngine) boundEngine.setBeforeFrame?.(beforeFrameFn);
+    syncBeforeFrame();
+  };
   const writeZ = (wrap, zIndex) => {
     if (!wrap) return false;
     const next = String(zIndex);
@@ -2761,14 +2779,29 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
     }
     return true;
   };
+  const readClip = (el, layerTop) => {
+    syncBeforeFrame();
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    if (!engine || typeof engine.getClipRect !== "function") return void 0;
+    if (el !== lastTarget || topLayer.promoted !== !!layerTop) {
+      lastTarget = el;
+      if ("_clipChainFor" in engine) engine._clipChainFor = null;
+    }
+    const clip = engine.getClipRect(el);
+    if (engine._inFrame || engine.canvasRaf) engine._frameClip = clip;
+    return clip;
+  };
   const hide = () => {
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    if (engine && "_frameClip" in engine) engine._frameClip = void 0;
     measurer?.clear?.();
     topLayer.demote();
     const wrap = getWrap();
     if (wrap) writeZ(wrap, BASE_Z_INDEX);
     lastTarget = null;
   };
-  const show = (rect, el, color, layer) => {
+  const show = (rect, el, color, layer, _settings, opts = {}) => {
+    syncBeforeFrame();
     const engine = typeof getEngine === "function" ? getEngine() : null;
     const wrap = engine?.canvasWrapper || null;
     if (!engine || !wrap || wrap.isConnected === false) {
@@ -2785,13 +2818,11 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
       lastTarget = el;
       if ("_clipChainFor" in engine) engine._clipChainFor = null;
     }
-    const clip = typeof engine.getClipRect === "function" ? engine.getClipRect(el) : null;
-    if (clip) {
-      if (clip.width <= 0 || clip.height <= 0 || rect.x < clip.left - 1 || rect.x > clip.right + 1 || rect.y < clip.top - 1 || rect.y + rect.height > clip.bottom + 1) {
-        measurer?.clear?.();
-        topLayer.demote();
-        return false;
-      }
+    const clip = opts.clip !== void 0 ? opts.clip : typeof engine.getClipRect === "function" ? engine.getClipRect(el) : null;
+    if (rectOutsideClipRect(rect, clip)) {
+      measurer?.clear?.();
+      topLayer.demote();
+      return false;
     }
     const wasPromoted = topLayer.promoted;
     if (!topLayer.sync(layer?.topLayer || null)) {
@@ -2817,6 +2848,9 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
     return !!(engine && typeof engine.windowFocused === "function" && !engine.windowFocused());
   };
   const dispose = () => {
+    if (boundEngine) boundEngine.setBeforeFrame?.(null);
+    boundEngine = null;
+    beforeFrameFn = null;
     hide();
     lastWrap = null;
     lastZ = "";
@@ -2824,6 +2858,8 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
   return {
     show,
     hide,
+    readClip,
+    bindBeforeFrame,
     demoteTopLayer,
     ownsElement: (node) => {
       const wrap = getWrap();
@@ -3117,7 +3153,12 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     const box = rect?.box;
     let painted = false;
-    let hidden = !rect || !rect.visible || box && !(box.width > 0 && box.height > 0) || caretOutsideTextarea(rect, isDemo(target)) || outsideClip(target, rect);
+    let clipRect;
+    let hidden = !rect || !rect.visible || box && !(box.width > 0 && box.height > 0) || caretOutsideTextarea(rect, isDemo(target));
+    if (!hidden) {
+      clipRect = painter.readClip?.(target, layerTop);
+      hidden = clipRect !== void 0 ? rectOutsideClipRect(rect, clipRect) : outsideClip(target, rect);
+    }
     if (!hidden) {
       const pt = caretProbePoint(rect);
       const hitCovered = isOccludedAtPoint(target, pt.x, pt.y, documentRef);
@@ -3137,7 +3178,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       }
     } else {
       const layer = resolveLayer(target);
-      if (painter.show(rect, target, color, layer, settings, { ping, focusPulse })) {
+      if (painter.show(rect, target, color, layer, settings, { ping, focusPulse, clip: clipRect })) {
         painted = true;
         focusPulse = false;
         restoreFallbackCaret();
@@ -3154,6 +3195,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     else clearRemembered();
     if (t0 != null) recordTiming(now() - t0);
   };
+  let frameToken = 0;
   const flush = () => {
     frame = 0;
     const ping = framePing;
@@ -3166,10 +3208,27 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     continueSettle();
   };
   function requestFrame() {
-    frame = windowRef.requestAnimationFrame(flush);
+    const token = ++frameToken;
+    frame = windowRef.requestAnimationFrame(() => {
+      if (token !== frameToken) return;
+      flush();
+    });
   }
+  const flushPending = () => {
+    if (disposed || !frame || !dirty) return;
+    const id = frame;
+    frame = 0;
+    frameToken += 1;
+    try {
+      windowRef.cancelAnimationFrame?.(id);
+    } catch {
+    }
+    flush();
+  };
+  painter.bindBeforeFrame?.(flushPending);
   const schedule = (ping) => {
     if (disposed) return;
+    painter.bindBeforeFrame?.(flushPending);
     if (ping) framePing = true;
     dirty = true;
     if (frame) return;
@@ -3181,6 +3240,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   const cancelFrame = () => {
     if (!frame) return;
+    frameToken += 1;
     try {
       windowRef.cancelAnimationFrame?.(frame);
     } catch {
@@ -3435,6 +3495,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   const refresh = () => {
     if (disposed) return;
+    painter.bindBeforeFrame?.(flushPending);
     cancelFrame();
     resetHostCaches();
     if (composing) {
@@ -5127,6 +5188,7 @@ function installWakeListeners(e) {
   }, "onKeyDown");
   const onResize = /* @__PURE__ */ __name2(() => {
     e._chromeCache = null;
+    e._frameClip = void 0;
     e._lastWrapperRect = "";
     e._lastOverlayRect = "";
     resizeCanvas(e);
@@ -5620,7 +5682,14 @@ var init_cursor_engine = __esm({
         this._suspendCleared = false;
         this._tickErrorLogged = false;
         this._torchErrorLogged = false;
+        this._beforeFrame = null;
+        this._inFrame = false;
+        this._frameClip = void 0;
         this._detach = [];
+      }
+      /** Optional pre-frame hook (canvas follower flushes pending measure before draw). */
+      setBeforeFrame(fn) {
+        this._beforeFrame = typeof fn === "function" ? fn : null;
       }
       /* ---- settings access ------------------------------------------------ */
       /** @param {string} key @returns {any} */
@@ -5679,11 +5748,11 @@ var init_cursor_engine = __esm({
         if (this._canvasIdleT) {
           clearTimeout(this._canvasIdleT);
           this._canvasIdleT = 0;
-          if (this.active && this._canvasTick) this.canvasRaf = requestAnimationFrame(this._canvasTick);
+          if (this.active && this._canvasTick && !this.canvasRaf) this.canvasRaf = requestAnimationFrame(this._canvasTick);
         }
         if (this._parked) {
           this._parked = false;
-          if (this.active && this._canvasTick) this.canvasRaf = requestAnimationFrame(this._canvasTick);
+          if (this.active && this._canvasTick && !this.canvasRaf) this.canvasRaf = requestAnimationFrame(this._canvasTick);
         }
         this.wakeTorch();
       }
@@ -6311,6 +6380,7 @@ var init_cursor_engine = __esm({
           }, plan.ms);
         }, "schedule");
         const tick = /* @__PURE__ */ __name2(() => {
+          this.canvasRaf = 0;
           if (!this.active) return;
           if ((this._canvasGear || "hot") === "hot") {
             const n = performance.now();
@@ -6358,29 +6428,38 @@ var init_cursor_engine = __esm({
         }
         this._suspendCleared = false;
         ensureCanvas(this);
-        const r = currentClipRect(this);
-        if (r) {
-          const prev = this._lastWrapperRect;
-          this._clipTop = Math.round(r.top);
-          applyClipRect(this, r);
-          if (prev !== this._lastWrapperRect) this._dirtyFull = true;
+        this._inFrame = true;
+        this._frameClip = void 0;
+        try {
+          this._beforeFrame?.();
+          const r = this._frameClip !== void 0 ? this._frameClip : currentClipRect(this);
+          this._frameClip = void 0;
+          if (r) {
+            const prev = this._lastWrapperRect;
+            this._clipTop = Math.round(r.top);
+            applyClipRect(this, r);
+            if (prev !== this._lastWrapperRect) this._dirtyFull = true;
+          }
+          this.updateActivePoint();
+          this.updateSmoothCursor();
+          this.updateGhost();
+          this.updateCombo();
+          this.updateSmearQuad();
+          this.pruneTrail();
+          if (this.heat > 0) {
+            this.heat *= 0.985;
+            if (this.heat < 1e-3) this.heat = 0;
+          }
+          if (this.settings.speedDemon && this.settings.speedDemonSparks && this.animActive) {
+            maybeSpawnSpeedDemonSparks(this);
+          }
+          maybeSpawnStardust(this);
+          maybeSpawnComboShower(this);
+          this.decideGear();
+        } finally {
+          this._inFrame = false;
+          this._frameClip = void 0;
         }
-        this.updateActivePoint();
-        this.updateSmoothCursor();
-        this.updateGhost();
-        this.updateCombo();
-        this.updateSmearQuad();
-        this.pruneTrail();
-        if (this.heat > 0) {
-          this.heat *= 0.985;
-          if (this.heat < 1e-3) this.heat = 0;
-        }
-        if (this.settings.speedDemon && this.settings.speedDemonSparks && this.animActive) {
-          maybeSpawnSpeedDemonSparks(this);
-        }
-        maybeSpawnStardust(this);
-        maybeSpawnComboShower(this);
-        this.decideGear();
       }
       /** Pick this frame's gear and decide whether the draw can be skipped. */
       decideGear() {
@@ -6471,6 +6550,9 @@ var init_cursor_engine = __esm({
           this._canvasIdleT = 0;
         }
         this._canvasTick = null;
+        this._beforeFrame = null;
+        this._inFrame = false;
+        this._frameClip = void 0;
         stopTorch(this);
         for (const detach of this._detach) {
           try {

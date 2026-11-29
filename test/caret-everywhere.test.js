@@ -3294,3 +3294,179 @@ test("D4: readonly and disabled fields are not caret hosts, and a field becoming
     ctrl.dispose();
   }
 });
+
+test("D10: canvas mode draws a keystroke in the same frame as the measure with 1 measure, 1 draw, and 1 scroller clip read", () => {
+  const env = createFakeEnv();
+  let nowMs = 1000;
+  const origNow = performance.now;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+
+  // Strict FIFO rAF queue shared by both windowRef (follower) and globalThis (CursorEngine).
+  let nextId = 1;
+  const queue = new Map();
+  const enqueue = (fn) => {
+    const id = nextId++;
+    queue.set(id, fn);
+    return id;
+  };
+  const cancel = (id) => {
+    queue.delete(id);
+  };
+  const runOneFrame = () => {
+    nowMs += 16;
+    const entries = [...queue.entries()];
+    queue.clear();
+    for (const [id, fn] of entries) {
+      if (!queue.has(id)) fn();
+    }
+  };
+
+  env.win.requestAnimationFrame = enqueue;
+  env.win.cancelAnimationFrame = cancel;
+  env.win.performance = { now: () => nowMs };
+  globalThis.requestAnimationFrame = enqueue;
+  globalThis.cancelAnimationFrame = cancel;
+  performance.now = () => nowMs;
+
+  let scrollerReads = 0;
+  const scroller = makeChainNode({
+    className: "roam-article",
+    parent: env.body,
+    box: { left: 0, top: 45, right: 1000, bottom: 700, width: 1000, height: 655 },
+  });
+  const baseScrollerBox = scroller.getBoundingClientRect;
+  scroller.getBoundingClientRect = () => {
+    scrollerReads += 1;
+    return baseScrollerBox();
+  };
+  env.styles.set(scroller, { position: "relative", zIndex: "auto", overflowX: "auto", overflowY: "auto" });
+
+  const block = makeField({
+    tagName: "TEXTAREA",
+    className: "rm-block__input",
+    parent: scroller,
+    doc: env.doc,
+    box: { left: 100, top: 100, width: 400, height: 40 },
+  });
+  block.value = "a";
+  block.selectionStart = 1;
+  block.selectionEnd = 1;
+
+  let measureCount = 0;
+  let latestRect = null;
+  const subs = new Set();
+  const measurer = {
+    measure(el) {
+      measureCount += 1;
+      const b = el.getBoundingClientRect();
+      const rect = {
+        x: b.left + (el.selectionStart || 0) * 12,
+        y: b.top + 8,
+        width: 8,
+        height: 19,
+        visible: true,
+        glyph: "",
+        color: "rgb(225, 232, 237)",
+        fontSize: "14px",
+        fontFamily: "Inter",
+        box: b,
+        el,
+        pos: el.selectionStart ?? 0,
+      };
+      latestRect = rect;
+      for (const fn of subs) fn(rect);
+      return rect;
+    },
+    latest() { return latestRect; },
+    clear() { latestRect = null; for (const fn of subs) fn(null); },
+    subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+    invalidate() {},
+  };
+
+  const drawnX = [];
+  const engine = new CursorEngine({
+    settings: { ...DEFAULTS, cursorStyle: "Box", smoothEnabled: false, flameTrail: true, blinkingEnabled: false },
+    doc: env.doc,
+    measurer,
+  });
+  const origCreate = env.doc.createElement.bind(env.doc);
+  env.doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag.toLowerCase() === "canvas") {
+      const baseGetCtx = el.getContext.bind(el);
+      el.getContext = (kind) => {
+        const ctx = baseGetCtx(kind);
+        let curX = null;
+        const origMoveTo = ctx.moveTo.bind(ctx);
+        const origFill = ctx.fill.bind(ctx);
+        ctx.moveTo = (x, y) => { curX = x; return origMoveTo(x, y); };
+        ctx.fill = () => { if (curX != null) drawnX.push(curX); return origFill(); };
+        return ctx;
+      };
+    }
+    return el;
+  };
+
+  try {
+    engine.start();
+    const follower = installCanvasCaret({
+      doc: env.doc,
+      win: env.win,
+      measurer,
+      getSettings: () => engine.settings,
+      getEngine: () => engine,
+    });
+
+    // Focus and let settle finish so no follower frame is queued ahead of the keystroke.
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    for (let i = 0; i < 6; i += 1) runOneFrame();
+    assert.equal(measurer.latest().x, 112);
+    assert.equal(drawnX[drawnX.length - 1], 112);
+
+    // Steady typing (engine.tick is registered FIRST in rAF, follower.flush SECOND on input):
+    measureCount = 0;
+    scrollerReads = 0;
+    drawnX.length = 0;
+    env.fireWin("keydown", { key: "b", target: block });
+    block.value = "ab";
+    block.selectionStart = 2;
+    block.selectionEnd = 2;
+    env.fireDoc("input", { target: block });
+
+    // One frame later: drawn x MUST equal the newly measured x (124), with 1 measure, 1 draw, 1 clip read.
+    runOneFrame();
+    assert.equal(measureCount, 1, "exactly one measure per key");
+    assert.equal(drawnX.length, 1, "at most one engine draw per frame");
+    assert.equal(measurer.latest().x, 124, "measured new x");
+    assert.equal(drawnX[0], 124, "drawn x matches measured x in the same frame");
+    assert.equal(scrollerReads, 1, "clip chain read once per update, shared between follower, painter, and engine");
+
+    // Also when engine was parked (no hot frame queued): keydown wakes engine first, input queues follower second.
+    nowMs += 2000;
+    runOneFrame();
+    runOneFrame();
+    assert.equal(engine._parked, true, "engine parked while idle");
+    measureCount = 0;
+    scrollerReads = 0;
+    drawnX.length = 0;
+    env.fireWin("keydown", { key: "c", target: block });
+    block.value = "abc";
+    block.selectionStart = 3;
+    block.selectionEnd = 3;
+    env.fireDoc("input", { target: block });
+    runOneFrame();
+    assert.equal(measureCount, 1, "parked wake: 1 measure");
+    assert.equal(drawnX.length, 1, "parked wake: 1 draw");
+    assert.equal(drawnX[0], 136, "parked wake: drawn x matches measured x in the same frame");
+    assert.equal(scrollerReads, 1, "parked wake: 1 scroller clip read");
+
+    follower.dispose();
+    engine.stop();
+  } finally {
+    performance.now = origNow;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCaf;
+  }
+});

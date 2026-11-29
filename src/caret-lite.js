@@ -871,13 +871,41 @@ export function createLitePainter({ doc, win, lifecycle, reducedMotion: initialR
   };
 }
 
+function rectOutsideClipRect(rect, clip) {
+  if (!clip) return false;
+  return (
+    clip.width <= 0 ||
+    clip.height <= 0 ||
+    rect.x < clip.left - 1 ||
+    rect.x > clip.right + 1 ||
+    rect.y < clip.top - 1 ||
+    rect.y + rect.height > clip.bottom + 1
+  );
+}
+
 export function createCanvasPainter({ measurer, getEngine } = {}) {
   let lastWrap = null;
   let lastZ = "";
   let lastColor = "";
   let lastTarget = null;
+  let boundEngine = null;
+  let beforeFrameFn = null;
   const getWrap = () => (typeof getEngine === "function" ? getEngine()?.canvasWrapper : null) || null;
   const topLayer = createTopLayerPromoter(getWrap);
+
+  const syncBeforeFrame = () => {
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    if (engine === boundEngine) return;
+    if (boundEngine) boundEngine.setBeforeFrame?.(null);
+    boundEngine = engine || null;
+    if (boundEngine && beforeFrameFn) boundEngine.setBeforeFrame?.(beforeFrameFn);
+  };
+
+  const bindBeforeFrame = (fn) => {
+    beforeFrameFn = typeof fn === "function" ? fn : null;
+    if (boundEngine) boundEngine.setBeforeFrame?.(beforeFrameFn);
+    syncBeforeFrame();
+  };
 
   const writeZ = (wrap, zIndex) => {
     if (!wrap) return false;
@@ -892,7 +920,22 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
     return true;
   };
 
+  const readClip = (el, layerTop) => {
+    syncBeforeFrame();
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    if (!engine || typeof engine.getClipRect !== "function") return undefined;
+    if (el !== lastTarget || topLayer.promoted !== !!layerTop) {
+      lastTarget = el;
+      if ("_clipChainFor" in engine) engine._clipChainFor = null;
+    }
+    const clip = engine.getClipRect(el);
+    if (engine._inFrame || engine.canvasRaf) engine._frameClip = clip;
+    return clip;
+  };
+
   const hide = () => {
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    if (engine && "_frameClip" in engine) engine._frameClip = undefined;
     measurer?.clear?.();
     topLayer.demote();
     const wrap = getWrap();
@@ -900,7 +943,8 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
     lastTarget = null;
   };
 
-  const show = (rect, el, color, layer) => {
+  const show = (rect, el, color, layer, _settings, opts = {}) => {
+    syncBeforeFrame();
     const engine = typeof getEngine === "function" ? getEngine() : null;
     const wrap = engine?.canvasWrapper || null;
     if (!engine || !wrap || wrap.isConnected === false) {
@@ -917,20 +961,15 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
       lastTarget = el;
       if ("_clipChainFor" in engine) engine._clipChainFor = null;
     }
-    const clip = typeof engine.getClipRect === "function" ? engine.getClipRect(el) : null;
-    if (clip) {
-      if (
-        clip.width <= 0 ||
-        clip.height <= 0 ||
-        rect.x < clip.left - 1 ||
-        rect.x > clip.right + 1 ||
-        rect.y < clip.top - 1 ||
-        rect.y + rect.height > clip.bottom + 1
-      ) {
-        measurer?.clear?.();
-        topLayer.demote();
-        return false;
-      }
+    const clip = opts.clip !== undefined
+      ? opts.clip
+      : typeof engine.getClipRect === "function"
+        ? engine.getClipRect(el)
+        : null;
+    if (rectOutsideClipRect(rect, clip)) {
+      measurer?.clear?.();
+      topLayer.demote();
+      return false;
     }
     const wasPromoted = topLayer.promoted;
     if (!topLayer.sync(layer?.topLayer || null)) {
@@ -959,6 +998,9 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
   };
 
   const dispose = () => {
+    if (boundEngine) boundEngine.setBeforeFrame?.(null);
+    boundEngine = null;
+    beforeFrameFn = null;
     hide();
     lastWrap = null;
     lastZ = "";
@@ -967,6 +1009,8 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
   return {
     show,
     hide,
+    readClip,
+    bindBeforeFrame,
     demoteTopLayer,
     ownsElement: (node) => {
       const wrap = getWrap();
@@ -1320,12 +1364,18 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
     const box = rect?.box;
     let painted = false;
+    let clipRect;
     let hidden =
       !rect ||
       !rect.visible ||
       (box && !(box.width > 0 && box.height > 0)) ||
-      caretOutsideTextarea(rect, isDemo(target)) ||
-      outsideClip(target, rect);
+      caretOutsideTextarea(rect, isDemo(target));
+    if (!hidden) {
+      clipRect = painter.readClip?.(target, layerTop);
+      hidden = clipRect !== undefined
+        ? rectOutsideClipRect(rect, clipRect)
+        : outsideClip(target, rect);
+    }
     if (!hidden) {
       const pt = caretProbePoint(rect);
       const hitCovered = isOccludedAtPoint(target, pt.x, pt.y, documentRef);
@@ -1345,7 +1395,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       }
     } else {
       const layer = resolveLayer(target);
-      if (painter.show(rect, target, color, layer, settings, { ping, focusPulse })) {
+      if (painter.show(rect, target, color, layer, settings, { ping, focusPulse, clip: clipRect })) {
         painted = true;
         focusPulse = false;
         restoreFallbackCaret();
@@ -1366,6 +1416,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   // Caret events only mark the frame dirty. One rAF measures the focused host
   // after Roam's own handlers ran: N events in a frame give one measure, and
   // none of it runs inside the event dispatch.
+  let frameToken = 0;
+
   const flush = () => {
     frame = 0;
     const ping = framePing;
@@ -1379,11 +1431,30 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   };
 
   function requestFrame() {
-    frame = windowRef.requestAnimationFrame(flush);
+    const token = ++frameToken;
+    frame = windowRef.requestAnimationFrame(() => {
+      if (token !== frameToken) return;
+      flush();
+    });
   }
+
+  const flushPending = () => {
+    if (disposed || !frame || !dirty) return;
+    const id = frame;
+    frame = 0;
+    frameToken += 1;
+    try {
+      windowRef.cancelAnimationFrame?.(id);
+    } catch {
+    }
+    flush();
+  };
+
+  painter.bindBeforeFrame?.(flushPending);
 
   const schedule = (ping) => {
     if (disposed) return;
+    painter.bindBeforeFrame?.(flushPending);
     if (ping) framePing = true;
     dirty = true;
     if (frame) return;
@@ -1396,6 +1467,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const cancelFrame = () => {
     if (!frame) return;
+    frameToken += 1;
     try {
       windowRef.cancelAnimationFrame?.(frame);
     } catch {
@@ -1711,6 +1783,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   // Settings change or external overlay toggle: measure now, in place of any queued frame.
   const refresh = () => {
     if (disposed) return;
+    painter.bindBeforeFrame?.(flushPending);
     cancelFrame();
     resetHostCaches();
     if (composing) {

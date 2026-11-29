@@ -1453,6 +1453,7 @@ function installWakeListeners(e) {
   }, "onKeyDown");
   const onResize = /* @__PURE__ */ __name(() => {
     e._chromeCache = null;
+    e._frameClip = undefined;
     e._lastWrapperRect = "";
     e._lastOverlayRect = "";
     resizeCanvas(e);
@@ -1861,7 +1862,14 @@ var CursorEngine = class {
     this._suspendCleared = false;
     this._tickErrorLogged = false;
     this._torchErrorLogged = false;
+    this._beforeFrame = null;
+    this._inFrame = false;
+    this._frameClip = undefined;
     this._detach = [];
+  }
+  /** Optional pre-frame hook (canvas follower flushes pending measure before draw). */
+  setBeforeFrame(fn) {
+    this._beforeFrame = typeof fn === "function" ? fn : null;
   }
   /* ---- settings access ------------------------------------------------ */
   /** @param {string} key @returns {any} */
@@ -1920,11 +1928,11 @@ var CursorEngine = class {
     if (this._canvasIdleT) {
       clearTimeout(this._canvasIdleT);
       this._canvasIdleT = 0;
-      if (this.active && this._canvasTick) this.canvasRaf = requestAnimationFrame(this._canvasTick);
+      if (this.active && this._canvasTick && !this.canvasRaf) this.canvasRaf = requestAnimationFrame(this._canvasTick);
     }
     if (this._parked) {
       this._parked = false;
-      if (this.active && this._canvasTick) this.canvasRaf = requestAnimationFrame(this._canvasTick);
+      if (this.active && this._canvasTick && !this.canvasRaf) this.canvasRaf = requestAnimationFrame(this._canvasTick);
     }
     this.wakeTorch();
   }
@@ -2557,6 +2565,7 @@ var CursorEngine = class {
       }, plan.ms);
     }, "schedule");
     const tick = /* @__PURE__ */ __name(() => {
+      this.canvasRaf = 0;
       if (!this.active) return;
       if ((this._canvasGear || "hot") === "hot") {
         const n = performance.now();
@@ -2604,29 +2613,38 @@ var CursorEngine = class {
     }
     this._suspendCleared = false;
     ensureCanvas(this);
-    const r = currentClipRect(this);
-    if (r) {
-      const prev = this._lastWrapperRect;
-      this._clipTop = Math.round(r.top);
-      applyClipRect(this, r);
-      if (prev !== this._lastWrapperRect) this._dirtyFull = true;
+    this._inFrame = true;
+    this._frameClip = undefined;
+    try {
+      this._beforeFrame?.();
+      const r = this._frameClip !== undefined ? this._frameClip : currentClipRect(this);
+      this._frameClip = undefined;
+      if (r) {
+        const prev = this._lastWrapperRect;
+        this._clipTop = Math.round(r.top);
+        applyClipRect(this, r);
+        if (prev !== this._lastWrapperRect) this._dirtyFull = true;
+      }
+      this.updateActivePoint();
+      this.updateSmoothCursor();
+      this.updateGhost();
+      this.updateCombo();
+      this.updateSmearQuad();
+      this.pruneTrail();
+      if (this.heat > 0) {
+        this.heat *= 0.985;
+        if (this.heat < 1e-3) this.heat = 0;
+      }
+      if (this.settings.speedDemon && this.settings.speedDemonSparks && this.animActive) {
+        maybeSpawnSpeedDemonSparks(this);
+      }
+      maybeSpawnStardust(this);
+      maybeSpawnComboShower(this);
+      this.decideGear();
+    } finally {
+      this._inFrame = false;
+      this._frameClip = undefined;
     }
-    this.updateActivePoint();
-    this.updateSmoothCursor();
-    this.updateGhost();
-    this.updateCombo();
-    this.updateSmearQuad();
-    this.pruneTrail();
-    if (this.heat > 0) {
-      this.heat *= 0.985;
-      if (this.heat < 1e-3) this.heat = 0;
-    }
-    if (this.settings.speedDemon && this.settings.speedDemonSparks && this.animActive) {
-      maybeSpawnSpeedDemonSparks(this);
-    }
-    maybeSpawnStardust(this);
-    maybeSpawnComboShower(this);
-    this.decideGear();
   }
   /** Pick this frame's gear and decide whether the draw can be skipped. */
   decideGear() {
@@ -2717,6 +2735,9 @@ var CursorEngine = class {
       this._canvasIdleT = 0;
     }
     this._canvasTick = null;
+    this._beforeFrame = null;
+    this._inFrame = false;
+    this._frameClip = undefined;
     stopTorch(this);
     for (const detach of this._detach) {
       try {
