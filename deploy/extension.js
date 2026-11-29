@@ -1595,7 +1595,9 @@ function endOfLineMarker({
   padTop,
   contentRight,
   atEndOfLine,
-  hasLineText
+  hasLineText,
+  textAlign = "",
+  direction = "ltr"
 }) {
   const left = Number(markerLeft) || 0;
   const top = Number(markerTop) || 0;
@@ -1603,7 +1605,17 @@ function endOfLineMarker({
   const start = Number(padLeft) || 0;
   const top0 = Number(padTop) || 0;
   const right = Number(contentRight);
-  if (atEndOfLine && hasLineText && line > 0 && left <= start + 0.5 && top >= top0 + line * 0.5) {
+  const align = String(textAlign || "").toLowerCase();
+  const rtl = String(direction || "ltr").toLowerCase() === "rtl";
+  let atWrappedOrigin;
+  if (align === "center") {
+    atWrappedOrigin = Number.isFinite(right) && Math.abs(left - (start + right) / 2) <= 0.5;
+  } else if (align === "right" && !rtl || align === "end" && !rtl || align === "left" && rtl || align === "start" && rtl) {
+    atWrappedOrigin = Number.isFinite(right) && Math.abs(left - right) <= 0.5;
+  } else {
+    atWrappedOrigin = left <= start + 0.5;
+  }
+  if (atEndOfLine && hasLineText && line > 0 && atWrappedOrigin && top >= top0 + line * 0.5) {
     return {
       left: Number.isFinite(right) ? right : left,
       top: Math.max(top0, top - line)
@@ -1701,6 +1713,8 @@ function needsLineSuffix(computed) {
 }
 function readMetrics(computed) {
   const fontSizePx = px(computed.fontSize, 16);
+  const textAlign = String(computed?.textAlign || "").toLowerCase();
+  const direction = String(computed?.direction || "ltr").toLowerCase();
   return {
     borderLeft: px(computed.borderLeftWidth),
     borderRight: px(computed.borderRightWidth),
@@ -1718,6 +1732,10 @@ function readMetrics(computed) {
     lineHeight: computed.lineHeight || "",
     color: computed.color || "",
     fontSizePx,
+    textAlign,
+    direction,
+    isRtl: direction === "rtl",
+    gutter: 0,
     needsSuffix: needsLineSuffix(computed)
   };
 }
@@ -1756,12 +1774,46 @@ function plexusScale(el) {
   }
   return { sx, sy, known: true };
 }
+function rangeRectFor(range, pickLast) {
+  if (typeof range.getClientRects === "function") {
+    const list = range.getClientRects();
+    if (list && list.length > 0) {
+      const r = list[pickLast ? list.length - 1 : 0];
+      if (r && (r.height > 0 || r.width > 0)) return r;
+    }
+  }
+  if (typeof range.getBoundingClientRect === "function") {
+    const r = range.getBoundingClientRect();
+    if (r && (r.height > 0 || r.width > 0)) return r;
+  }
+  return null;
+}
+function measureRangePos(range, textNode, text, localPos, isRtl) {
+  const len = text.length;
+  if (localPos < len) {
+    const code = text.charCodeAt(localPos);
+    const end = code >= 55296 && code <= 56319 && localPos + 1 < len ? localPos + 2 : localPos + 1;
+    range.setStart(textNode, localPos);
+    range.setEnd(textNode, end);
+    const r = rangeRectFor(range, false);
+    if (r) return { left: isRtl ? r.right : r.left, top: r.top, height: r.height };
+  }
+  if (localPos > 0) {
+    const code = text.charCodeAt(localPos - 1);
+    const start = code >= 56320 && code <= 57343 && localPos >= 2 ? localPos - 2 : localPos - 1;
+    range.setStart(textNode, start);
+    range.setEnd(textNode, localPos);
+    const r = rangeRectFor(range, true);
+    if (r) return { left: isRtl ? r.left : r.right, top: r.top, height: r.height };
+  }
+  return null;
+}
 function editableText(documentRef, element) {
   const node = typeof documentRef.createTextNode === "function" ? documentRef.createTextNode("") : null;
   const canEdit = typeof node?.replaceData === "function";
   if (canEdit) element.appendChild(node);
   let current = "";
-  return (next) => {
+  const set = (next) => {
     const prev = current;
     if (next === prev) return;
     current = next;
@@ -1779,6 +1831,8 @@ function editableText(documentRef, element) {
     }
     node.replaceData(same, prev.length - same, next.slice(same));
   };
+  set.node = canEdit ? node : null;
+  return set;
 }
 function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   const documentRef = doc || globalThis.document;
@@ -1790,6 +1844,8 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   let metrics = null;
   let latestRect = null;
   let markerHeight = "";
+  let markerHidden = false;
+  let caretRange = null;
   let disposed = false;
   const mirror = documentRef.createElement("div");
   const style = mirror.style;
@@ -1801,6 +1857,9 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   style.whiteSpace = "pre-wrap";
   style.overflowWrap = "break-word";
   style.contain = "layout style";
+  style.borderStyle = "solid";
+  style.borderColor = "transparent";
+  style.borderWidth = "0px";
   mirror.setAttribute("aria-hidden", "true");
   const beforeBlock = documentRef.createElement("div");
   const lineBlock = documentRef.createElement("div");
@@ -1877,6 +1936,18 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     MIRROR_PROPERTIES.forEach((name, index) => {
       style[name] = copied[index];
     });
+    style.borderStyle = "solid";
+    style.borderColor = "transparent";
+    const rawWidth = px(computedStyle.width);
+    const isBorderBox = computedStyle.boxSizing === "border-box";
+    const computedContentW = isBorderBox ? rawWidth - metrics.borderLeft - metrics.borderRight - metrics.padLeft - metrics.padRight : rawWidth;
+    const clientW = Number(el.clientWidth) || 0;
+    const clientContentW = clientW > 0 ? Math.max(0, clientW - metrics.padLeft - metrics.padRight) : 0;
+    const gutter = clientW > 0 && rawWidth > 0 && computedContentW > clientContentW + 1.5 ? computedContentW - clientContentW : 0;
+    metrics.gutter = gutter;
+    if (gutter > 0 && rawWidth > gutter) {
+      style.width = `${rawWidth - gutter}px`;
+    }
     if (computedStyle.overflowWrap) style.overflowWrap = computedStyle.overflowWrap;
     if (computedStyle.wordBreak) style.wordBreak = computedStyle.wordBreak;
     metrics.singleLine = el.tagName === "INPUT";
@@ -1903,21 +1974,37 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     const glyphInfo = nextCaretGlyph(value, start);
     const split = !metrics.singleLine && start > 0 ? value.lastIndexOf("\n", start - 1) : -1;
     let linePrefix;
+    let lineText = "";
+    let localPos = 0;
+    let useRange = false;
     if (split < 0) {
       setBefore("");
       linePrefix = value.slice(0, start);
-      setLine(linePrefix);
     } else {
       const before = value.slice(0, split);
       setBefore(before === "" || before.endsWith("\n") ? before + MARKER_CHAR : before);
       linePrefix = value.slice(split + 1, start);
-      setLine(linePrefix);
     }
     if (metrics.needsSuffix) {
       const nextNl = metrics.singleLine ? -1 : value.indexOf("\n", start);
-      setSuffix(nextNl < 0 ? value.slice(start) : value.slice(start, nextNl));
+      const lineStart = split < 0 ? 0 : split + 1;
+      lineText = nextNl < 0 ? value.slice(lineStart) : value.slice(lineStart, nextNl);
+      localPos = start - lineStart;
+      useRange = lineText.length > 0 && !!setLine.node && typeof documentRef.createRange === "function";
+      if (useRange) {
+        setLine(lineText);
+        setSuffix("");
+      } else {
+        setLine(linePrefix);
+        setSuffix(nextNl < 0 ? value.slice(start) : value.slice(start, nextNl));
+      }
     } else {
+      setLine(linePrefix);
       setSuffix("");
+    }
+    if (markerHidden !== useRange) {
+      markerHidden = useRange;
+      marker.style.display = useRange ? "none" : "inline-block";
     }
     const indent = split < 0 ? "" : "0px";
     if (indent !== lineIndent) {
@@ -1926,29 +2013,47 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     }
     syncMarkerHeight();
     setGlyph(glyphInfo.hasGlyph ? glyphInfo.glyph : "0");
-    const readGeom = () => ({
-      box: el.getBoundingClientRect(),
-      glyphWidth: glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8,
-      offsetH: el.offsetHeight || 0,
-      offsetW: el.offsetWidth || 0,
-      rawLeft: marker.offsetLeft || 0,
-      rawTop: marker.offsetTop || 0,
-      scrollLeft: el.scrollLeft || 0,
-      scrollTop: el.scrollTop || 0,
-      lineClient: Number(lineBlock.clientWidth) || 0,
-      lineOrigin: Number(lineBlock.offsetLeft) || 0
-    });
+    const readRangeGeom = () => {
+      if (!caretRange) caretRange = documentRef.createRange();
+      const mirrorRect = mirror.getBoundingClientRect?.();
+      const pos = measureRangePos(caretRange, setLine.node, lineText, localPos, metrics.isRtl);
+      if (!mirrorRect || !pos) return null;
+      return {
+        rawLeft: pos.left - (mirrorRect.left + metrics.borderLeft),
+        rawTop: pos.top - (mirrorRect.top + metrics.borderTop) + (pos.height - metrics.lineHeightPx) / 2
+      };
+    };
+    const readGeom = () => {
+      const rangePos = useRange ? readRangeGeom() : null;
+      return {
+        box: el.getBoundingClientRect(),
+        glyphWidth: glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8,
+        offsetH: el.offsetHeight || 0,
+        offsetW: el.offsetWidth || 0,
+        clientW: Number(el.clientWidth) || 0,
+        rawLeft: rangePos ? rangePos.rawLeft : marker.offsetLeft || 0,
+        rawTop: rangePos ? rangePos.rawTop : marker.offsetTop || 0,
+        usedRange: !!rangePos,
+        scrollLeft: el.scrollLeft || 0,
+        scrollTop: el.scrollTop || 0,
+        lineClient: Number(lineBlock.clientWidth) || 0,
+        lineOrigin: Number(lineBlock.offsetLeft) || 0
+      };
+    };
     let geom = readGeom();
-    const sizeStamp = `${Math.round(geom.offsetW)}`;
+    const sizeStamp = `${Math.round(geom.offsetW)}x${Math.round(geom.clientW)}`;
     if (cachedSize != null && sizeStamp !== cachedSize) {
       applyHostStyle(el);
       cachedFont = fontStamp;
       syncMarkerHeight();
       geom = readGeom();
     }
-    cachedSize = `${Math.round(geom.offsetW)}`;
-    const contentRight = geom.lineClient > 0 ? geom.lineOrigin + geom.lineClient : geom.offsetW - metrics.borderLeft - metrics.borderRight - metrics.padRight;
-    const placed = endOfLineMarker({
+    cachedSize = `${Math.round(geom.offsetW)}x${Math.round(geom.clientW)}`;
+    const contentRight = geom.lineClient > 0 ? geom.lineOrigin + geom.lineClient : geom.offsetW - metrics.borderLeft - metrics.borderRight - metrics.padRight - (metrics.gutter || 0);
+    const placed = geom.usedRange ? {
+      left: !metrics.singleLine && Number.isFinite(contentRight) ? Math.min(geom.rawLeft, contentRight) : geom.rawLeft,
+      top: geom.rawTop
+    } : endOfLineMarker({
       markerLeft: geom.rawLeft,
       markerTop: geom.rawTop,
       lineHeight: metrics.lineHeightPx,
@@ -1956,7 +2061,9 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       padTop: metrics.padTop,
       contentRight,
       atEndOfLine: glyphInfo.atEndOfLine,
-      hasLineText: linePrefix.length > 0
+      hasLineText: linePrefix.length > 0,
+      textAlign: metrics.textAlign,
+      direction: metrics.direction
     });
     const line = caretLine(metrics, geom.offsetH);
     const ancestor = plexusScale(el);
@@ -2025,6 +2132,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       cachedEl = null;
       metrics = null;
       latestRect = null;
+      caretRange = null;
       for (const { target, type, fn, options } of themeListeners) {
         try {
           target?.removeEventListener?.(type, fn, options);

@@ -569,6 +569,32 @@ test("endOfLineMarker pulls a wrapped end back one line and leaves a real line s
     hasLineText: false,
   });
   assert.deepEqual(emptyLine, { left: 16, top: 19 });
+
+  const centeredWrapped = endOfLineMarker({
+    markerLeft: 100,
+    markerTop: 19,
+    lineHeight: 19,
+    padLeft: 16,
+    padTop: 0,
+    contentRight: 184,
+    atEndOfLine: true,
+    hasLineText: true,
+    textAlign: "center",
+  });
+  assert.deepEqual(centeredWrapped, { left: 184, top: 0 });
+
+  const rightWrapped = endOfLineMarker({
+    markerLeft: 184,
+    markerTop: 19,
+    lineHeight: 19,
+    padLeft: 16,
+    padTop: 0,
+    contentRight: 184,
+    atEndOfLine: true,
+    hasLineText: true,
+    textAlign: "right",
+  });
+  assert.deepEqual(rightWrapped, { left: 184, top: 0 });
 });
 
 test("end of text paints no letter and stays on the last real line", () => {
@@ -707,11 +733,256 @@ test("the mirror's line blocks inherit the field's font and line-height from the
   measurer.dispose();
 });
 
-test("D1: mirror copies textAlign and wordSpacing, keeps line suffix for non-start alignment, and preserves overflowing single-line input measure", () => {
+// Realistic browser-like mirror layout simulator: honors CSS box-sizing + border-style,
+// wraps text into lines (including breaking around inline-block / \u200b markers just
+// like Blink does), aligns each row for left/start/center/right/justify, and serves
+// Range.getClientRects() + marker.offsetLeft/offsetTop from that layout.
+function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 16 } = {}) {
+  const pxVal = (v) => Number.parseFloat(v) || 0;
+  const lineBlock = mirror.children[1];
+  const [prefix, marker, suffix] = lineBlock.children;
+
+  const mirrorBox = () => {
+    const hasBorder = mirror.style.borderStyle && mirror.style.borderStyle !== "none";
+    const borderL = hasBorder ? pxVal(mirror.style.borderLeftWidth) : 0;
+    const borderR = hasBorder ? pxVal(mirror.style.borderRightWidth) : 0;
+    const borderT = hasBorder ? pxVal(mirror.style.borderTopWidth) : 0;
+    const padL = pxVal(mirror.style.paddingLeft);
+    const padR = pxVal(mirror.style.paddingRight);
+    const padT = pxVal(mirror.style.paddingTop);
+    const rawW = pxVal(mirror.style.width);
+    const contentW = mirror.style.boxSizing === "border-box"
+      ? Math.max(0, rawW - borderL - borderR - padL - padR)
+      : Math.max(0, rawW);
+    const lineH = pxVal(mirror.style.lineHeight) || 19;
+    return { borderL, borderR, borderT, padL, padR, padT, contentW, lineH };
+  };
+
+  const textOf = (el) => {
+    if (el.children.length > 0 && el.children[0].nodeType === 3) return el.children[0].data;
+    return el.textContent || "";
+  };
+
+  // Tokenize a string into non-breakable runs, spaces, and \u200b break opportunities.
+  const tokenizeText = (str, source, baseIndex) => {
+    const tokens = [];
+    let i = 0;
+    while (i < str.length) {
+      if (str[i] === " ") {
+        tokens.push({ kind: "space", text: " ", source, start: baseIndex + i, width: charWidth });
+        i += 1;
+      } else if (str[i] === "\u200b") {
+        tokens.push({ kind: "zwsp", text: "\u200b", source, start: baseIndex + i, width: 0 });
+        i += 1;
+      } else {
+        let j = i;
+        while (j < str.length && str[j] !== " " && str[j] !== "\u200b") j += 1;
+        tokens.push({
+          kind: "word",
+          text: str.slice(i, j),
+          source,
+          start: baseIndex + i,
+          width: (j - i) * charWidth,
+        });
+        i = j;
+      }
+    }
+    return tokens;
+  };
+
+  const layoutLines = () => {
+    const m = mirrorBox();
+    const wraps = mirror.style.whiteSpace !== "pre";
+    const markerVisible = marker.style.display !== "none";
+    const tokens = [
+      ...tokenizeText(textOf(prefix), "prefix", 0),
+      ...(markerVisible ? [{ kind: "marker", text: "", source: "marker", start: 0, width: 0 }] : []),
+      ...tokenizeText(textOf(suffix), "suffix", 0),
+    ];
+
+    const rows = [[]];
+    let rowW = 0;
+    const maxW = m.contentW;
+    for (const tok of tokens) {
+      if (tok.kind === "marker") {
+        // Blink wraps an inline-block marker at the end of a full line onto a phantom row.
+        if (wraps && rowW > 0 && rowW >= maxW - 1e-6) {
+          rows.push([tok]);
+          rowW = 0;
+        } else {
+          rows[rows.length - 1].push(tok);
+        }
+        continue;
+      }
+      if (!wraps) {
+        rows[rows.length - 1].push(tok);
+        rowW += tok.width;
+        continue;
+      }
+      if (tok.kind === "space") {
+        // Trailing space hangs on the current row.
+        rows[rows.length - 1].push(tok);
+        rowW += tok.width;
+        continue;
+      }
+      if (tok.kind === "word" && rowW > 0 && rowW + tok.width > maxW + 1e-6) {
+        rows.push([]);
+        rowW = 0;
+      }
+      if (tok.kind === "word" && tok.width > maxW + 1e-6 && maxW >= charWidth) {
+        // overflow-wrap: break-word splits an overlong word across rows.
+        const maxChars = Math.max(1, Math.floor(maxW / charWidth));
+        for (let off = 0; off < tok.text.length; off += maxChars) {
+          const slice = tok.text.slice(off, off + maxChars);
+          if (rowW > 0) {
+            rows.push([]);
+            rowW = 0;
+          }
+          rows[rows.length - 1].push({
+            kind: "word",
+            text: slice,
+            source: tok.source,
+            start: tok.start + off,
+            width: slice.length * charWidth,
+          });
+          rowW = slice.length * charWidth;
+        }
+        continue;
+      }
+      rows[rows.length - 1].push(tok);
+      rowW += tok.width;
+    }
+
+    const align = String(mirror.style.textAlign || "left").toLowerCase();
+    const placedChars = new Map();
+    let markerPos = { left: m.padL, top: m.padT };
+
+    rows.forEach((row, rowIndex) => {
+      const isLastRow = rowIndex === rows.length - 1;
+      // Trailing spaces on a wrapped non-last row hang (excluded from alignment width).
+      let trimmedEnd = row.length;
+      if (wraps && !isLastRow) {
+        while (trimmedEnd > 0 && row[trimmedEnd - 1].kind === "space") trimmedEnd -= 1;
+      }
+      let visibleW = 0;
+      let spaceCount = 0;
+      for (let k = 0; k < trimmedEnd; k += 1) {
+        visibleW += row[k].width;
+        if (row[k].kind === "space") spaceCount += 1;
+      }
+      let x = m.padL;
+      let extraPerSpace = 0;
+      if (align === "center" && (wraps || visibleW < maxW)) {
+        x = m.padL + (maxW - visibleW) / 2;
+      } else if ((align === "right" || align === "end") && (wraps || visibleW < maxW)) {
+        x = m.padL + (maxW - visibleW);
+      } else if (align === "justify" && wraps && !isLastRow && spaceCount > 0 && visibleW < maxW) {
+        extraPerSpace = (maxW - visibleW) / spaceCount;
+      }
+      const rowTop = m.padT + rowIndex * m.lineH;
+      for (let k = 0; k < row.length; k += 1) {
+        const tok = row[k];
+        if (tok.kind === "marker") {
+          markerPos = { left: x, top: rowTop };
+          continue;
+        }
+        if (tok.kind === "space") {
+          const w = k < trimmedEnd ? tok.width + extraPerSpace : tok.width;
+          if (tok.source === "prefix") {
+            placedChars.set(tok.start, { left: x, right: x + w, top: rowTop, width: w });
+          }
+          x += w;
+          continue;
+        }
+        for (let c = 0; c < tok.text.length; c += 1) {
+          if (tok.source === "prefix") {
+            placedChars.set(tok.start + c, {
+              left: x,
+              right: x + charWidth,
+              top: rowTop,
+              width: charWidth,
+            });
+          }
+          x += charWidth;
+        }
+      }
+    });
+
+    return { m, placedChars, markerPos };
+  };
+
+  let mirrorRectReads = 0;
+  let rangeCreates = 0;
+  const mirrorLeft = -99999;
+  const mirrorTop = 0;
+  mirror.getBoundingClientRect = () => {
+    mirrorRectReads += 1;
+    const m = mirrorBox();
+    return { left: mirrorLeft, top: mirrorTop, width: m.contentW + m.padL + m.padR + m.borderL + m.borderR, height: m.lineH };
+  };
+  Object.defineProperty(lineBlock, "clientWidth", {
+    configurable: true,
+    get: () => mirrorBox().contentW,
+  });
+  Object.defineProperty(lineBlock, "offsetLeft", {
+    configurable: true,
+    get: () => mirrorBox().padL,
+  });
+  Object.defineProperty(marker, "offsetLeft", {
+    configurable: true,
+    get: () => layoutLines().markerPos.left,
+  });
+  Object.defineProperty(marker, "offsetTop", {
+    configurable: true,
+    get: () => layoutLines().markerPos.top,
+  });
+  doc.createRange = () => {
+    rangeCreates += 1;
+    let startOffset = 0;
+    let endOffset = 0;
+    return {
+      setStart(_node, off) { startOffset = off; },
+      setEnd(_node, off) { endOffset = off; },
+      getClientRects() {
+        if (startOffset === endOffset) return [];
+        const { m, placedChars } = layoutLines();
+        const ch = placedChars.get(startOffset);
+        if (!ch) return [];
+        const halfLead = (m.lineH - glyphHeight) / 2;
+        const left = mirrorLeft + m.borderL + ch.left;
+        const right = mirrorLeft + m.borderL + ch.right;
+        const top = mirrorTop + m.borderT + ch.top + halfLead;
+        return [{ left, right, top, bottom: top + glyphHeight, width: right - left, height: glyphHeight }];
+      },
+      getBoundingClientRect() {
+        const list = this.getClientRects();
+        return list[0] || { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
+      },
+    };
+  };
+  return {
+    stats: () => ({ mirrorRectReads, rangeCreates }),
+    resetStats: () => { mirrorRectReads = 0; rangeCreates = 0; },
+    layoutLines,
+  };
+}
+
+function addTextNodeSupport(doc) {
+  doc.createTextNode = (data) => ({
+    nodeType: 3,
+    data: String(data),
+    replaceData(offset, count, value) {
+      this.data = this.data.slice(0, offset) + value + this.data.slice(offset + count);
+    },
+  });
+}
+
+test("D1: mirror copies textAlign and wordSpacing, aligns wrapped lines without mid-word breaks, and preserves overflowing single-line input measure", () => {
   assert.ok(MIRROR_PROPERTIES.includes("textAlign"));
   assert.ok(MIRROR_PROPERTIES.includes("wordSpacing"));
 
   const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
   let align = "center";
   let wordSpacing = "2px";
   const win = {
@@ -721,27 +992,12 @@ test("D1: mirror copies textAlign and wordSpacing, keeps line suffix for non-sta
   };
   const measurer = createCaretMeasurer({ doc, win });
   const mirror = body.children[0];
-  const [prefix, marker, suffix] = mirror.children[1].children;
-
-  // Simulate layout honoring text-align: center/right on a 200px box (8px/char).
-  Object.defineProperty(marker, "offsetLeft", {
-    configurable: true,
-    get() {
-      const preW = (prefix.textContent || "").length * 8;
-      const sufW = (suffix.textContent || "").length * 8;
-      const total = preW + sufW;
-      const contentW = 200;
-      if (mirror.style.textAlign === "center" && total < contentW) return (contentW - total) / 2 + preW;
-      if (mirror.style.textAlign === "right" && total < contentW) return contentW - total + preW;
-      return preW;
-    },
-  });
+  const sim = attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 15 });
 
   const input = fakeTextEl(doc, { tagName: "INPUT", value: "abcdef", selectionStart: 2, offsetWidth: 200 });
   const centerRect = measurer.measure(input);
   assert.equal(mirror.style.textAlign, "center");
   assert.equal(mirror.style.wordSpacing, "2px");
-  assert.equal(suffix.textContent, "cdef", "center alignment populates suffix for mid-line caret");
   // Box left 100, total width 48 centered in 200 -> starts at 76, after "ab" (16) -> 92 => x = 192.
   assert.equal(centerRect.x, 192);
 
@@ -752,18 +1008,218 @@ test("D1: mirror copies textAlign and wordSpacing, keeps line suffix for non-sta
   const overflowRect = measurer.measure(input);
   assert.equal(overflowRect.x, 100 + 35 * 8 - 120, "overflowing single-line input measures from start edge minus scrollLeft");
 
-  // Left-aligned text skips suffix population on the hot path.
+  // Left-aligned text stays on the marker path: zero Range or mirror rect reads.
   align = "left";
   measurer.invalidate();
+  sim.resetStats();
   input.value = "abcdef";
   input.selectionStart = 2;
   input.scrollLeft = 0;
   const leftRect = measurer.measure(input);
   assert.equal(mirror.style.textAlign, "left");
-  assert.equal(suffix.textContent, "", "left alignment leaves suffix empty");
   assert.equal(leftRect.x, 116);
+  assert.equal(sim.stats().mirrorRectReads, 0, "start-aligned path does not read mirror rect");
+  assert.equal(sim.stats().rangeCreates, 0, "start-aligned path does not create Range");
 
   measurer.dispose();
+});
+
+test("H1: mirror content box matches field content box for bordered border-box and content-box fields (start, center, right) and scrolling textareas", () => {
+  const runCase = ({ boxSizing, width, borderL, borderR, padL, padR, scrollbar = 0, align }) => {
+    const { doc, body } = createFakeDoc();
+    addTextNodeSupport(doc);
+    const contentW = boxSizing === "border-box"
+      ? width - borderL - borderR - padL - padR - scrollbar
+      : width - scrollbar;
+    const offsetW = boxSizing === "border-box"
+      ? width
+      : width + padL + padR + borderL + borderR;
+    const clientW = contentW + padL + padR;
+    const win = {
+      getComputedStyle: () => ({
+        ...fakeComputed(),
+        boxSizing,
+        width: `${width}px`,
+        borderLeftWidth: `${borderL}px`,
+        borderRightWidth: `${borderR}px`,
+        paddingLeft: `${padL}px`,
+        paddingRight: `${padR}px`,
+        textAlign: align,
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const measurer = createCaretMeasurer({ doc, win });
+    const mirror = body.children[0];
+    attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 15 });
+
+    const field = fakeTextEl(doc, {
+      tagName: "TEXTAREA",
+      value: "hello",
+      selectionStart: 5,
+      offsetWidth: offsetW,
+      clientWidth: clientW,
+      offsetHeight: 40,
+      getBoundingClientRect: () => ({ left: 100, top: 50, width: offsetW, height: 40, right: 100 + offsetW, bottom: 90 }),
+    });
+    const rect = measurer.measure(field);
+    measurer.dispose();
+    return { rect, contentW, contentLeft: 100 + borderL + padL, contentRight: 100 + borderL + padL + contentW };
+  };
+
+  for (const boxSizing of ["border-box", "content-box"]) {
+    const spec = { boxSizing, width: 200, borderL: 2, borderR: 2, padL: 6, padR: 6 };
+    const startRes = runCase({ ...spec, align: "left" });
+    assert.equal(startRes.rect.visible, true, `${boxSizing} left visible`);
+    assert.equal(startRes.rect.x, startRes.contentLeft + 5 * 8, `${boxSizing} left x`);
+
+    const centerRes = runCase({ ...spec, align: "center" });
+    assert.equal(centerRes.rect.visible, true, `${boxSizing} center visible`);
+    assert.equal(centerRes.rect.x, startRes.contentLeft + (startRes.contentW - 40) / 2 + 40, `${boxSizing} center x`);
+
+    const rightRes = runCase({ ...spec, align: "right" });
+    assert.equal(rightRes.rect.visible, true, `${boxSizing} right end-of-text stays visible and painted`);
+    assert.equal(rightRes.rect.x, rightRes.contentRight, `${boxSizing} right end-of-text sits at contentRight`);
+  }
+
+  // Scrolling textarea with a 15px vertical scrollbar gutter (border-box).
+  const scrollRight = runCase({
+    boxSizing: "border-box",
+    width: 200,
+    borderL: 1,
+    borderR: 1,
+    padL: 4,
+    padR: 4,
+    scrollbar: 15,
+    align: "right",
+  });
+  assert.equal(scrollRight.contentW, 175);
+  assert.equal(scrollRight.rect.visible, true);
+  assert.equal(scrollRight.rect.x, scrollRight.contentRight, "right-aligned caret respects vertical scrollbar gutter");
+});
+
+test("F4: wrapped center, right, and justified textareas never break mid-word or drop end-of-line a row low", () => {
+  // 100px content box (12 chars fit at 8px/char).
+  // Text: "hello worldWide" (15 chars).
+  // True wrap: Row 0 = "hello " (5 visible chars = 40px), Row 1 = "worldWide" (9 chars = 72px).
+  // With the old marker between prefix/suffix at index 11 ("hello world|Wide"):
+  // "hello world" (88px) fits on Row 0 and "Wide" breaks onto Row 1 — putting index 11 on Row 0!
+  const text = "hello worldWide";
+  const boxLeft = 100;
+  const boxTop = 50;
+  const lineH = 20;
+  const contentW = 100; // width=104 border-box with 2px borders, 0 padding
+
+  for (const align of ["center", "right", "justify"]) {
+    const { doc, body } = createFakeDoc();
+    addTextNodeSupport(doc);
+    const win = {
+      getComputedStyle: () => ({
+        ...fakeComputed(),
+        boxSizing: "border-box",
+        width: "104px",
+        borderLeftWidth: "2px",
+        borderRightWidth: "2px",
+        paddingLeft: "0px",
+        paddingRight: "0px",
+        lineHeight: `${lineH}px`,
+        textAlign: align,
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const measurer = createCaretMeasurer({ doc, win });
+    const mirror = body.children[0];
+    attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 14 });
+
+    const field = fakeTextEl(doc, {
+      tagName: "TEXTAREA",
+      value: text,
+      selectionStart: 0,
+      offsetWidth: 104,
+      clientWidth: 100,
+      offsetHeight: 80,
+      getBoundingClientRect: () => ({ left: boxLeft, top: boxTop, width: 104, height: 80, right: boxLeft + 104, bottom: boxTop + 80 }),
+    });
+
+    const contentLeft = boxLeft + 2;
+    const row0Start = align === "center" ? contentLeft + (contentW - 40) / 2
+      : align === "right" ? contentLeft + (contentW - 40)
+      : contentLeft;
+    const row1Start = align === "center" ? contentLeft + (contentW - 72) / 2
+      : align === "right" ? contentLeft + (contentW - 72)
+      : contentLeft;
+
+    // Index 11: mid-word "hello world|Wide" MUST stay on Row 1 (worldWide does not split!).
+    field.selectionStart = 11;
+    const midWord = measurer.measure(field);
+    assert.equal(midWord.y, boxTop + lineH, `${align}: mid-word caret stays on Row 1, not falsely broken onto Row 0`);
+    assert.equal(midWord.x, row1Start + 5 * 8, `${align}: mid-word caret sits between d and W on Row 1`);
+
+    // Index 6: start of wrapped word "hello |worldWide" sits on Row 1.
+    field.selectionStart = 6;
+    const row1Zero = measurer.measure(field);
+    assert.equal(row1Zero.y, boxTop + lineH, `${align}: start of Row 1`);
+    assert.equal(row1Zero.x, row1Start, `${align}: start of Row 1 x`);
+
+    // Index 5: end of Row 0 before space "hello| worldWide" sits on Row 0.
+    field.selectionStart = 5;
+    const row0End = measurer.measure(field);
+    assert.equal(row0End.y, boxTop, `${align}: end of Row 0`);
+    assert.equal(row0End.x, row0Start + 40, `${align}: end of Row 0 x`);
+
+    // Index 15: end of text "hello worldWide|" sits on Row 1.
+    field.selectionStart = 15;
+    const endText = measurer.measure(field);
+    assert.equal(endText.y, boxTop + lineH, `${align}: end of text stays on Row 1`);
+    assert.equal(endText.x, row1Start + 72, `${align}: end of text x`);
+    assert.equal(endText.visible, true, `${align}: end of text visible`);
+
+    // Full-width single line (100px = 12.5 chars -> test 12 chars = 96px in 96px box) at end of text
+    // MUST stay on Row 0, never dropping onto a phantom Row 1!
+    field.value = "a".repeat(12);
+    field.selectionStart = 12;
+    field.offsetWidth = 100;
+    field.clientWidth = 96;
+    field.getBoundingClientRect = () => ({ left: boxLeft, top: boxTop, width: 100, height: 80, right: boxLeft + 100, bottom: boxTop + 80 });
+    const fullWin = {
+      getComputedStyle: () => ({
+        ...fakeComputed(),
+        boxSizing: "border-box",
+        width: "100px",
+        borderLeftWidth: "2px",
+        borderRightWidth: "2px",
+        paddingLeft: "0px",
+        paddingRight: "0px",
+        lineHeight: `${lineH}px`,
+        textAlign: align,
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const m2 = createCaretMeasurer({ doc, win: fullWin });
+    attachBrowserMirrorLayout(doc, body.children[body.children.length - 1], { charWidth: 8, glyphHeight: 14 });
+    const fullEnd = m2.measure(field);
+    assert.equal(fullEnd.y, boxTop, `${align}: full wrapped line end stays on Row 0 (no phantom row)`);
+    assert.equal(fullEnd.x, contentLeft + 96, `${align}: full wrapped line end at contentRight`);
+    assert.equal(fullEnd.visible, true, `${align}: full wrapped line end visible`);
+    m2.dispose();
+
+    // Multi-word justified row stretches spaces on Row 0.
+    if (align === "justify") {
+      field.value = "ab cd efghijklmno";
+      field.offsetWidth = 104;
+      field.clientWidth = 100;
+      field.getBoundingClientRect = () => ({ left: boxLeft, top: boxTop, width: 104, height: 80, right: boxLeft + 104, bottom: boxTop + 80 });
+      // Row 0 = "ab cd " -> visible "ab cd" = 40px with 1 inner space, stretched to 100px -> space gets +60px -> "cd" starts at 16 + 68 = 84px.
+      field.selectionStart = 3;
+      const justPos = measurer.measure(field);
+      assert.equal(justPos.y, boxTop, "justify: second word on Row 0");
+      assert.equal(justPos.x, contentLeft + 84, "justify: caret before second word reflects stretched space");
+    }
+
+    measurer.dispose();
+  }
 });
 
 test("D3: projectCaretRect uses borderRight/borderBottom and allows half-pixel tolerance at edges", () => {
