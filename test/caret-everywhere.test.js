@@ -6421,22 +6421,105 @@ test("R7-1: goal column matches Chromium across all truth-r6 sequences (lazy set
     f.lite.dispose();
   }
 
-  // --- Reviewer R5 held no-op key followed by script selection comes out as "no key" (downstream) ---
+  // --- A real move keeps its key kind however late the browser reports it (no time-based expiry) ---
+  // Live, round 7 dropped the kind when selectionchange arrived 16 ms or more after keydown.
   {
     const f = makeTruthFixture({ text: textB, rows: rowsB, fieldHeight: lineH * 7 });
-    f.block.selectionStart = 86;
-    f.block.selectionEnd = 86;
+    const down = (key, metaKey = false) => f.env.fireDoc("keydown", { key, metaKey, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
+    const up = (key, metaKey = false) => f.env.fireDoc("keyup", { key, metaKey, target: f.block, isTrusted: true });
+    const moveTo = (pos) => { f.block.selectionStart = pos; f.block.selectionEnd = pos; };
+
+    f.clickAt(12, boxTop + lineH * 1.5);
+    down("ArrowRight", true);
+    moveTo(36);
+    f.advance(40);
     f.env.fireDoc("selectionchange", {});
+    up("ArrowRight", true);
     f.flushFrame();
-    // Hold End at EOF (moves nothing, no keyup), wait 20ms, then script sets selection to boundary 9:
-    f.sendKey("End", null, { flush: false, keyup: false });
-    f.advance(20);
-    f.block.selectionStart = 9;
-    f.block.selectionEnd = 9;
+    assert.equal(f.measurer.latest().y, boxTop + lineH, "line-end key reported 40 ms late still lands at the end of row 2");
+    assert.equal(f.measurer.latest().x, boxLeft + 251.6);
+
+    down("ArrowDown");
+    moveTo(78);
+    f.advance(40);
     f.env.fireDoc("selectionchange", {});
+    up("ArrowDown");
     f.flushFrame();
-    assert.equal(f.measurer.latest().y, boxTop + lineH, "held no-op key + script selection lands downstream as no-key");
+    assert.equal(f.measurer.latest().y, boxTop + lineH * 2, "ArrowDown reported 40 ms late keeps the column: end of row 3");
+    assert.equal(f.measurer.latest().x, boxLeft + 250.0);
+    f.lite.dispose();
+  }
+
+  // --- Two keys before the browser dispatches any selectionchange (keydown, keydown, then the events) ---
+  // Live, round 7 handled these only when a frame was already pending at the second keydown.
+  {
+    const f = makeTruthFixture({ text: textB, rows: rowsB, fieldHeight: lineH * 7 });
+    const down = (key, metaKey = false) => f.env.fireDoc("keydown", { key, metaKey, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
+    const up = (key, metaKey = false) => f.env.fireDoc("keyup", { key, metaKey, target: f.block, isTrusted: true });
+    const moveTo = (pos) => { f.block.selectionStart = pos; f.block.selectionEnd = pos; };
+
+    // Table row 1: click in row 2, line-end, ArrowUp -> end of row 1.
+    f.clickAt(12, boxTop + lineH * 1.5);
+    down("ArrowRight", true);
+    moveTo(36);
+    down("ArrowUp");
+    moveTo(9);
+    f.env.fireDoc("selectionchange", {});
+    up("ArrowRight", true);
+    up("ArrowUp");
+    f.flushFrame();
+    assert.equal(f.measurer.latest().y, boxTop, "line-end then ArrowUp with no event between -> end of row 1");
+    assert.equal(f.measurer.latest().x, boxLeft + 64.6);
+
+    // Table row 3: ArrowDown back, then ArrowUp and Cmd+C with no event between, then ArrowDown -> end of row 2.
+    f.sendKey("ArrowDown", 36);
+    assert.equal(f.measurer.latest().x, boxLeft + 251.6);
+    down("ArrowUp");
+    moveTo(9);
+    down("c", true);
+    f.env.fireDoc("selectionchange", {});
+    up("ArrowUp");
+    up("c", true);
+    f.flushFrame();
+    assert.equal(f.measurer.latest().y, boxTop, "ArrowUp then Cmd+C with no event between -> end of row 1");
+    assert.equal(f.measurer.latest().x, boxLeft + 64.6);
+    f.sendKey("ArrowDown", 36);
+    assert.equal(f.measurer.latest().y, boxTop + lineH, "Cmd+C left the column alone -> end of row 2");
+    assert.equal(f.measurer.latest().x, boxLeft + 251.6);
+
+    // ArrowLeft then ArrowRight back to the same index with no event between: a real change, so the
+    // caret is at the start of row 2 and the column restarts there.
+    f.sendKey("ArrowUp", 9);
+    assert.equal(f.measurer.latest().x, boxLeft + 64.6);
+    down("ArrowLeft");
+    moveTo(8);
+    down("ArrowRight");
+    moveTo(9);
+    f.env.fireDoc("selectionchange", {});
+    up("ArrowLeft");
+    up("ArrowRight");
+    f.flushFrame();
+    assert.equal(f.measurer.latest().y, boxTop + lineH, "ArrowLeft, ArrowRight back to the same index -> start of row 2");
     assert.equal(f.measurer.latest().x, boxLeft);
+    f.sendKey("ArrowDown", 36);
+    assert.equal(f.measurer.latest().y, boxTop + lineH * 2, "column restarted at the left edge -> start of row 3");
+    assert.equal(f.measurer.latest().x, boxLeft);
+    f.lite.dispose();
+  }
+
+  // --- Typing reads nothing at keydown: the boundary check runs only for navigation state ---
+  {
+    const f = makeTruthFixture({ text: textB, rows: rowsB, fieldHeight: lineH * 7 });
+    f.clickAt(12, boxTop + lineH * 1.5);
+    f.env.fireDoc("input", { target: f.block, isTrusted: true });
+    f.flushFrame();
+    let reads = 0;
+    const realStart = f.block.selectionStart;
+    Object.defineProperty(f.block, "selectionStart", { configurable: true, get() { reads += 1; return realStart; }, set() {} });
+    for (const key of ["a", "b", " ", "Backspace", "Shift"]) {
+      f.env.fireDoc("keydown", { key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
+    }
+    assert.equal(reads, 0, "typing keys read no selection at keydown");
     f.lite.dispose();
   }
 });

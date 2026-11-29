@@ -1340,8 +1340,6 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   const affinitySpec = { mode: "", clientY: NaN, goalX: NaN };
   const affinityMeasureOpts = { verified: true, affinity: null };
   let lastKeyKind = "";
-  let lastKeyAt = 0;
-  let lastKeyMatched = false;
   let selectionChangedSinceMeasure = false;
   // One document query per focus change, never per key. Re-read only while
   // blocked by the palette so an unobserved unmount still recovers.
@@ -1385,8 +1383,6 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const clearLastKeyKind = () => {
     lastKeyKind = "";
-    lastKeyAt = 0;
-    lastKeyMatched = false;
   };
 
   const clearGoalColumn = () => {
@@ -2391,8 +2387,10 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   // Passive capture keydown: records only the navigation key kind into one
   // variable when a caret host is active. No DOM read, no call, no allocation
-  // on typing; flushes a pending unmeasured move only when a key changes kind
-  // across a vertical/line-end boundary before rAF.
+  // on typing. A keydown is also the boundary between two keys: the browser
+  // has applied the previous key's move, but its selectionchange and its frame
+  // may not have run yet (two keys inside one frame, or a busy page). That
+  // move is accounted for before the new kind replaces the pending one.
   const onKeyDown = (event) => {
     if (!active || composing) return;
     if (event.isComposing) {
@@ -2428,22 +2426,37 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     } else {
       nextKind = "other";
     }
-    if (frame && dirty && lastKeyKind !== nextKind) {
-      const wasVertical = lastKeyKind === "up" || lastKeyKind === "down";
-      const isVertical = nextKind === "up" || nextKind === "down";
-      if ((wasVertical && !isVertical) || (!wasVertical && isVertical) || lastKeyKind === "line-end") {
-        const target = documentRef.activeElement;
-        const targetMoved =
-          selectionChangedSinceMeasure
-          || (target === lastDrawn.el
-            && ((target.selectionStart ?? -1) !== lastDrawn.pos
-              || (target.value?.length ?? -1) !== lastDrawn.len));
-        if (targetMoved) flushPending();
+    const pendingKind = lastKeyKind;
+    // Read the selection only when a navigation kind, a goal column or an
+    // end-of-row place is in play. Typing has none of them.
+    if (
+      nextKind !== "other"
+      || (pendingKind !== "" && pendingKind !== "other")
+      || goalColumn.el !== null
+      || savedUpstream.el !== null
+    ) {
+      const target = documentRef.activeElement;
+      if (
+        target
+        && target === lastDrawn.el
+        && ((target.selectionStart ?? -1) !== lastDrawn.pos
+          || (target.value?.length ?? -1) !== lastDrawn.len)
+      ) {
+        // Counts as a change even if a later key returns to the same index.
+        selectionChangedSinceMeasure = true;
+      }
+      if (selectionChangedSinceMeasure && pendingKind !== nextKind) {
+        const wasVertical = pendingKind === "up" || pendingKind === "down";
+        const isVertical = nextKind === "up" || nextKind === "down";
+        // Draw the pending move now when the two keys treat the goal column or
+        // the end-of-row place differently. Same-kind repeats still share a frame.
+        if (wasVertical !== isVertical || pendingKind === "line-end") {
+          schedule(false);
+          flushPending();
+        }
       }
     }
     lastKeyKind = nextKind;
-    lastKeyAt = nextKind !== "other" ? clock() : 0;
-    lastKeyMatched = false;
   };
 
   const onInput = (event) => {
@@ -2518,13 +2531,6 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         if (posChanged && target && lastDrawn.el === target) {
           selectionChangedSinceMeasure = true;
         }
-        if (lastKeyKind) {
-          if (!lastKeyMatched && lastKeyAt && clock() - lastKeyAt >= 16) {
-            clearLastKeyKind();
-          } else if (posChanged) {
-            lastKeyMatched = true;
-          }
-        }
         if (
           savedUpstream.el !== null
           && (!target
@@ -2578,7 +2584,14 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       framePing = true;
       return;
     }
-    if (!forceRemeasure && target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
+    if (
+      !forceRemeasure
+      && !selectionChangedSinceMeasure
+      && target === lastEl
+      && isTextTarget(target)
+      && sameTargetSig(target)
+      && !blockedTarget
+    ) {
       if (type === "keyup" || (type === "mouseup" && pointerHint.el === target && !pointerHint.pressed)) {
         clearPointerHint();
       }
