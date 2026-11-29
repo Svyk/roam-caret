@@ -1509,3 +1509,103 @@ test("F6 & F9: live Studio edit + Escape clears activePreset, and enabled=false 
     globalThis.MutationObserver = origMO;
   }
 });
+
+test("R2-F3: runtime ensureMeasurer forwards measure options ({ verified: true }) so production typing avoids duplicate host checks", async () => {
+  installMinimalDom();
+  const origRaf = globalThis.window.requestAnimationFrame;
+  const origCaf = globalThis.window.cancelAnimationFrame;
+  const origGcs = globalThis.window.getComputedStyle;
+  const origEfp = globalThis.document.elementFromPoint;
+  const origActive = globalThis.document.activeElement;
+  const rafs = [];
+  globalThis.window.requestAnimationFrame = (fn) => { rafs.push(fn); return rafs.length; };
+  globalThis.window.cancelAnimationFrame = () => {};
+  globalThis.window.getComputedStyle = () => ({
+    boxSizing: "border-box",
+    width: "300px",
+    paddingTop: "4px",
+    paddingRight: "6px",
+    paddingBottom: "4px",
+    paddingLeft: "6px",
+    borderTopWidth: "0px",
+    borderRightWidth: "0px",
+    borderBottomWidth: "0px",
+    borderLeftWidth: "0px",
+    fontFamily: "Inter",
+    fontSize: "14px",
+    fontWeight: "400",
+    fontStyle: "normal",
+    fontVariant: "normal",
+    letterSpacing: "0px",
+    wordSpacing: "0px",
+    textAlign: "left",
+    textTransform: "none",
+    textIndent: "0px",
+    lineHeight: "20px",
+    tabSize: "4",
+    direction: "ltr",
+    position: "static",
+    zIndex: "auto",
+    overflowX: "visible",
+    overflowY: "visible",
+    display: "block",
+    color: "rgb(225, 232, 237)",
+  });
+  const flushRaf = () => {
+    const batch = rafs.splice(0);
+    for (const fn of batch) fn();
+  };
+  const fireDoc = (type, ev) => {
+    for (const l of [...globalThis.document._docListeners]) {
+      if (l.type === type) l.fn({ type, ...ev });
+    }
+  };
+  const api = fakeExtensionApi();
+  const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
+  const runtime = getRuntime();
+  try {
+    let closestCalls = 0;
+    const block = globalThis.document.createElement("textarea");
+    block.className = "rm-block__input";
+    block.value = "hello";
+    block.selectionStart = 5;
+    block.selectionEnd = 5;
+    block.offsetWidth = 300;
+    block.offsetHeight = 30;
+    block.clientWidth = 300;
+    block.scrollLeft = 0;
+    block.scrollTop = 0;
+    block.getBoundingClientRect = () => ({ left: 100, top: 100, right: 400, bottom: 130, width: 300, height: 30 });
+    block.getRootNode = () => globalThis.document;
+    block.closest = () => { closestCalls += 1; return null; };
+    globalThis.document.body.append(block);
+    globalThis.document.activeElement = block;
+    globalThis.document.elementFromPoint = () => block;
+
+    // Focus and settle.
+    fireDoc("focusin", { target: block });
+    for (let i = 0; i < 6; i += 1) flushRaf();
+
+    // Steady-state keystroke through the live CursorSmithRuntime:
+    // isCaretHost runs closest(".rg-root") once; measurer.measure must receive { verified: true }
+    // and NOT run closest(".rg-root") a second time.
+    closestCalls = 0;
+    block.value = "helloa";
+    block.selectionStart = 6;
+    block.selectionEnd = 6;
+    fireDoc("input", { target: block, isTrusted: true });
+    fireDoc("selectionchange", {});
+    flushRaf();
+    fireDoc("keyup", { key: "a", target: block, isTrusted: true });
+
+    assert.equal(closestCalls, 1, "verified option reaches measurer through ensureMeasurer (1 closest per key, not 2)");
+    assert.ok(runtime._measureCount > 0);
+  } finally {
+    await cleanup();
+    globalThis.window.requestAnimationFrame = origRaf;
+    globalThis.window.cancelAnimationFrame = origCaf;
+    globalThis.window.getComputedStyle = origGcs;
+    globalThis.document.elementFromPoint = origEfp;
+    globalThis.document.activeElement = origActive;
+  }
+});

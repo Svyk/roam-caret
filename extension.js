@@ -8350,10 +8350,10 @@ var CursorSmithRuntime = class {
       });
       const inner = this._measurer.measure.bind(this._measurer);
       const diag = this.ensureDiag();
-      this._measurer.measure = (el) => {
+      this._measurer.measure = (el, opts) => {
         this._measureCount += 1;
         diag.measureCount += 1;
-        return inner(el);
+        return inner(el, opts);
       };
     } catch (err) {
       console.error("[roam-caret] measurer failed to start:", err);
