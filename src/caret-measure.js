@@ -339,26 +339,124 @@ function rangeRectFor(range, pickLast) {
   return null;
 }
 
-// Measure a caret index inside an unsplit Text node so non-start-aligned
-// paragraphs (center, right, end, justify) wrap identically to the field
-// without introducing a mid-word break opportunity or phantom trailing row.
-function measureRangePos(range, textNode, text, localPos, isRtl) {
+function charSpanAt(text, index) {
   const len = text.length;
+  const code = text.charCodeAt(index);
+  const end = code >= 0xd800 && code <= 0xdbff && index + 1 < len ? index + 2 : index + 1;
+  return { start: index, end };
+}
+
+function charSpanBefore(text, index) {
+  const code = text.charCodeAt(index - 1);
+  const start = code >= 0xdc00 && code <= 0xdfff && index >= 2 ? index - 2 : index - 1;
+  return { start, end: index };
+}
+
+function measureCharRect(range, textNode, start, end, pickLast) {
+  range.setStart(textNode, start);
+  range.setEnd(textNode, end);
+  return rangeRectFor(range, pickLast);
+}
+
+// Infer visual direction of [start, end] from its same-line neighbour's Range
+// rect (no bidi table). Falls back to the element's direction when isolated.
+function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightPx, fallbackRtl, knownPrev, knownNext) {
+  const len = text.length;
+  const tol = (lineHeightPx || 19) * 0.5;
+  const rectMid = (rect.left + rect.right) * 0.5;
+
+  if (end < len) {
+    let rNext = knownNext;
+    if (rNext === undefined) {
+      const next = charSpanAt(text, end);
+      rNext = measureCharRect(range, textNode, next.start, next.end, false);
+    }
+    if (rNext && Math.abs(rNext.top - rect.top) < tol) {
+      const nextMid = (rNext.left + rNext.right) * 0.5;
+      if (Math.abs(nextMid - rectMid) > 0.25) return nextMid < rectMid;
+    }
+  }
+  if (start > 0) {
+    let rPrev = knownPrev;
+    if (rPrev === undefined) {
+      const prev = charSpanBefore(text, start);
+      rPrev = measureCharRect(range, textNode, prev.start, prev.end, true);
+    }
+    if (rPrev && Math.abs(rPrev.top - rect.top) < tol) {
+      const prevMid = (rPrev.left + rPrev.right) * 0.5;
+      if (Math.abs(rectMid - prevMid) > 0.25) return rectMid < prevMid;
+    }
+  }
+  return fallbackRtl;
+}
+
+// Measure a caret index inside an unsplit Text node so paragraphs wrap
+// identically to the field without introducing a mid-word break opportunity or
+// phantom trailing row. When `checkUpstream` is true and 0 < localPos < len,
+// also measures the preceding character so a two-place soft-wrap boundary
+// (end of line N vs start of line N+1) exposes both placements.
+function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, checkUpstream) {
+  const len = text.length;
+  const tol = (lineHeightPx || 19) * 0.5;
   if (localPos < len) {
-    const code = text.charCodeAt(localPos);
-    const end = code >= 0xd800 && code <= 0xdbff && localPos + 1 < len ? localPos + 2 : localPos + 1;
-    range.setStart(textNode, localPos);
-    range.setEnd(textNode, end);
-    const r = rangeRectFor(range, false);
-    if (r) return { left: isRtl ? r.right : r.left, top: r.top, height: r.height };
+    const nextSpan = charSpanAt(text, localPos);
+    const rNext = measureCharRect(range, textNode, nextSpan.start, nextSpan.end, false);
+    if (rNext) {
+      let rPrev = null;
+      let prevSpan = null;
+      if (checkUpstream && localPos > 0) {
+        prevSpan = charSpanBefore(text, localPos);
+        rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
+        if (!rPrev && prevSpan.start > 0) {
+          prevSpan = charSpanBefore(text, prevSpan.start);
+          rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
+        }
+      }
+      const nextRtl = isCharRtlFromRange(
+        range, textNode, text, nextSpan.start, nextSpan.end, rNext, lineHeightPx, isRtl,
+        checkUpstream ? rPrev : undefined, undefined,
+      );
+      const downstream = {
+        left: nextRtl ? rNext.right : rNext.left,
+        top: rNext.top,
+        height: rNext.height,
+      };
+      if (rPrev && (rNext.top - rPrev.top) > tol) {
+        const prevRtl = isCharRtlFromRange(
+          range, textNode, text, prevSpan.start, prevSpan.end, rPrev, lineHeightPx, isRtl,
+          undefined, rNext,
+        );
+        return {
+          downstream,
+          upstream: {
+            left: prevRtl ? rPrev.left : rPrev.right,
+            top: rPrev.top,
+            height: rPrev.height,
+          },
+          twoPlace: true,
+        };
+      }
+      return { downstream, upstream: null, twoPlace: false };
+    }
   }
   if (localPos > 0) {
-    const code = text.charCodeAt(localPos - 1);
-    const start = code >= 0xdc00 && code <= 0xdfff && localPos >= 2 ? localPos - 2 : localPos - 1;
-    range.setStart(textNode, start);
-    range.setEnd(textNode, localPos);
-    const r = rangeRectFor(range, true);
-    if (r) return { left: isRtl ? r.left : r.right, top: r.top, height: r.height };
+    const prevSpan = charSpanBefore(text, localPos);
+    const rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
+    if (rPrev) {
+      const prevRtl = isCharRtlFromRange(
+        range, textNode, text, prevSpan.start, prevSpan.end, rPrev, lineHeightPx, isRtl,
+        undefined, undefined,
+      );
+      return {
+        downstream: {
+          left: prevRtl ? rPrev.left : rPrev.right,
+          top: rPrev.top,
+          height: rPrev.height,
+        },
+        upstream: null,
+        twoPlace: false,
+      };
+    }
   }
   return null;
 }
@@ -587,9 +685,11 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     const glyphInfo = nextCaretGlyph(value, start);
 
     const split = !metrics.singleLine && start > 0 ? value.lastIndexOf("\n", start - 1) : -1;
+    const lineStart = split < 0 ? 0 : split + 1;
     let linePrefix;
     let lineText = "";
-    let localPos = 0;
+    const localPos = start - lineStart;
+    const atParagraphEnd = start >= value.length || value.charCodeAt(start) === 10;
     let useRange = false;
     if (split < 0) {
       setBefore("");
@@ -600,18 +700,21 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       setBefore(before === "" || before.endsWith("\n") ? before + MARKER_CHAR : before);
       linePrefix = value.slice(split + 1, start);
     }
-    if (metrics.needsSuffix) {
+    // Keep the zero-overhead marker path for start-aligned single-line inputs
+    // and start-aligned paragraph boundaries (index 0, after \n, end of paragraph
+    // / typing at end). Use the unsplit Text-node Range path for non-start
+    // alignments and for mid-paragraph carets in wrapping fields so words never
+    // split at the marker and soft-wrap boundaries resolve accurately.
+    if (metrics.needsSuffix || (!metrics.singleLine && localPos > 0 && !atParagraphEnd)) {
       const nextNl = metrics.singleLine ? -1 : value.indexOf("\n", start);
-      const lineStart = split < 0 ? 0 : split + 1;
       lineText = nextNl < 0 ? value.slice(lineStart) : value.slice(lineStart, nextNl);
-      localPos = start - lineStart;
       useRange = lineText.length > 0 && !!setLine.node && typeof documentRef.createRange === "function";
       if (useRange) {
         setLine(lineText);
         setSuffix("");
       } else {
         setLine(linePrefix);
-        setSuffix(nextNl < 0 ? value.slice(start) : value.slice(start, nextNl));
+        setSuffix(metrics.needsSuffix ? (nextNl < 0 ? value.slice(start) : value.slice(start, nextNl)) : "");
       }
     } else {
       setLine(linePrefix);
@@ -632,28 +735,39 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     // width, and that probe must not be painted.
     setGlyph(glyphInfo.hasGlyph ? glyphInfo.glyph : "0");
 
+    const affinity = opts?.affinity || null;
+    const checkUpstream = !metrics.singleLine && !!affinity && !!affinity.mode && affinity.mode !== "downstream";
+
     const readRangeGeom = () => {
       if (!caretRange) caretRange = documentRef.createRange();
       const mirrorRect = mirror.getBoundingClientRect?.();
-      const pos = measureRangePos(caretRange, setLine.node, lineText, localPos, metrics.isRtl);
+      const pos = measureRangePos(
+        caretRange, setLine.node, lineText, localPos, metrics.isRtl, metrics.lineHeightPx, checkUpstream,
+      );
       if (!mirrorRect || !pos) return null;
+      const toLocal = (p) => ({
+        rawLeft: p.left - (mirrorRect.left + metrics.borderLeft),
+        rawTop: p.top - (mirrorRect.top + metrics.borderTop) + (p.height - metrics.lineHeightPx) / 2,
+      });
       return {
-        rawLeft: pos.left - (mirrorRect.left + metrics.borderLeft),
-        rawTop: pos.top - (mirrorRect.top + metrics.borderTop) + (pos.height - metrics.lineHeightPx) / 2,
+        downstream: toLocal(pos.downstream),
+        upstream: pos.upstream ? toLocal(pos.upstream) : null,
+        twoPlace: !!pos.twoPlace,
       };
     };
 
     const readGeom = () => {
-      const rangePos = useRange ? readRangeGeom() : null;
+      const rangeGeom = useRange ? readRangeGeom() : null;
       return {
         box: el.getBoundingClientRect(),
         glyphWidth: glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8,
         offsetH: el.offsetHeight || 0,
         offsetW: el.offsetWidth || 0,
         clientW: Number(el.clientWidth) || 0,
-        rawLeft: rangePos ? rangePos.rawLeft : (marker.offsetLeft || 0),
-        rawTop: rangePos ? rangePos.rawTop : (marker.offsetTop || 0),
-        usedRange: !!rangePos,
+        rawLeft: rangeGeom ? rangeGeom.downstream.rawLeft : (marker.offsetLeft || 0),
+        rawTop: rangeGeom ? rangeGeom.downstream.rawTop : (marker.offsetTop || 0),
+        rangeGeom,
+        usedRange: !!rangeGeom,
         scrollLeft: el.scrollLeft || 0,
         scrollTop: el.scrollTop || 0,
         lineClient: Number(lineBlock.clientWidth) || 0,
@@ -677,34 +791,67 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     cachedOffsetW = Math.round(geom.offsetW);
     cachedClientW = Math.round(geom.clientW);
 
-    const contentRight = geom.lineClient > 0
-      ? geom.lineOrigin + geom.lineClient
-      : geom.offsetW - metrics.borderLeft - metrics.borderRight - metrics.padRight - (metrics.gutter || 0);
-    const placed = geom.usedRange
-      ? {
-          left: !metrics.singleLine && Number.isFinite(contentRight)
-            ? Math.min(geom.rawLeft, contentRight)
-            : geom.rawLeft,
-          top: geom.rawTop,
-        }
-      : endOfLineMarker({
-          markerLeft: geom.rawLeft,
-          markerTop: geom.rawTop,
-          lineHeight: metrics.lineHeightPx,
-          padLeft: metrics.padLeft,
-          padTop: metrics.padTop,
-          contentRight,
-          atEndOfLine: glyphInfo.atEndOfLine,
-          hasLineText: linePrefix.length > 0,
-          textAlign: metrics.textAlign,
-          direction: metrics.direction,
-        });
     const line = caretLine(metrics, geom.offsetH);
     if ((cachedWorld && cachedWorld.isConnected === false) || (cachedEditor && cachedEditor.isConnected === false)) {
       cachedWorld = el?.closest?.(".pxd-world") || null;
       cachedEditor = el?.closest?.(".pxd-item__editor") || null;
     }
     const ancestor = plexusScaleFrom(cachedWorld, cachedEditor);
+
+    const contentRight = geom.lineClient > 0
+      ? geom.lineOrigin + geom.lineClient
+      : geom.offsetW - metrics.borderLeft - metrics.borderRight - metrics.padRight - (metrics.gutter || 0);
+    let wrapAffinity = null;
+    let placed;
+    if (geom.usedRange) {
+      let chosen = geom.rangeGeom.downstream;
+      if (geom.rangeGeom.twoPlace && geom.rangeGeom.upstream && affinity) {
+        const up = geom.rangeGeom.upstream;
+        const down = geom.rangeGeom.downstream;
+        let pickUpstream = false;
+        if (affinity.mode === "upstream") {
+          pickUpstream = Number.isFinite(affinity.matchTop)
+            ? Math.abs(up.rawTop - affinity.matchTop) <= metrics.lineHeightPx * 0.5
+            : true;
+        } else if (affinity.mode === "pointer" && Number.isFinite(affinity.clientY)) {
+          const scaleY = caretScale(geom.box.height, geom.offsetH, ancestor.sy, ancestor.known);
+          const halfH = (line.height * scaleY) / 2;
+          const upCenterY = geom.box.top + (metrics.borderTop + up.rawTop + line.top - geom.scrollTop) * scaleY + halfH;
+          const downCenterY = geom.box.top + (metrics.borderTop + down.rawTop + line.top - geom.scrollTop) * scaleY + halfH;
+          pickUpstream = Math.abs(affinity.clientY - upCenterY) < Math.abs(affinity.clientY - downCenterY);
+        } else if ((affinity.mode === "up" || affinity.mode === "down") && Number.isFinite(affinity.refTop)) {
+          const targetTop = affinity.mode === "up"
+            ? affinity.refTop - metrics.lineHeightPx
+            : affinity.refTop + metrics.lineHeightPx;
+          pickUpstream = Math.abs(up.rawTop - targetTop) < Math.abs(down.rawTop - targetTop);
+        }
+        if (pickUpstream) {
+          chosen = up;
+          wrapAffinity = "upstream";
+        } else {
+          wrapAffinity = "downstream";
+        }
+      }
+      let rangeLeft = chosen.rawLeft;
+      if (!metrics.singleLine && Number.isFinite(contentRight)) {
+        rangeLeft = Math.min(rangeLeft, contentRight);
+        if (metrics.isRtl) rangeLeft = Math.max(rangeLeft, metrics.padLeft);
+      }
+      placed = { left: rangeLeft, top: chosen.rawTop };
+    } else {
+      placed = endOfLineMarker({
+        markerLeft: geom.rawLeft,
+        markerTop: geom.rawTop,
+        lineHeight: metrics.lineHeightPx,
+        padLeft: metrics.padLeft,
+        padTop: metrics.padTop,
+        contentRight,
+        atEndOfLine: glyphInfo.atEndOfLine,
+        hasLineText: linePrefix.length > 0,
+        textAlign: metrics.textAlign,
+        direction: metrics.direction,
+      });
+    }
     const rect = {
       ...projectCaretRect({
         box: geom.box,
@@ -740,6 +887,8 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       box: geom.box,
       el,
       pos: start,
+      markerTop: placed.top,
+      wrapAffinity,
     };
     latestRect = rect;
     notify(rect);

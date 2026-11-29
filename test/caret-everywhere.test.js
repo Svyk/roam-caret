@@ -4073,3 +4073,287 @@ test("R2-F7: blurring a field to body and refocusing the same field before its f
     ctrl.dispose();
   }
 });
+
+test("R3-Item1 Rule 2: follower resolves two-place soft-wrap boundaries across pointer, End, macOS Cmd+ArrowRight/Ctrl+E, ArrowUp/ArrowDown, and default moves without a keydown listener", () => {
+  // 4-line wrapped textarea:
+  // Row 0 (top 0, y 100):  "alpha bravo "      (0..12)
+  // Row 1 (top 20, y 120): "seventeen huge "   (12..27)
+  // Row 2 (top 40, y 140): "caterpillars "     (27..40)
+  // Row 3 (top 60, y 160): "crawl"             (40..45)
+  const text = "alpha bravo seventeen huge caterpillars crawl";
+  const lineH = 20;
+  const boxLeft = 100;
+  const boxTop = 100;
+  const contentW = 120;
+  const idxRow1 = text.indexOf("seventeen");     // 12 (Row 0 / Row 1)
+  const idxRow2 = text.indexOf("caterpillars");  // 27 (Row 1 / Row 2)
+
+  const makeWrappingMeasurer = (align) => {
+    const rowStart = (chars) => {
+      const w = chars * 8;
+      if (align === "center") return boxLeft + (contentW - w) / 2;
+      if (align === "right") return boxLeft + (contentW - w);
+      return boxLeft;
+    };
+    const rows = [
+      { start: 0, end: 12, vis: 11, top: 0 },
+      { start: 12, end: 27, vis: 14, top: 20 },
+      { start: 27, end: 40, vis: 12, top: 40 },
+      { start: 40, end: 45, vis: 5, top: 60 },
+    ];
+    let latest = null;
+    const subs = new Set();
+    return {
+      measure(el, opts) {
+        const pos = el.selectionStart ?? 0;
+        const box = el.getBoundingClientRect();
+        // Find downstream row and optional upstream row for two-place indices.
+        const boundary = rows.findIndex((r, idx) => idx > 0 && r.start === pos);
+        let rowIdx;
+        let x;
+        let wrapAffinity = null;
+        if (boundary > 0) {
+          const upRow = rows[boundary - 1];
+          const downRow = rows[boundary];
+          const upTop = upRow.top;
+          const downTop = downRow.top;
+          const aff = opts?.affinity;
+          let pickUp = false;
+          if (aff?.mode === "upstream") {
+            pickUp = Number.isFinite(aff.matchTop) ? Math.abs(upTop - aff.matchTop) <= lineH * 0.5 : true;
+          } else if (aff?.mode === "pointer" && Number.isFinite(aff.clientY)) {
+            const upCenter = box.top + upTop + lineH / 2;
+            const downCenter = box.top + downTop + lineH / 2;
+            pickUp = Math.abs(aff.clientY - upCenter) < Math.abs(aff.clientY - downCenter);
+          } else if ((aff?.mode === "up" || aff?.mode === "down") && Number.isFinite(aff.refTop)) {
+            const targetTop = aff.mode === "up" ? aff.refTop - lineH : aff.refTop + lineH;
+            pickUp = Math.abs(upTop - targetTop) < Math.abs(downTop - targetTop);
+          }
+          if (pickUp) {
+            rowIdx = boundary - 1;
+            x = Math.min(boxLeft + contentW, rowStart(upRow.vis) + (upRow.vis + 1) * 8);
+            wrapAffinity = "upstream";
+          } else {
+            rowIdx = boundary;
+            x = rowStart(downRow.vis);
+            wrapAffinity = "downstream";
+          }
+        } else {
+          rowIdx = rows.findIndex((r) => pos >= r.start && pos < r.end);
+          if (rowIdx < 0) rowIdx = rows.length - 1;
+          const r = rows[rowIdx];
+          x = rowStart(r.vis) + (pos - r.start) * 8;
+        }
+        const markerTop = rows[rowIdx].top;
+        const rect = {
+          x,
+          y: box.top + markerTop,
+          width: 8,
+          height: lineH,
+          visible: true,
+          glyph: text[pos] || "",
+          color: "rgb(225, 232, 237)",
+          fontSize: "14px",
+          fontFamily: "Inter",
+          box,
+          el,
+          pos,
+          markerTop,
+          wrapAffinity,
+        };
+        latest = rect;
+        for (const fn of subs) fn(rect);
+        return rect;
+      },
+      latest() { return latest; },
+      clear() { latest = null; for (const fn of subs) fn(null); },
+      subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+      invalidate() {},
+    };
+  };
+
+  for (const align of ["left", "center"]) {
+    for (const platform of ["MacIntel", "Win32"]) {
+      const env = createFakeEnv();
+      env.win.navigator = { platform };
+      const raf = rafQueue(env.win);
+      const measurer = makeWrappingMeasurer(align);
+      const settings = { ...DEFAULTS, cursorStyle: "Box", hideNativeCaret: true };
+      const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+
+      // Assert follower did not add a keydown listener.
+      assert.equal(env.docListeners.some((l) => l.type === "keydown"), false, "no keydown listener added to document");
+
+      const block = makeField({
+        tagName: "TEXTAREA",
+        className: "rm-block__input",
+        parent: env.body,
+        doc: env.doc,
+        box: { left: boxLeft, top: boxTop, width: contentW, height: 100 },
+      });
+      block.value = text;
+      block.selectionStart = 2;
+      block.selectionEnd = 2;
+      env.doc.activeElement = block;
+      env.fireDoc("focusin", { target: block });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop, `${align}/${platform}: initial caret on Row 0`);
+
+      // 1. Default (script selection at two-place index) -> start of Row 1.
+      block.selectionStart = idxRow1;
+      block.selectionEnd = idxRow1;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH, `${align}/${platform}: script selection defaults to Row 1`);
+
+      // 2. End (slow press: selectionchange flushes BEFORE keyup) -> moves to end of Row 0!
+      block.selectionStart = 2;
+      block.selectionEnd = 2;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      block.selectionStart = idxRow1;
+      block.selectionEnd = idxRow1;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH, "before keyup: downstream");
+      env.fireDoc("keyup", { key: "End", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop, `${align}/${platform}: End puts caret at end of Row 0`);
+
+      // Scroll / refresh preserves upstream placement at the same index!
+      lite.refresh();
+      assert.equal(measurer.latest().y, boxTop, `${align}/${platform}: refresh keeps upstream placement`);
+
+      // Home returns to start of Row 1.
+      env.fireDoc("keyup", { key: "Home", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH, `${align}/${platform}: Home returns to start of Row 1`);
+
+      // 3. macOS Cmd+ArrowRight (direct keyup AND swallowed Meta keyup) and Ctrl+E:
+      block.selectionStart = 2;
+      block.selectionEnd = 2;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      block.selectionStart = idxRow1;
+      block.selectionEnd = idxRow1;
+      env.fireDoc("selectionchange", {});
+      env.fireDoc("keyup", { key: "ArrowRight", metaKey: true, target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(
+        measurer.latest().y,
+        platform === "MacIntel" ? boxTop : boxTop + lineH,
+        `${align}/${platform}: Cmd+ArrowRight upstream on macOS only`,
+      );
+
+      // macOS swallowed ArrowRight keyup -> Meta keyup after forward selection jump from Row 0 to idxRow1:
+      block.selectionStart = 2;
+      block.selectionEnd = 2;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      block.selectionStart = idxRow1;
+      block.selectionEnd = idxRow1;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      env.fireDoc("keyup", { key: "Meta", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(
+        measurer.latest().y,
+        platform === "MacIntel" ? boxTop : boxTop + lineH,
+        `${align}/${platform}: macOS Meta keyup after forward jump picks end of Row 0`,
+      );
+
+      // Ctrl+E:
+      block.selectionStart = 2;
+      block.selectionEnd = 2;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      block.selectionStart = idxRow1;
+      block.selectionEnd = idxRow1;
+      env.fireDoc("selectionchange", {});
+      env.fireDoc("keyup", { key: "e", ctrlKey: true, target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(
+        measurer.latest().y,
+        platform === "MacIntel" ? boxTop : boxTop + lineH,
+        `${align}/${platform}: Ctrl+E upstream on macOS only`,
+      );
+
+      // 4. Pointer click on Row 0 vs Row 1 (both slow click and same-index line switch):
+      // Start at Row 1 (index 12), click on Row 0 (clientY = boxTop + 8) at SAME index 12 -> moves to Row 0!
+      env.fireDoc("keyup", { key: "Home", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH);
+      env.fireDoc("pointerup", { target: block, clientY: boxTop + 8, isTrusted: true });
+      env.fireDoc("mouseup", { target: block, clientY: boxTop + 8, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop, `${align}/${platform}: pointer click on Row 0 picks Row 0 even at same index`);
+
+      // Now click on Row 1 (clientY = boxTop + lineH + 8) at SAME index 12 -> moves to Row 1!
+      env.fireDoc("pointerup", { target: block, clientY: boxTop + lineH + 8, isTrusted: true });
+      env.fireDoc("mouseup", { target: block, clientY: boxTop + lineH + 8, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH, `${align}/${platform}: pointer click on Row 1 picks Row 1 even at same index`);
+
+      // 5. ArrowUp / ArrowDown across all 4 transitions onto idxRow2 (between Row 1 y=120 and Row 2 y=140):
+      // (a) Row 0 -> ArrowDown -> Row 1 end (slow press: selectionchange flushes before keyup):
+      block.selectionStart = 5;
+      block.selectionEnd = 5;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      block.selectionStart = idxRow2;
+      block.selectionEnd = idxRow2;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      env.fireDoc("keyup", { key: "ArrowDown", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH, `${align}/${platform}: ArrowDown from Row 0 picks Row 1 end`);
+
+      // (b) Row 1 -> ArrowDown -> Row 2 start (fast tap):
+      block.selectionStart = idxRow1 + 2;
+      block.selectionEnd = idxRow1 + 2;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      block.selectionStart = idxRow2;
+      block.selectionEnd = idxRow2;
+      env.fireDoc("selectionchange", {});
+      env.fireDoc("keyup", { key: "ArrowDown", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}/${platform}: ArrowDown from Row 1 picks Row 2 start`);
+
+      // (c) Row 2 -> ArrowUp -> Row 1 end (slow press):
+      block.selectionStart = idxRow2 + 3;
+      block.selectionEnd = idxRow2 + 3;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      block.selectionStart = idxRow2;
+      block.selectionEnd = idxRow2;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      env.fireDoc("keyup", { key: "ArrowUp", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH, `${align}/${platform}: ArrowUp from Row 2 picks Row 1 end`);
+
+      // (d) Row 3 -> ArrowUp -> Row 2 start (fast tap):
+      block.selectionStart = text.length - 1;
+      block.selectionEnd = text.length - 1;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      block.selectionStart = idxRow2;
+      block.selectionEnd = idxRow2;
+      env.fireDoc("selectionchange", {});
+      env.fireDoc("keyup", { key: "ArrowUp", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}/${platform}: ArrowUp from Row 3 picks Row 2 start`);
+
+      // 6. Typing (input) resets upstream to default downstream (start of Row 2):
+      env.fireDoc("keyup", { key: "End", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH);
+      env.fireDoc("input", { target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}/${platform}: typing resets to downstream`);
+
+      lite.dispose();
+    }
+  }
+});

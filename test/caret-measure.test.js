@@ -739,6 +739,7 @@ test("the mirror's line blocks inherit the field's font and line-height from the
 // Range.getClientRects() + marker.offsetLeft/offsetTop from that layout.
 function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 16 } = {}) {
   const pxVal = (v) => Number.parseFloat(v) || 0;
+  const beforeBlock = mirror.children[0];
   const lineBlock = mirror.children[1];
   const [prefix, marker, suffix] = lineBlock.children;
 
@@ -854,8 +855,12 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
     }
 
     const align = String(mirror.style.textAlign || "left").toLowerCase();
+    const isRtlBox = String(mirror.style.direction || "ltr").toLowerCase() === "rtl";
+    const beforeTxt = textOf(beforeBlock);
+    const beforeRows = beforeTxt === "" ? 0 : beforeTxt.split("\n").length;
+    const baseTop = m.padT + beforeRows * m.lineH;
     const placedChars = new Map();
-    let markerPos = { left: m.padL, top: m.padT };
+    let markerPos = { left: m.padL, top: baseTop };
 
     rows.forEach((row, rowIndex) => {
       const isLastRow = rowIndex === rows.length - 1;
@@ -880,12 +885,12 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
       let extraPerSpace = 0;
       if (align === "center") {
         x = m.padL + (lineBoxW - visibleW) / 2;
-      } else if (align === "right" || align === "end") {
+      } else if (align === "right" || (align === "end" && !isRtlBox) || (align === "start" && isRtlBox)) {
         x = m.padL + (lineBoxW - visibleW);
       } else if (align === "justify" && wraps && !isLastRow && spaceCount > 0 && visibleW < maxW) {
         extraPerSpace = (maxW - visibleW) / spaceCount;
       }
-      const rowTop = m.padT + rowIndex * m.lineH;
+      const rowTop = baseTop + rowIndex * m.lineH;
       for (let k = 0; k < row.length; k += 1) {
         const tok = row[k];
         if (tok.kind === "marker") {
@@ -898,6 +903,21 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
             placedChars.set(tok.start, { left: x, right: x + w, top: rowTop, width: w });
           }
           x += w;
+          continue;
+        }
+        const rtlWord = tok.text.length > 0 && /^[\u0590-\u08ff]+$/.test(tok.text);
+        if (rtlWord) {
+          for (let c = tok.text.length - 1; c >= 0; c -= 1) {
+            if (tok.source === "prefix") {
+              placedChars.set(tok.start + c, {
+                left: x,
+                right: x + charWidth,
+                top: rowTop,
+                width: charWidth,
+              });
+            }
+            x += charWidth;
+          }
           continue;
         }
         for (let c = 0; c < tok.text.length; c += 1) {
@@ -1321,6 +1341,227 @@ test("R2-F2: overflowing centered and right-aligned single-line inputs stay star
   measurer.measure(ta);
   assert.equal(lineBlock.style.minWidth, "", "multi-line textarea clears minWidth");
   assert.equal(lineBlock.style.width, "", "multi-line textarea clears width");
+
+  measurer.dispose();
+});
+
+test("R3-Item1: soft-wrapped start-aligned and aligned textareas wrap identically, resolve two-place boundaries, and preserve rule 3 edge cases", () => {
+  // 120px content box (15 chars at 8px/char).
+  // Text: "alpha bravo seventeen huge caterpillars crawl"
+  // Row 0: "alpha bravo "        (12 chars = 96px; "seventeen" 9 chars = 72px doesn't fit -> wraps!)
+  // Row 1: "seventeen huge "     (15 chars = 120px; "caterpillars" 12 chars = 96px wraps!)
+  // Row 2: "caterpillars "       (13 chars = 104px; "crawl" 5 chars = 40px wraps!)
+  // Row 3: "crawl"               (5 chars = 40px)
+  const text = "alpha bravo seventeen huge caterpillars crawl";
+  const idxSeventeen = text.indexOf("seventeen");     // 12 (wrap boundary row 0 / row 1)
+  const idxCaterpillars = text.indexOf("caterpillars"); // 27 (wrap boundary row 1 / row 2)
+  const idxCrawl = text.indexOf("crawl");             // 40 (wrap boundary row 2 / row 3)
+  const boxLeft = 100;
+  const boxTop = 50;
+  const lineH = 20;
+  const contentW = 120;
+
+  for (const align of ["left", "start", "center", "right", "justify"]) {
+    const { doc, body } = createFakeDoc();
+    addTextNodeSupport(doc);
+    const win = {
+      getComputedStyle: () => ({
+        ...fakeComputed(),
+        boxSizing: "border-box",
+        width: `${contentW}px`,
+        borderLeftWidth: "0px",
+        borderRightWidth: "0px",
+        paddingLeft: "0px",
+        paddingRight: "0px",
+        paddingTop: "0px",
+        lineHeight: `${lineH}px`,
+        textAlign: align,
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const measurer = createCaretMeasurer({ doc, win });
+    const mirror = body.children[0];
+    const sim = attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 14 });
+
+    const field = fakeTextEl(doc, {
+      tagName: "TEXTAREA",
+      value: text,
+      selectionStart: 0,
+      offsetWidth: contentW,
+      clientWidth: contentW,
+      offsetHeight: 100,
+      getBoundingClientRect: () => ({ left: boxLeft, top: boxTop, width: contentW, height: 100, right: boxLeft + contentW, bottom: boxTop + 100 }),
+    });
+
+    const rowStart = (visibleChars) => {
+      const w = visibleChars * 8;
+      if (align === "center") return boxLeft + (contentW - w) / 2;
+      if (align === "right") return boxLeft + (contentW - w);
+      return boxLeft;
+    };
+
+    // 1. Carets at 0, 1, and 2 letters into "seventeen" (Row 1) and "caterpillars" (Row 2)
+    //    must land on Row 1 and Row 2 (never pulled onto the line above).
+    // Row 1 visible: "seventeen huge" = 14 chars (112px). For justify, inner space stretches by +8px (doesn't affect word 1).
+    for (const off of [0, 1, 2]) {
+      field.selectionStart = idxSeventeen + off;
+      const r = measurer.measure(field);
+      assert.equal(r.y, boxTop + lineH, `${align}: seventeen+${off} sits on Row 1`);
+      assert.equal(r.x, rowStart(14) + off * 8, `${align}: seventeen+${off} x`);
+    }
+    // Row 2 visible: "caterpillars" = 12 chars (96px).
+    for (const off of [0, 1, 2]) {
+      field.selectionStart = idxCaterpillars + off;
+      const r = measurer.measure(field);
+      assert.equal(r.y, boxTop + 2 * lineH, `${align}: caterpillars+${off} sits on Row 2`);
+      assert.equal(r.x, rowStart(12) + off * 8, `${align}: caterpillars+${off} x`);
+    }
+
+    // 2. Two-place boundary at idxSeventeen (end of Row 0 after "alpha bravo " vs start of Row 1):
+    field.selectionStart = idxSeventeen;
+    const row0VisibleW = 11 * 8; // "alpha bravo" = 88px; justify stretches the inner space to fill 120px!
+    const row0EndAfterSpace = align === "justify"
+      ? boxLeft + contentW // clamped to contentRight (hanging space)
+      : Math.min(boxLeft + contentW, rowStart(11) + row0VisibleW + 8);
+
+    // Default / downstream -> start of Row 1.
+    const defPos = measurer.measure(field);
+    assert.equal(defPos.y, boxTop + lineH, `${align}: default at wrap boundary is start of Row 1`);
+    assert.equal(defPos.x, rowStart(14), `${align}: default x at start of Row 1`);
+
+    // Upstream (End / macOS Cmd+Right / Ctrl+E) -> end of Row 0.
+    const upPos = measurer.measure(field, { affinity: { mode: "upstream" } });
+    assert.equal(upPos.y, boxTop, `${align}: upstream at wrap boundary is end of Row 0`);
+    assert.equal(upPos.x, row0EndAfterSpace, `${align}: upstream x at end of Row 0`);
+    assert.equal(upPos.wrapAffinity, "upstream", `${align}: reports upstream wrapAffinity`);
+
+    // Pointer clientY on Row 0 vs Row 1 (including scrolled textarea scrollTop=10).
+    field.scrollTop = 10;
+    const ptrRow0 = measurer.measure(field, { affinity: { mode: "pointer", clientY: boxTop - 10 + 8 } });
+    assert.equal(ptrRow0.y, boxTop - 10, `${align}: pointer on Row 0 picks Row 0`);
+    assert.equal(ptrRow0.x, row0EndAfterSpace, `${align}: pointer on Row 0 x`);
+    const ptrRow1 = measurer.measure(field, { affinity: { mode: "pointer", clientY: boxTop - 10 + lineH + 8 } });
+    assert.equal(ptrRow1.y, boxTop - 10 + lineH, `${align}: pointer on Row 1 picks Row 1`);
+    assert.equal(ptrRow1.x, rowStart(14), `${align}: pointer on Row 1 x`);
+    field.scrollTop = 0;
+
+    // ArrowUp / ArrowDown at idxCaterpillars (between Row 1 top=20 and Row 2 top=40):
+    field.selectionStart = idxCaterpillars;
+    // Down from Row 0 (refTop=0) -> target Row 1 (top=20) -> upstream (Row 1 end).
+    const downFromRow0 = measurer.measure(field, { affinity: { mode: "down", refTop: 0 } });
+    assert.equal(downFromRow0.y, boxTop + lineH, `${align}: ArrowDown from Row 0 picks Row 1 end`);
+    // Down from Row 1 (refTop=20) -> target Row 2 (top=40) -> downstream (Row 2 start).
+    const downFromRow1 = measurer.measure(field, { affinity: { mode: "down", refTop: lineH } });
+    assert.equal(downFromRow1.y, boxTop + 2 * lineH, `${align}: ArrowDown from Row 1 picks Row 2 start`);
+    // Up from Row 2 (refTop=40) -> target Row 1 (top=20) -> upstream (Row 1 end).
+    const upFromRow2 = measurer.measure(field, { affinity: { mode: "up", refTop: 2 * lineH } });
+    assert.equal(upFromRow2.y, boxTop + lineH, `${align}: ArrowUp from Row 2 picks Row 1 end`);
+    // Up from Row 3 (refTop=60) -> target Row 2 (top=40) -> downstream (Row 2 start).
+    const upFromRow3 = measurer.measure(field, { affinity: { mode: "up", refTop: 3 * lineH } });
+    assert.equal(upFromRow3.y, boxTop + 2 * lineH, `${align}: ArrowUp from Row 3 picks Row 2 start`);
+
+    // 3. Rule 3 cases: index 0, end of text, after real newline, empty line, exact full line with no trailing space.
+    field.selectionStart = 0;
+    const atZero = measurer.measure(field);
+    assert.equal(atZero.y, boxTop, `${align}: index 0 stays on Row 0`);
+    assert.equal(atZero.x, rowStart(11), `${align}: index 0 x`);
+
+    field.selectionStart = text.length;
+    if (align === "left" || align === "start") sim.resetStats();
+    const atEnd = measurer.measure(field);
+    assert.equal(atEnd.y, boxTop + 3 * lineH, `${align}: end of text stays on Row 3`);
+    assert.equal(atEnd.x, rowStart(5) + 40, `${align}: end of text x`);
+    if (align === "left" || align === "start") {
+      assert.equal(sim.stats().mirrorRectReads, 0, `${align}: end-of-paragraph typing keeps zero-overhead marker path`);
+    }
+
+    // After real newline and in empty line:
+    field.value = "first\n\nsecond";
+    field.selectionStart = 6; // empty middle line
+    const emptyLine = measurer.measure(field);
+    assert.equal(emptyLine.y, boxTop + lineH, `${align}: empty line sits on Row 1`);
+    field.selectionStart = 7; // start of "second" after \n
+    const afterNl = measurer.measure(field);
+    assert.equal(afterNl.y, boxTop + 2 * lineH, `${align}: after real newline sits on Row 2`);
+
+    // Exact full line with no trailing space (15 chars = 120px in 120px box):
+    field.value = "x".repeat(15);
+    field.selectionStart = 15;
+    const exactFull = measurer.measure(field);
+    assert.equal(exactFull.y, boxTop, `${align}: exact full line with no trailing space stays on Row 0`);
+    assert.equal(exactFull.x, boxLeft + contentW, `${align}: exact full line end sits at contentRight`);
+
+    // Also exact full line followed by a real newline (at index 15):
+    field.value = "x".repeat(15) + "\nnext";
+    field.selectionStart = 15;
+    const exactBeforeNl = measurer.measure(field);
+    assert.equal(exactBeforeNl.y, boxTop, `${align}: exact full line before newline stays on Row 0`);
+    assert.equal(exactBeforeNl.x, boxLeft + contentW, `${align}: exact full line before newline at contentRight`);
+
+    // Also idxCrawl boundary works:
+    field.value = text;
+    field.selectionStart = idxCrawl;
+    assert.equal(measurer.measure(field).y, boxTop + 3 * lineH, `${align}: start of Row 3`);
+
+    measurer.dispose();
+  }
+});
+
+test("R2-F6: measureRangePos infers RTL character side from Range neighbour rects without a bidi table", () => {
+  const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
+  let align = "center";
+  let direction = "ltr";
+  const win = {
+    getComputedStyle: () => ({
+      ...fakeComputed(),
+      boxSizing: "border-box",
+      width: "200px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      paddingTop: "0px",
+      lineHeight: "20px",
+      textAlign: align,
+      direction,
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 15 });
+
+  // Hebrew "שלום" (4 chars = 32px) centered inside 200px at x=100..300 -> spans 184..216.
+  // Visual order left-to-right: ם(184..192) ו(192..200) ל(200..208) ש(208..216).
+  const field = fakeTextEl(doc, {
+    tagName: "TEXTAREA",
+    value: "\u05E9\u05DC\u05D5\u05DD",
+    selectionStart: 0,
+    offsetWidth: 200,
+    clientWidth: 200,
+    offsetHeight: 60,
+    getBoundingClientRect: () => ({ left: 100, top: 50, width: 200, height: 60, right: 300, bottom: 110 }),
+  });
+
+  // LTR field with centered RTL text: index 0 is before 'ש' -> visual right edge (216), not left (208).
+  const idx0 = measurer.measure(field);
+  assert.equal(idx0.x, 216, "LTR field + RTL word: index 0 sits at visual right edge of first RTL glyph");
+  field.selectionStart = 1;
+  assert.equal(measurer.measure(field).x, 208, "index 1 sits between ש and ל");
+  field.selectionStart = 4;
+  assert.equal(measurer.measure(field).x, 184, "index 4 sits at visual left edge of last RTL glyph");
+
+  // RTL direction + text-align: left also works.
+  direction = "rtl";
+  align = "left";
+  measurer.invalidate();
+  field.selectionStart = 0;
+  assert.equal(measurer.measure(field).x, 132, "RTL direction + left align: index 0 at right edge (100+32)");
+  field.selectionStart = 4;
+  assert.equal(measurer.measure(field).x, 100, "RTL direction + left align: index 4 at left edge (100)");
 
   measurer.dispose();
 });

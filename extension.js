@@ -1773,23 +1773,136 @@ function rangeRectFor(range, pickLast) {
   }
   return null;
 }
-function measureRangePos(range, textNode, text, localPos, isRtl) {
+function charSpanAt(text, index) {
   const len = text.length;
+  const code = text.charCodeAt(index);
+  const end = code >= 55296 && code <= 56319 && index + 1 < len ? index + 2 : index + 1;
+  return { start: index, end };
+}
+function charSpanBefore(text, index) {
+  const code = text.charCodeAt(index - 1);
+  const start = code >= 56320 && code <= 57343 && index >= 2 ? index - 2 : index - 1;
+  return { start, end: index };
+}
+function measureCharRect(range, textNode, start, end, pickLast) {
+  range.setStart(textNode, start);
+  range.setEnd(textNode, end);
+  return rangeRectFor(range, pickLast);
+}
+function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightPx, fallbackRtl, knownPrev, knownNext) {
+  const len = text.length;
+  const tol = (lineHeightPx || 19) * 0.5;
+  const rectMid = (rect.left + rect.right) * 0.5;
+  if (end < len) {
+    let rNext = knownNext;
+    if (rNext === void 0) {
+      const next = charSpanAt(text, end);
+      rNext = measureCharRect(range, textNode, next.start, next.end, false);
+    }
+    if (rNext && Math.abs(rNext.top - rect.top) < tol) {
+      const nextMid = (rNext.left + rNext.right) * 0.5;
+      if (Math.abs(nextMid - rectMid) > 0.25) return nextMid < rectMid;
+    }
+  }
+  if (start > 0) {
+    let rPrev = knownPrev;
+    if (rPrev === void 0) {
+      const prev = charSpanBefore(text, start);
+      rPrev = measureCharRect(range, textNode, prev.start, prev.end, true);
+    }
+    if (rPrev && Math.abs(rPrev.top - rect.top) < tol) {
+      const prevMid = (rPrev.left + rPrev.right) * 0.5;
+      if (Math.abs(rectMid - prevMid) > 0.25) return rectMid < prevMid;
+    }
+  }
+  return fallbackRtl;
+}
+function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, checkUpstream) {
+  const len = text.length;
+  const tol = (lineHeightPx || 19) * 0.5;
   if (localPos < len) {
-    const code = text.charCodeAt(localPos);
-    const end = code >= 55296 && code <= 56319 && localPos + 1 < len ? localPos + 2 : localPos + 1;
-    range.setStart(textNode, localPos);
-    range.setEnd(textNode, end);
-    const r = rangeRectFor(range, false);
-    if (r) return { left: isRtl ? r.right : r.left, top: r.top, height: r.height };
+    const nextSpan = charSpanAt(text, localPos);
+    const rNext = measureCharRect(range, textNode, nextSpan.start, nextSpan.end, false);
+    if (rNext) {
+      let rPrev = null;
+      let prevSpan = null;
+      if (checkUpstream && localPos > 0) {
+        prevSpan = charSpanBefore(text, localPos);
+        rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
+        if (!rPrev && prevSpan.start > 0) {
+          prevSpan = charSpanBefore(text, prevSpan.start);
+          rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
+        }
+      }
+      const nextRtl = isCharRtlFromRange(
+        range,
+        textNode,
+        text,
+        nextSpan.start,
+        nextSpan.end,
+        rNext,
+        lineHeightPx,
+        isRtl,
+        checkUpstream ? rPrev : void 0,
+        void 0
+      );
+      const downstream = {
+        left: nextRtl ? rNext.right : rNext.left,
+        top: rNext.top,
+        height: rNext.height
+      };
+      if (rPrev && rNext.top - rPrev.top > tol) {
+        const prevRtl = isCharRtlFromRange(
+          range,
+          textNode,
+          text,
+          prevSpan.start,
+          prevSpan.end,
+          rPrev,
+          lineHeightPx,
+          isRtl,
+          void 0,
+          rNext
+        );
+        return {
+          downstream,
+          upstream: {
+            left: prevRtl ? rPrev.left : rPrev.right,
+            top: rPrev.top,
+            height: rPrev.height
+          },
+          twoPlace: true
+        };
+      }
+      return { downstream, upstream: null, twoPlace: false };
+    }
   }
   if (localPos > 0) {
-    const code = text.charCodeAt(localPos - 1);
-    const start = code >= 56320 && code <= 57343 && localPos >= 2 ? localPos - 2 : localPos - 1;
-    range.setStart(textNode, start);
-    range.setEnd(textNode, localPos);
-    const r = rangeRectFor(range, true);
-    if (r) return { left: isRtl ? r.left : r.right, top: r.top, height: r.height };
+    const prevSpan = charSpanBefore(text, localPos);
+    const rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
+    if (rPrev) {
+      const prevRtl = isCharRtlFromRange(
+        range,
+        textNode,
+        text,
+        prevSpan.start,
+        prevSpan.end,
+        rPrev,
+        lineHeightPx,
+        isRtl,
+        void 0,
+        void 0
+      );
+      return {
+        downstream: {
+          left: prevRtl ? rPrev.left : rPrev.right,
+          top: rPrev.top,
+          height: rPrev.height
+        },
+        upstream: null,
+        twoPlace: false
+      };
+    }
   }
   return null;
 }
@@ -1973,9 +2086,11 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     const start = Math.min(el.selectionStart ?? value.length, value.length);
     const glyphInfo = nextCaretGlyph(value, start);
     const split = !metrics.singleLine && start > 0 ? value.lastIndexOf("\n", start - 1) : -1;
+    const lineStart = split < 0 ? 0 : split + 1;
     let linePrefix;
     let lineText = "";
-    let localPos = 0;
+    const localPos = start - lineStart;
+    const atParagraphEnd = start >= value.length || value.charCodeAt(start) === 10;
     let useRange = false;
     if (split < 0) {
       setBefore("");
@@ -1985,18 +2100,16 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       setBefore(before === "" || before.endsWith("\n") ? before + MARKER_CHAR : before);
       linePrefix = value.slice(split + 1, start);
     }
-    if (metrics.needsSuffix) {
+    if (metrics.needsSuffix || !metrics.singleLine && localPos > 0 && !atParagraphEnd) {
       const nextNl = metrics.singleLine ? -1 : value.indexOf("\n", start);
-      const lineStart = split < 0 ? 0 : split + 1;
       lineText = nextNl < 0 ? value.slice(lineStart) : value.slice(lineStart, nextNl);
-      localPos = start - lineStart;
       useRange = lineText.length > 0 && !!setLine.node && typeof documentRef.createRange === "function";
       if (useRange) {
         setLine(lineText);
         setSuffix("");
       } else {
         setLine(linePrefix);
-        setSuffix(nextNl < 0 ? value.slice(start) : value.slice(start, nextNl));
+        setSuffix(metrics.needsSuffix ? nextNl < 0 ? value.slice(start) : value.slice(start, nextNl) : "");
       }
     } else {
       setLine(linePrefix);
@@ -2013,27 +2126,43 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     }
     syncMarkerHeight();
     setGlyph(glyphInfo.hasGlyph ? glyphInfo.glyph : "0");
+    const affinity = opts?.affinity || null;
+    const checkUpstream = !metrics.singleLine && !!affinity && !!affinity.mode && affinity.mode !== "downstream";
     const readRangeGeom = () => {
       if (!caretRange) caretRange = documentRef.createRange();
       const mirrorRect = mirror.getBoundingClientRect?.();
-      const pos = measureRangePos(caretRange, setLine.node, lineText, localPos, metrics.isRtl);
+      const pos = measureRangePos(
+        caretRange,
+        setLine.node,
+        lineText,
+        localPos,
+        metrics.isRtl,
+        metrics.lineHeightPx,
+        checkUpstream
+      );
       if (!mirrorRect || !pos) return null;
+      const toLocal = (p) => ({
+        rawLeft: p.left - (mirrorRect.left + metrics.borderLeft),
+        rawTop: p.top - (mirrorRect.top + metrics.borderTop) + (p.height - metrics.lineHeightPx) / 2
+      });
       return {
-        rawLeft: pos.left - (mirrorRect.left + metrics.borderLeft),
-        rawTop: pos.top - (mirrorRect.top + metrics.borderTop) + (pos.height - metrics.lineHeightPx) / 2
+        downstream: toLocal(pos.downstream),
+        upstream: pos.upstream ? toLocal(pos.upstream) : null,
+        twoPlace: !!pos.twoPlace
       };
     };
     const readGeom = () => {
-      const rangePos = useRange ? readRangeGeom() : null;
+      const rangeGeom = useRange ? readRangeGeom() : null;
       return {
         box: el.getBoundingClientRect(),
         glyphWidth: glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8,
         offsetH: el.offsetHeight || 0,
         offsetW: el.offsetWidth || 0,
         clientW: Number(el.clientWidth) || 0,
-        rawLeft: rangePos ? rangePos.rawLeft : marker.offsetLeft || 0,
-        rawTop: rangePos ? rangePos.rawTop : marker.offsetTop || 0,
-        usedRange: !!rangePos,
+        rawLeft: rangeGeom ? rangeGeom.downstream.rawLeft : marker.offsetLeft || 0,
+        rawTop: rangeGeom ? rangeGeom.downstream.rawTop : marker.offsetTop || 0,
+        rangeGeom,
+        usedRange: !!rangeGeom,
         scrollLeft: el.scrollLeft || 0,
         scrollTop: el.scrollTop || 0,
         lineClient: Number(lineBlock.clientWidth) || 0,
@@ -2052,28 +2181,60 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     }
     cachedOffsetW = Math.round(geom.offsetW);
     cachedClientW = Math.round(geom.clientW);
-    const contentRight = geom.lineClient > 0 ? geom.lineOrigin + geom.lineClient : geom.offsetW - metrics.borderLeft - metrics.borderRight - metrics.padRight - (metrics.gutter || 0);
-    const placed = geom.usedRange ? {
-      left: !metrics.singleLine && Number.isFinite(contentRight) ? Math.min(geom.rawLeft, contentRight) : geom.rawLeft,
-      top: geom.rawTop
-    } : endOfLineMarker({
-      markerLeft: geom.rawLeft,
-      markerTop: geom.rawTop,
-      lineHeight: metrics.lineHeightPx,
-      padLeft: metrics.padLeft,
-      padTop: metrics.padTop,
-      contentRight,
-      atEndOfLine: glyphInfo.atEndOfLine,
-      hasLineText: linePrefix.length > 0,
-      textAlign: metrics.textAlign,
-      direction: metrics.direction
-    });
     const line = caretLine(metrics, geom.offsetH);
     if (cachedWorld && cachedWorld.isConnected === false || cachedEditor && cachedEditor.isConnected === false) {
       cachedWorld = el?.closest?.(".pxd-world") || null;
       cachedEditor = el?.closest?.(".pxd-item__editor") || null;
     }
     const ancestor = plexusScaleFrom(cachedWorld, cachedEditor);
+    const contentRight = geom.lineClient > 0 ? geom.lineOrigin + geom.lineClient : geom.offsetW - metrics.borderLeft - metrics.borderRight - metrics.padRight - (metrics.gutter || 0);
+    let wrapAffinity = null;
+    let placed;
+    if (geom.usedRange) {
+      let chosen = geom.rangeGeom.downstream;
+      if (geom.rangeGeom.twoPlace && geom.rangeGeom.upstream && affinity) {
+        const up = geom.rangeGeom.upstream;
+        const down = geom.rangeGeom.downstream;
+        let pickUpstream = false;
+        if (affinity.mode === "upstream") {
+          pickUpstream = Number.isFinite(affinity.matchTop) ? Math.abs(up.rawTop - affinity.matchTop) <= metrics.lineHeightPx * 0.5 : true;
+        } else if (affinity.mode === "pointer" && Number.isFinite(affinity.clientY)) {
+          const scaleY = caretScale(geom.box.height, geom.offsetH, ancestor.sy, ancestor.known);
+          const halfH = line.height * scaleY / 2;
+          const upCenterY = geom.box.top + (metrics.borderTop + up.rawTop + line.top - geom.scrollTop) * scaleY + halfH;
+          const downCenterY = geom.box.top + (metrics.borderTop + down.rawTop + line.top - geom.scrollTop) * scaleY + halfH;
+          pickUpstream = Math.abs(affinity.clientY - upCenterY) < Math.abs(affinity.clientY - downCenterY);
+        } else if ((affinity.mode === "up" || affinity.mode === "down") && Number.isFinite(affinity.refTop)) {
+          const targetTop = affinity.mode === "up" ? affinity.refTop - metrics.lineHeightPx : affinity.refTop + metrics.lineHeightPx;
+          pickUpstream = Math.abs(up.rawTop - targetTop) < Math.abs(down.rawTop - targetTop);
+        }
+        if (pickUpstream) {
+          chosen = up;
+          wrapAffinity = "upstream";
+        } else {
+          wrapAffinity = "downstream";
+        }
+      }
+      let rangeLeft = chosen.rawLeft;
+      if (!metrics.singleLine && Number.isFinite(contentRight)) {
+        rangeLeft = Math.min(rangeLeft, contentRight);
+        if (metrics.isRtl) rangeLeft = Math.max(rangeLeft, metrics.padLeft);
+      }
+      placed = { left: rangeLeft, top: chosen.rawTop };
+    } else {
+      placed = endOfLineMarker({
+        markerLeft: geom.rawLeft,
+        markerTop: geom.rawTop,
+        lineHeight: metrics.lineHeightPx,
+        padLeft: metrics.padLeft,
+        padTop: metrics.padTop,
+        contentRight,
+        atEndOfLine: glyphInfo.atEndOfLine,
+        hasLineText: linePrefix.length > 0,
+        textAlign: metrics.textAlign,
+        direction: metrics.direction
+      });
+    }
     const rect = {
       ...projectCaretRect({
         box: geom.box,
@@ -2108,7 +2269,9 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       color: metrics.color,
       box: geom.box,
       el,
-      pos: start
+      pos: start,
+      markerTop: placed.top,
+      wrapAffinity
     };
     latestRect = rect;
     notify(rect);
@@ -3234,10 +3397,24 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
     dispose
   };
 }
+function isMacPlatform(win) {
+  const nav = win?.navigator || globalThis.navigator;
+  const plat = String(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
+  return /mac/i.test(plat);
+}
+function canBeTwoPlace(el) {
+  if (!el || el.tagName === "INPUT") return false;
+  const val = el.value;
+  if (!val) return false;
+  const pos = el.selectionStart;
+  if (typeof pos !== "number" || pos <= 0 || pos >= val.length) return false;
+  return val.charCodeAt(pos - 1) !== 10 && val.charCodeAt(pos) !== 10;
+}
 function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, painter, recorder } = {}) {
   const documentRef = doc || globalThis.document;
   const windowRef = win || documentRef?.defaultView || globalThis;
   const outcomes = recorder || createOutcomeRecorder();
+  const isMac = isMacPlatform(windowRef);
   let settings = typeof getSettings === "function" ? getSettings() || {} : {};
   let active = null;
   let disposed = false;
@@ -3249,6 +3426,13 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let framePing = false;
   let dirty = false;
   let focusPulse = false;
+  const lastPlaced = { el: null, pos: -1, len: -1, top: 0, y: 0, bottom: 0 };
+  const prevPlaced = { el: null, pos: -1, len: -1, top: 0 };
+  const pendingHint = { mode: "", clientY: 0, refTop: 0, matchTop: NaN };
+  const savedUpstream = { el: null, pos: -1, len: -1 };
+  const affinityMeasureOpts = { verified: true, affinity: null };
+  let pendingKeyupMove = false;
+  let lastChangeWasInput = false;
   const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
   let paletteOpen = readPaletteOpen();
   let paletteTrustQuery = true;
@@ -3258,6 +3442,26 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let measuredColorEl = null;
   let measuredColor = "";
   const showOpts = { ping: false, focusPulse: false, clip: void 0 };
+  const clearSavedUpstream = () => {
+    savedUpstream.el = null;
+    savedUpstream.pos = -1;
+    savedUpstream.len = -1;
+  };
+  const clearWrapAffinity = () => {
+    lastPlaced.el = null;
+    lastPlaced.pos = -1;
+    lastPlaced.len = -1;
+    prevPlaced.el = null;
+    prevPlaced.pos = -1;
+    prevPlaced.len = -1;
+    pendingHint.mode = "";
+    pendingHint.matchTop = NaN;
+    clearSavedUpstream();
+    pendingKeyupMove = false;
+    lastChangeWasInput = false;
+  };
+  const isSavedUpstreamFor = (el) => savedUpstream.el === el && savedUpstream.len === (el?.value?.length ?? -1) && savedUpstream.pos === (el?.selectionStart ?? -1);
+  const pointerOutsideCaretLine = (clientY) => lastPlaced.el !== null && (clientY < lastPlaced.y - 0.5 || clientY > lastPlaced.bottom + 0.5);
   const perf = windowRef?.performance || globalThis.performance;
   const now = typeof perf?.now === "function" ? () => perf.now() : null;
   const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -3456,6 +3660,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     composing = false;
     active = null;
     clearRemembered();
+    clearWrapAffinity();
     measuredColorEl = null;
     measuredColor = "";
     focusPulse = false;
@@ -3482,6 +3687,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       hide();
       selection.clear();
       clearRemembered();
+      clearWrapAffinity();
       outcomes.recordNonHost(target && target.isConnected !== false ? target : null, documentRef);
       return;
     }
@@ -3498,6 +3704,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       follow(null);
       hide();
       clearRemembered();
+      pendingHint.mode = "";
+      pendingHint.matchTop = NaN;
       outcomes.record(target, "none", covered ? DIAG_REASONS.COVERED_PANEL : DIAG_REASONS.PALETTE_OPEN, documentRef);
       return;
     }
@@ -3515,6 +3723,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       hide();
       selection.paint(target, selColor, textColor, dark);
       clearRemembered();
+      pendingHint.mode = "";
+      pendingHint.matchTop = NaN;
+      clearSavedUpstream();
       outcomes.record(target, "none", DIAG_REASONS.SELECTION, documentRef);
       return;
     }
@@ -3525,13 +3736,55 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       stopSettle();
       hide();
       clearRemembered();
+      pendingHint.mode = "";
+      pendingHint.matchTop = NaN;
       outcomes.record(target, "none", DIAG_REASONS.WINDOW_BLUR, documentRef);
       return;
     }
     blockedTarget = null;
     active = target;
     follow(target);
-    const rect = measurer.measure(target, VERIFIED_MEASURE_OPTS);
+    const hadHint = !!pendingHint.mode;
+    let measureOpts = VERIFIED_MEASURE_OPTS;
+    if (hadHint) {
+      affinityMeasureOpts.affinity = pendingHint;
+      measureOpts = affinityMeasureOpts;
+    } else if (isSavedUpstreamFor(target)) {
+      affinityMeasureOpts.affinity = UPSTREAM_AFFINITY;
+      measureOpts = affinityMeasureOpts;
+    }
+    const rect = measurer.measure(target, measureOpts);
+    pendingHint.mode = "";
+    pendingHint.matchTop = NaN;
+    if (rect) {
+      const curLen = target.value?.length ?? -1;
+      const curPos = rect.pos ?? (target.selectionStart ?? -1);
+      if (lastPlaced.el === target && lastPlaced.pos !== curPos) {
+        prevPlaced.el = lastPlaced.el;
+        prevPlaced.pos = lastPlaced.pos;
+        prevPlaced.len = lastPlaced.len;
+        prevPlaced.top = lastPlaced.top;
+        pendingKeyupMove = !hadHint;
+      } else if (lastPlaced.el !== target) {
+        prevPlaced.el = null;
+        prevPlaced.pos = -1;
+        prevPlaced.len = -1;
+        pendingKeyupMove = false;
+      }
+      lastPlaced.el = target;
+      lastPlaced.pos = curPos;
+      lastPlaced.len = curLen;
+      lastPlaced.top = Number.isFinite(rect.markerTop) ? rect.markerTop : 0;
+      lastPlaced.y = rect.y;
+      lastPlaced.bottom = rect.y + (rect.height || 0);
+      if (rect.wrapAffinity === "upstream") {
+        savedUpstream.el = target;
+        savedUpstream.pos = curPos;
+        savedUpstream.len = curLen;
+      } else if (savedUpstream.el === target && (savedUpstream.pos !== curPos || savedUpstream.len !== curLen || rect.wrapAffinity === "downstream")) {
+        clearSavedUpstream();
+      }
+    }
     followedBox = rect?.box || null;
     if (rect?.color) {
       measuredColorEl = target;
@@ -3672,6 +3925,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       painter.demoteTopLayer?.();
     }
     resetHostCaches();
+    clearWrapAffinity();
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
     blockedTarget = null;
@@ -3824,6 +4078,11 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     if (composing) return;
+    clearSavedUpstream();
+    pendingHint.mode = "";
+    pendingHint.matchTop = NaN;
+    pendingKeyupMove = false;
+    lastChangeWasInput = true;
     schedule(true);
   };
   const onCompositionStart = (event) => {
@@ -3843,18 +4102,88 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     schedule(true);
   };
   const onRefreshEvent = (event) => {
-    if (event?.type !== "selectionchange") noteUserInput(event);
+    const type = event?.type;
+    if (type !== "selectionchange") noteUserInput(event);
     if (composing) return;
-    if (event?.type === "keyup" && (event.altKey || event.ctrlKey || event.metaKey || MOVING_KEYS.has(event.key))) {
+    if (type === "keyup" && (event.altKey || event.ctrlKey || event.metaKey || MOVING_KEYS.has(event.key))) {
       settle();
+    }
+    const target = documentRef.activeElement;
+    let forceRemeasure = false;
+    if (type === "selectionchange") {
+      if (target && (target !== lastPlaced.el || (target.selectionStart ?? -1) !== lastPlaced.pos || (target.value?.length ?? -1) !== lastPlaced.len)) {
+        clearSavedUpstream();
+        lastChangeWasInput = false;
+      }
+    } else if (type === "mouseup") {
+      if (typeof event.clientY === "number" && target && target.isConnected !== false && target !== skippedNonHost && isTextTarget(target) && (!event.target || event.target === target || target.contains?.(event.target))) {
+        pendingHint.mode = "pointer";
+        pendingHint.clientY = event.clientY;
+        pendingHint.matchTop = NaN;
+        pendingKeyupMove = false;
+        if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target) && pointerOutsideCaretLine(event.clientY)) {
+          forceRemeasure = true;
+        }
+      }
+    } else if (type === "keyup" && target && target.tagName === "TEXTAREA" && target !== skippedNonHost && isTextTarget(target)) {
+      const key = event.key;
+      const curPos = target.selectionStart ?? -1;
+      const curLen = target.value?.length ?? -1;
+      if (key === "End" || isMac && event.metaKey && key === "ArrowRight" || isMac && event.ctrlKey && (key === "e" || key === "E")) {
+        pendingHint.mode = "upstream";
+        pendingHint.matchTop = NaN;
+        pendingKeyupMove = false;
+        if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target) && !isSavedUpstreamFor(target)) {
+          forceRemeasure = true;
+        }
+      } else if (isMac && key === "Meta" && !lastChangeWasInput && canBeTwoPlace(target)) {
+        let matchTop = NaN;
+        if (lastPlaced.el === target && lastPlaced.len === curLen && lastPlaced.pos !== curPos && curPos > lastPlaced.pos) {
+          matchTop = lastPlaced.top;
+        } else if (pendingKeyupMove && prevPlaced.el === target && prevPlaced.len === curLen && curPos > prevPlaced.pos) {
+          matchTop = prevPlaced.top;
+        }
+        pendingKeyupMove = false;
+        if (Number.isFinite(matchTop)) {
+          pendingHint.mode = "upstream";
+          pendingHint.matchTop = matchTop;
+          if (target === lastEl && sameTargetSig(target) && !blockedTarget && !isSavedUpstreamFor(target)) {
+            forceRemeasure = true;
+          }
+        }
+      } else if (key === "ArrowUp" || key === "ArrowDown") {
+        let refTop = NaN;
+        if (lastPlaced.el === target && lastPlaced.pos !== curPos) {
+          refTop = lastPlaced.top;
+        } else if (pendingKeyupMove && prevPlaced.el === target) {
+          refTop = prevPlaced.top;
+        }
+        pendingKeyupMove = false;
+        if (Number.isFinite(refTop)) {
+          pendingHint.mode = key === "ArrowUp" ? "up" : "down";
+          pendingHint.refTop = refTop;
+          pendingHint.matchTop = NaN;
+          if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
+            forceRemeasure = true;
+          }
+        }
+      } else if (key === "Home" || key === "ArrowLeft" || key === "ArrowRight") {
+        const wasUpstream = isSavedUpstreamFor(target);
+        clearSavedUpstream();
+        pendingHint.mode = "";
+        pendingHint.matchTop = NaN;
+        pendingKeyupMove = false;
+        if (wasUpstream && target === lastEl && sameTargetSig(target) && !blockedTarget) {
+          forceRemeasure = true;
+        }
+      }
     }
     if (frame && dirty) {
       framePing = true;
       return;
     }
-    const target = documentRef.activeElement;
-    if (target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
-      if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
+    if (!forceRemeasure && target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
+      if (type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }
     schedule(true);
@@ -3884,7 +4213,19 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const onPointerMove = (event) => {
     if (followed && event?.buttons) settle();
   };
-  const onPointerUp = () => {
+  const onPointerUp = (event) => {
+    if (typeof event?.clientY === "number") {
+      const target = documentRef.activeElement;
+      if (target && target.isConnected !== false && target !== skippedNonHost && isTextTarget(target) && (!event.target || event.target === target || target.contains?.(event.target))) {
+        pendingHint.mode = "pointer";
+        pendingHint.clientY = event.clientY;
+        pendingHint.matchTop = NaN;
+        pendingKeyupMove = false;
+        if (!frame && target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target) && pointerOutsideCaretLine(event.clientY)) {
+          schedule(true);
+        }
+      }
+    }
     if (followed) settle();
   };
   const onFullscreenChange = () => {
@@ -4190,6 +4531,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     selection.clear();
     painter.dispose();
     active = null;
+    clearWrapAffinity();
     resetHostCaches();
   };
   const diagnose = () => outcomes.snapshot(documentRef.activeElement, documentRef);
@@ -4245,7 +4587,7 @@ function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, get
     recorder
   });
 }
-var DIAG_REASONS, RECENT_OUTCOMES_MAX, MAX_FIELD_LABEL, CHAT_CONTAINER_SELECTOR, COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY, DARK_SURFACE_RGB, LIGHT_SURFACE_RGB, VERIFIED_MEASURE_OPTS;
+var DIAG_REASONS, RECENT_OUTCOMES_MAX, MAX_FIELD_LABEL, CHAT_CONTAINER_SELECTOR, COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY, DARK_SURFACE_RGB, LIGHT_SURFACE_RGB, VERIFIED_MEASURE_OPTS, UPSTREAM_AFFINITY;
 var init_caret_lite = __esm({
   "src/caret-lite.js"() {
     init_caret_measure();
@@ -4301,6 +4643,7 @@ var init_caret_lite = __esm({
     DARK_SURFACE_RGB = [24, 32, 38];
     LIGHT_SURFACE_RGB = [255, 255, 255];
     VERIFIED_MEASURE_OPTS = Object.freeze({ verified: true });
+    UPSTREAM_AFFINITY = Object.freeze({ mode: "upstream" });
   }
 });
 
