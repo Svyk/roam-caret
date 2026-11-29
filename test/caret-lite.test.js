@@ -2356,7 +2356,7 @@ test("a block inserted above the focused field moves the caret with it", () => {
   raf.flush();
   raf.drain();
   assert.ok(observer.targets.has(article), "the content root around the field is watched");
-  assert.ok(!observer.targets.has(scroller), "not the scroll container itself");
+  assert.ok(observer.targets.has(scroller), "the scroll container in the clip chain is also watched");
   assert.deepEqual(translateOf(lite.overlay), { x: 108, y: 308 });
 
   // Content grows elsewhere: the field did not move, so no measure.

@@ -5252,3 +5252,167 @@ test("R5-2: passive capture keydown listener reads only allowed event fields and
     assert.equal(env.docListeners.some((l) => l.type === "keydown"), false, `${platform}: dispose removes keydown listener`);
   }
 });
+
+test("R5-4: existing ResizeObserver watches focused field's clip chain on focus, unobserves on blur, does nothing per key, and drops _frameClip when scroller shrinks or grows", () => {
+  const env = createFakeEnv();
+  const origNow = performance.now;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+  let fakeNow = 1000;
+  let nextId = 1;
+  const queue = new Map();
+  performance.now = () => fakeNow;
+  env.win.performance = { now: () => fakeNow };
+  env.win.requestAnimationFrame = (cb) => { const id = nextId++; queue.set(id, cb); return id; };
+  env.win.cancelAnimationFrame = (id) => { queue.delete(id); };
+  globalThis.requestAnimationFrame = env.win.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = env.win.cancelAnimationFrame;
+
+  const runOneFrame = () => {
+    fakeNow += 16;
+    const batch = [...queue.entries()];
+    queue.clear();
+    for (const [, cb] of batch) cb(fakeNow);
+  };
+
+  try {
+    let scrollerBottom = 500;
+    const scroller = makeChainNode({
+      tagName: "DIV",
+      className: "rm-article-wrapper",
+      parent: env.body,
+    });
+    scroller.getBoundingClientRect = () => ({
+      left: 0,
+      top: 50,
+      right: 800,
+      bottom: scrollerBottom,
+      width: 800,
+      height: scrollerBottom - 50,
+    });
+    const flow = makeChainNode({
+      tagName: "DIV",
+      className: "rm-block-children",
+      parent: scroller,
+    });
+    const origComputed = env.win.getComputedStyle;
+    env.win.getComputedStyle = (el) => {
+      if (el === scroller) return { overflowX: "visible", overflowY: "auto", position: "static", zIndex: "auto", display: "block" };
+      return origComputed ? origComputed(el) : { overflowX: "visible", overflowY: "visible", position: "static", zIndex: "auto", display: "block" };
+    };
+    const block = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: flow,
+      doc: env.doc,
+      box: { left: 100, top: 200, width: 300, height: 40 },
+    });
+    block.value = "hello";
+    block.selectionStart = 5;
+    block.selectionEnd = 5;
+
+    const subs = new Set();
+    let latestRect = null;
+    const measurer = {
+      measure(el) {
+        const b = el.getBoundingClientRect();
+        const rect = {
+          x: b.left + (el.selectionStart || 0) * 8,
+          y: b.top + 4,
+          width: 8,
+          height: 19,
+          visible: true,
+          glyph: "",
+          color: "rgb(20, 20, 20)",
+          fontSize: "14px",
+          fontFamily: "Inter",
+          box: b,
+          el,
+          pos: el.selectionStart ?? 0,
+        };
+        latestRect = rect;
+        for (const fn of subs) fn(rect);
+        return rect;
+      },
+      latest() { return latestRect; },
+      clear() { latestRect = null; for (const fn of subs) fn(null); },
+      subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+      invalidate() {},
+    };
+
+    const settings = { ...DEFAULTS, cursorStyle: "Box", smoothEnabled: true, energyEffect: true, hideNativeCaret: true };
+    const engine = new CursorEngine({ settings, doc: env.doc, measurer });
+    const follower = installCanvasCaret({
+      doc: env.doc,
+      win: env.win,
+      measurer,
+      getSettings: () => settings,
+      getEngine: () => engine,
+    });
+    engine.start();
+
+    assert.equal(env.resizeObservers.length, 1, "still uses the single existing ResizeObserver");
+    const ro = env.resizeObservers[0];
+    let observeCalls = 0;
+    const origObserve = ro.observe.bind(ro);
+    ro.observe = (...args) => { observeCalls += 1; return origObserve(...args); };
+
+    // Focus observes field, flow root, and clip chain (scroller).
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    env.fireWin("focusin", { target: block });
+    runOneFrame();
+    runOneFrame();
+
+    assert.ok(ro.targets.has(block), "observes focused field");
+    assert.ok(ro.targets.has(flow), "observes flow root");
+    assert.ok(ro.targets.has(scroller), "observes clip chain scroller");
+    assert.equal(engine.canvasWrapper.style.height, "450px", "initial clip wrapper height is 450px");
+
+    // Typing does 0 ResizeObserver.observe calls.
+    observeCalls = 0;
+    for (let i = 0; i < 5; i += 1) {
+      block.value += "a";
+      block.selectionStart = block.value.length;
+      block.selectionEnd = block.value.length;
+      env.fireDoc("input", { target: block, isTrusted: true });
+      env.fireDoc("selectionchange", {});
+      runOneFrame();
+    }
+    assert.equal(observeCalls, 0, "typing does 0 ResizeObserver.observe calls per key");
+
+    // 1. Scroller shrinks to bottom=300 (caret at y=204 still visible, field box unchanged!):
+    //    _frameClip drops and canvas wrapper shrinks from 450px to 250px!
+    scrollerBottom = 300;
+    ro.fire(scroller, 800, 250);
+    runOneFrame();
+    assert.equal(engine.canvasWrapper.style.height, "250px", "canvas clip updates immediately when scroller shrinks without moving field");
+
+    // 2. Scroller shrinks further to bottom=180 (above caret at y=204, field box unchanged!):
+    //    custom caret hides (measurer cleared) and browser fallback takes over!
+    scrollerBottom = 180;
+    ro.fire(scroller, 800, 130);
+    runOneFrame();
+    assert.equal(measurer.latest(), null, "custom caret hides when scroller shrinks past caret");
+
+    // 3. Scroller grows back to bottom=600 (field box still unchanged!):
+    //    _frameClip drops, caret reappears, and wrapper expands to 550px!
+    scrollerBottom = 600;
+    ro.fire(scroller, 800, 550);
+    runOneFrame();
+    assert.ok(measurer.latest(), "custom caret reappears when scroller grows back");
+    assert.equal(engine.canvasWrapper.style.height, "550px", "canvas clip expands immediately when scroller grows");
+
+    // 4. Blur unobserves field, flow root, and clip chain.
+    env.doc.activeElement = env.body;
+    env.fireDoc("focusout", { target: block, relatedTarget: null });
+    assert.equal(ro.targets.size, 0, "blur unobserves field, flow root, and all clip chain nodes");
+
+    follower.dispose();
+    engine.stop();
+  } finally {
+    performance.now = origNow;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCaf;
+  }
+});

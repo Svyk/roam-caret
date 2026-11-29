@@ -1195,6 +1195,16 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
     return clip;
   };
 
+  const invalidateClip = () => {
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    if (!engine) return;
+    if ("_frameClip" in engine) {
+      engine._frameClip = undefined;
+      engine._frameClipFor = null;
+    }
+    engine.markActivity?.();
+  };
+
   const hide = () => {
     const engine = typeof getEngine === "function" ? getEngine() : null;
     if (engine && "_frameClip" in engine) {
@@ -1279,6 +1289,7 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
     show,
     hide,
     readClip,
+    invalidateClip,
     bindBeforeFrame,
     demoteTopLayer,
     ownsElement: (node) => {
@@ -1613,24 +1624,44 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
   };
 
-  // One ResizeObserver on the focused host. A host that changes size after
-  // the key (Chief of Staff autosize) or after focus (Find or Create widening)
-  // is measured once more against its new box.
+  // One ResizeObserver on the focused host, its flow root, and its clip chain.
+  // A host that changes size after the key, content above it that shifts it, or
+  // an ancestor scroller that shrinks/grows around it is caught without per-key work.
   let followed = null;
   let followedBox = null;
   let followedFlow = null;
+  const followedClips = new Set();
+  const followedObserved = new Set();
   let resizeObserver = null;
 
   const follow = (el) => {
     if (el === followed) return;
     const flow = el && resizeObserver ? flowRootOf(el, documentRef, windowRef) : null;
+    let clips = [];
+    if (el && resizeObserver) {
+      if (el !== clipFor) {
+        clipFor = el;
+        clipChain = resolveClipChain(el, documentRef, windowRef);
+      }
+      clips = clipChain;
+    }
+    const nextObserved = new Set();
+    if (el) nextObserved.add(el);
+    if (flow) nextObserved.add(flow);
+    for (const node of clips) nextObserved.add(node);
     try {
-      if (followed) resizeObserver?.unobserve(followed);
-      if (followedFlow && followedFlow !== flow) resizeObserver?.unobserve(followedFlow);
-      if (el) resizeObserver?.observe(el, { box: "border-box" });
-      if (flow && flow !== followedFlow) resizeObserver?.observe(flow, { box: "border-box" });
+      for (const node of followedObserved) {
+        if (!nextObserved.has(node)) resizeObserver?.unobserve(node);
+      }
+      for (const node of nextObserved) {
+        if (!followedObserved.has(node)) resizeObserver?.observe(node, { box: "border-box" });
+      }
     } catch {
     }
+    followedObserved.clear();
+    for (const node of nextObserved) followedObserved.add(node);
+    followedClips.clear();
+    for (const node of clips) followedClips.add(node);
     followed = el;
     followedFlow = flow;
     followedBox = null;
@@ -2030,11 +2061,21 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (composing) return;
     let entry = null;
     let flowMoved = false;
+    let clipResized = false;
     for (const item of entries || []) {
       if (item?.target === followed) entry = item;
-      else if (item?.target && item.target === followedFlow) flowMoved = true;
+      if (item?.target && item.target === followedFlow) flowMoved = true;
+      if (item?.target && followedClips.has(item.target)) clipResized = true;
+    }
+    if (clipResized) {
+      painter.invalidateClip?.();
     }
     if (!entry) {
+      if (clipResized && documentRef.activeElement === followed) {
+        invalidateHitTest();
+        measureAndApply(followed, false);
+        return;
+      }
       // The content around the field changed size: one box read, and a
       // measure only if the field itself moved.
       if (!flowMoved || documentRef.activeElement !== followed) return;
@@ -2046,7 +2087,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     const size = entry.borderBoxSize?.[0] || entry.borderBoxSize;
     const box = followedBox;
     const widthSame = !!(size && box) && sameSize(size.inlineSize, box.width);
-    if (widthSame && sameSize(size.blockSize, box.height)) return;
+    if (!clipResized && widthSame && sameSize(size.blockSize, box.height)) return;
     // A new width can rewrap the mirror, so copy the host's style again.
     if (!widthSame) measurer.invalidate?.();
     if (documentRef.activeElement !== followed) return;
@@ -2697,6 +2738,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     followed = null;
     followedFlow = null;
     followedBox = null;
+    followedClips.clear();
+    followedObserved.clear();
     try {
       portalObserver?.disconnect();
     } catch {
