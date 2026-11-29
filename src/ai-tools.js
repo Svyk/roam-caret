@@ -19,7 +19,7 @@ const MAX_STYLE_NAME = 48;
 const INERT_KEYS = new Set(["overlayFlicker", "idleDrift"]);
 export const TOOL_LOOK_KEYS = Object.freeze(LOOK_KEYS.filter((key) => !INERT_KEYS.has(key)));
 
-const GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow, showChar and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
+const GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
 
 export const LOOK_DESCRIPTIONS = Object.freeze({
   cursorStyle: "Caret shape.",

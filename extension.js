@@ -1362,7 +1362,7 @@ function buildDepotPanel({
     {
       id: "cs-width",
       name: "Width (px)",
-      description: "Line and Beam. A Line with Glow and Show letter off uses the browser's own 1px caret.",
+      description: "Line and Beam. A Line with Glow off and no effects uses the browser's own 1px caret.",
       action: {
         type: "input",
         placeholder: "3",
@@ -2208,7 +2208,7 @@ function createTopLayerPromoter(getElement) {
   };
 }
 function isPlainLine(settings) {
-  return !!settings && settings.cursorStyle === "Line" && !settings.glow && !settings.showChar && !settings.gradientEnabled && !needsCanvas(settings);
+  return !!settings && settings.cursorStyle === "Line" && !settings.glow && !settings.gradientEnabled && !needsCanvas(settings);
 }
 function axisScale(value) {
   const n = Number(value);
@@ -6590,7 +6590,7 @@ var EXTENSION_TOOLS_KEY = "roam-caret";
 var MAX_STYLE_NAME = 48;
 var INERT_KEYS = /* @__PURE__ */ new Set(["overlayFlicker", "idleDrift"]);
 var TOOL_LOOK_KEYS = Object.freeze(LOOK_KEYS.filter((key) => !INERT_KEYS.has(key)));
-var GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow, showChar and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
+var GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
 var LOOK_DESCRIPTIONS = Object.freeze({
   cursorStyle: "Caret shape.",
   colorDark: "Caret colour when Roam is dark. Hex like #39ff14.",

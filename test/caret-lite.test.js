@@ -1038,11 +1038,11 @@ test("glow uses two rgba layers from hexToRgba", () => {
   assert.equal(shadow.split(",").length >= 2, true);
 });
 
-test("isPlainLine: Line with glow, letter, gradient and effects off", () => {
+test("isPlainLine: Line with glow, gradient and effects off (even with showChar left on)", () => {
   const base = { cursorStyle: "Line", glow: false, showChar: false, gradientEnabled: false };
   assert.equal(isPlainLine(base), true);
   assert.equal(isPlainLine({ ...base, glow: true }), false);
-  assert.equal(isPlainLine({ ...base, showChar: true }), false);
+  assert.equal(isPlainLine({ ...base, showChar: true }), true, "showChar only draws inside a solid Box");
   assert.equal(isPlainLine({ ...base, gradientEnabled: true }), false);
   assert.equal(isPlainLine({ ...base, smear: true }), false);
   assert.equal(isPlainLine({ ...base, cursorStyle: "Beam" }), false);

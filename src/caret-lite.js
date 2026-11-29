@@ -229,7 +229,6 @@ export function isPlainLine(settings) {
   return !!settings
     && settings.cursorStyle === "Line"
     && !settings.glow
-    && !settings.showChar
     && !settings.gradientEnabled
     && !needsCanvas(settings);
 }
