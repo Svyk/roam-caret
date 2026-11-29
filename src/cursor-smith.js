@@ -224,17 +224,23 @@ var CANVAS_EFFECT_KEYS = Object.freeze([
   "idleFadeEnabled",
   "soundEnabled"
 ]);
-function needsCanvas(settings) {
-  if (!settings) return false;
+function canvasBecause(settings) {
+  if (!settings) return [];
+  const reasons = [];
   for (const key of CANVAS_EFFECT_KEYS) {
     if (settings[key] !== true) continue;
     if (key === "smear" && settings.cursorStyle === "Beam") continue;
     if (key === "lineSerifs" && settings.cursorStyle !== "Line") continue;
     if (key === "blinkBreathing" && settings.blinkingEnabled === false) continue;
     if ((key === "thunderstrike" || key === "backspaceDisintegrate") && settings.flameTrail !== true) continue;
-    return true;
+    reasons.push(key);
   }
-  return settings.moveDelayMs > 0;
+  if (settings.moveDelayMs > 0) reasons.push("moveDelayMs");
+  return reasons;
+}
+__name(canvasBecause, "canvasBecause");
+function needsCanvas(settings) {
+  return canvasBecause(settings).length > 0;
 }
 __name(needsCanvas, "needsCanvas");
 var STRUCTURAL = /* @__PURE__ */ new Set(["enabled", "activePreset", "hideNativeCaret", "hideOnWindowBlur", "schemaVersion"]);
@@ -706,6 +712,7 @@ export {
   DEFAULTS,
   SCHEMA_VERSION,
   CANVAS_EFFECT_KEYS,
+  canvasBecause,
   needsCanvas,
   STRUCTURAL,
   LOOK_KEYS,

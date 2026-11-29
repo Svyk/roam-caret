@@ -54,17 +54,22 @@ function nearestTailwind(hex) {
   }
   return best;
 }
-function needsCanvas(settings) {
-  if (!settings) return false;
+function canvasBecause(settings) {
+  if (!settings) return [];
+  const reasons = [];
   for (const key of CANVAS_EFFECT_KEYS) {
     if (settings[key] !== true) continue;
     if (key === "smear" && settings.cursorStyle === "Beam") continue;
     if (key === "lineSerifs" && settings.cursorStyle !== "Line") continue;
     if (key === "blinkBreathing" && settings.blinkingEnabled === false) continue;
     if ((key === "thunderstrike" || key === "backspaceDisintegrate") && settings.flameTrail !== true) continue;
-    return true;
+    reasons.push(key);
   }
-  return settings.moveDelayMs > 0;
+  if (settings.moveDelayMs > 0) reasons.push("moveDelayMs");
+  return reasons;
+}
+function needsCanvas(settings) {
+  return canvasBecause(settings).length > 0;
 }
 function migrateLegacyKeys(src) {
   if (!src || typeof src !== "object" || Array.isArray(src)) return {};
@@ -433,6 +438,7 @@ var init_cursor_smith = __esm({
       "idleFadeEnabled",
       "soundEnabled"
     ]);
+    __name(canvasBecause, "canvasBecause");
     __name(needsCanvas, "needsCanvas");
     STRUCTURAL = /* @__PURE__ */ new Set(["enabled", "activePreset", "hideNativeCaret", "hideOnWindowBlur", "schemaVersion"]);
     LOOK_KEYS = Object.freeze(Object.keys(DEFAULTS).filter((k) => !STRUCTURAL.has(k)));
@@ -2088,6 +2094,147 @@ function isPasswordField(el) {
   const type = String(el.type || el.getAttribute?.("type") || "").toLowerCase();
   return type === "password";
 }
+function isReadOnlyOrDisabledField(el) {
+  if (!el) return false;
+  if (el.readOnly === true || el.disabled === true) return true;
+  if (typeof el.hasAttribute === "function") {
+    if (el.hasAttribute("readonly") || el.hasAttribute("disabled")) return true;
+  }
+  return matchesSafe(el, ":disabled");
+}
+function isContentEditableField(el) {
+  if (!el) return false;
+  if (el.isContentEditable === true) return true;
+  const attr = String(el.getAttribute?.("contenteditable") ?? "").toLowerCase();
+  return attr === "true" || attr === "plaintext-only";
+}
+function isBlockTextarea(el) {
+  if (!el || String(el.tagName || "").toUpperCase() !== "TEXTAREA") return false;
+  if (el.classList?.contains?.("rm-block__input")) return true;
+  if (String(el.className || "").split(/\s+/).includes("rm-block__input")) return true;
+  return String(el.id || "").startsWith("block-input-");
+}
+function isChatField(el) {
+  if (!el || el.nodeType !== 1) return false;
+  try {
+    if (el.closest?.(CHAT_CONTAINER_SELECTOR)) return true;
+  } catch {
+  }
+  const label = String(el.getAttribute?.("aria-label") || el.getAttribute?.("placeholder") || el.placeholder || "");
+  return /\b(chat|ask|message)\b/i.test(label);
+}
+function describeField(el, doc) {
+  if (!el || el.nodeType !== 1 || el === doc?.body || el === doc?.documentElement) return null;
+  const tag = String(el.tagName || "").toUpperCase();
+  const editable = isContentEditableField(el);
+  if (tag !== "INPUT" && tag !== "TEXTAREA" && !editable) return null;
+  const block = isBlockTextarea(el);
+  const kind = block ? "block" : tag === "INPUT" ? "input" : "textarea";
+  let where = "other";
+  const inSel = (sel) => {
+    try {
+      return !!el.closest?.(sel);
+    } catch {
+      return false;
+    }
+  };
+  if (inSel(STUDIO_SELECTOR)) where = "studio";
+  else if (inSel(IN_PALETTE_SELECTOR)) where = "command palette";
+  else if (inSel(".rm-settings")) where = "settings";
+  else if (inSel("dialog, .bp3-dialog, .bp3-overlay-content, [role='dialog']")) where = "dialog";
+  else if (inSel(".rm-topbar")) where = "top bar";
+  else if (inSel("#right-sidebar, .rm-right-sidebar, #roam-right-sidebar-content")) where = "right sidebar";
+  else if (inSel(".roam-article, .roam-body-main, .rm-page-ref-brackets, .rm-block") || block) where = "page";
+  const top = topLayerAncestor(el);
+  const topLayer = isInnerTopLayer(top, doc);
+  const out = { kind, where, topLayer };
+  if (tag === "INPUT") {
+    const rawType = el.type || el.getAttribute?.("type") || "text";
+    out.type = String(rawType).toLowerCase();
+  } else if (editable) {
+    out.type = "contenteditable";
+  }
+  const rawLabel = el.getAttribute?.("aria-label") || el.getAttribute?.("placeholder") || el.placeholder || "";
+  const cleanLabel = String(rawLabel).replace(/\s+/g, " ").trim();
+  if (cleanLabel) out.label = [...cleanLabel].slice(0, MAX_FIELD_LABEL).join("");
+  return out;
+}
+function classifyNonHost(el, doc) {
+  const field = describeField(el, doc);
+  if (!field) return { field: null, caret: "none", reason: DIAG_REASONS.NO_FIELD };
+  if (isPasswordField(el)) return { field, caret: "browser", reason: DIAG_REASONS.PASSWORD };
+  if (isReadOnlyOrDisabledField(el)) return { field, caret: "none", reason: DIAG_REASONS.READONLY };
+  if (isSkippedHost(el)) return { field, caret: "browser", reason: DIAG_REASONS.ROAM_GRID };
+  return { field, caret: "browser", reason: DIAG_REASONS.UNMEASURABLE };
+}
+function createOutcomeRecorder() {
+  const elIds = /* @__PURE__ */ new WeakMap();
+  let nextId = 1;
+  let lastSig = "";
+  let lastElId = 0;
+  let current = null;
+  const recent = [];
+  const idOf = (el) => {
+    if (!el || typeof el !== "object") return 0;
+    let id = elIds.get(el);
+    if (!id) {
+      id = nextId++;
+      elIds.set(el, id);
+    }
+    return id;
+  };
+  const record = (el, caret, reason, doc) => {
+    const id = idOf(el);
+    const sig = `${id}|${caret}|${reason}`;
+    if (sig === lastSig) return;
+    lastSig = sig;
+    lastElId = id;
+    const field = describeField(el, doc);
+    const inChat = field ? isChatField(el) : false;
+    const at = Date.now();
+    current = { field, caret, reason, at, inChat };
+    if (!field) return;
+    const dedupe = `${JSON.stringify(field)}|${caret}|${reason}`;
+    const existing = recent.findIndex((item) => item._dedupe === dedupe);
+    if (existing >= 0) recent.splice(existing, 1);
+    recent.unshift({ field, caret, reason, at, _dedupe: dedupe });
+    if (recent.length > RECENT_OUTCOMES_MAX) recent.length = RECENT_OUTCOMES_MAX;
+  };
+  const recordNonHost = (el, doc) => {
+    const id = idOf(el);
+    const quickCaret = !el || el === doc?.body || el === doc?.documentElement ? "none" : "check";
+    if (quickCaret === "none") {
+      record(null, "none", DIAG_REASONS.NO_FIELD, doc);
+      return;
+    }
+    const { caret, reason } = classifyNonHost(el, doc);
+    record(el, caret, reason, doc);
+  };
+  const snapshot = (activeEl, doc) => {
+    const nowMs = Date.now();
+    let nowOut = current ? { field: current.field, caret: current.caret, reason: current.reason } : null;
+    let nowInChat = !!current?.inChat;
+    if (activeEl !== void 0) {
+      const activeId = idOf(activeEl);
+      if (activeId !== lastElId) {
+        const info = classifyNonHost(activeEl, doc);
+        nowOut = { field: info.field, caret: info.caret, reason: info.reason };
+        nowInChat = info.field ? isChatField(activeEl) : false;
+      }
+    }
+    return {
+      now: nowOut,
+      nowInChat,
+      recent: recent.map(({ field, caret, reason, at }) => ({
+        field,
+        caret,
+        reason,
+        secondsAgo: Math.max(0, Math.round((nowMs - at) / 1e3))
+      }))
+    };
+  };
+  return { record, recordNonHost, snapshot };
+}
 function isDemo(el) {
   return !!el?.classList?.contains?.("cs-demo") || String(el?.className || "").split(/\s+/).includes("cs-demo");
 }
@@ -2444,11 +2591,12 @@ function createSelectionPainter() {
     }
   };
 }
-function installNativeCaret({ doc, win, getSettings } = {}) {
+function installNativeCaret({ doc, win, getSettings, recorder } = {}) {
   const documentRef = doc || globalThis.document;
   const windowRef = win || documentRef?.defaultView || globalThis;
   const painted = /* @__PURE__ */ new Set();
   const selection = createSelectionPainter();
+  const outcomes = recorder || createOutcomeRecorder();
   let disposed = false;
   const clear = (el) => {
     painted.delete(el);
@@ -2471,6 +2619,7 @@ function installNativeCaret({ doc, win, getSettings } = {}) {
     } catch {
     }
     selection.paint(el, selectionHighlightColor(settings, documentRef));
+    outcomes.record(el, "browser", DIAG_REASONS.BROWSER_MODE, documentRef);
   };
   const refresh = () => {
     if (disposed) return;
@@ -2478,10 +2627,12 @@ function installNativeCaret({ doc, win, getSettings } = {}) {
     const valid = target && isCaretHost(target) ? target : null;
     for (const el of [...painted]) if (el !== valid) clear(el);
     if (valid) paint(valid);
+    else outcomes.recordNonHost(target, documentRef);
   };
   const onFocusIn = (event) => {
     const target = event?.target;
     if (target && isCaretHost(target)) paint(target);
+    else outcomes.recordNonHost(target, documentRef);
   };
   const onFocusOut = (event) => {
     const target = event?.target;
@@ -2511,7 +2662,8 @@ function installNativeCaret({ doc, win, getSettings } = {}) {
     for (const el of [...painted]) clear(el);
     selection.clear();
   };
-  return { refresh, dispose };
+  const diagnose = () => outcomes.snapshot(documentRef.activeElement, documentRef);
+  return { refresh, diagnose, dispose };
 }
 function scaleCssLength(value, scale) {
   const text = value == null ? "" : String(value);
@@ -2905,9 +3057,10 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
     dispose
   };
 }
-function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, painter } = {}) {
+function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, painter, recorder } = {}) {
   const documentRef = doc || globalThis.document;
   const windowRef = win || documentRef?.defaultView || globalThis;
+  const outcomes = recorder || createOutcomeRecorder();
   let settings = typeof getSettings === "function" ? getSettings() || {} : {};
   let active = null;
   let disposed = false;
@@ -3137,6 +3290,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       hide();
       selection.clear();
       rememberTarget(target);
+      outcomes.recordNonHost(target && target.isConnected !== false ? target : null, documentRef);
       return;
     }
     resolveHostContext(target);
@@ -3152,6 +3306,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       follow(null);
       hide();
       clearRemembered();
+      outcomes.record(target, "none", covered ? DIAG_REASONS.COVERED_PANEL : DIAG_REASONS.PALETTE_OPEN, documentRef);
       return;
     }
     const color = caretColor();
@@ -3167,6 +3322,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       hide();
       selection.paint(target, selColor, textColor);
       clearRemembered();
+      outcomes.record(target, "none", DIAG_REASONS.SELECTION, documentRef);
       return;
     }
     if (windowBlurred && settings.hideOnWindowBlur !== false) {
@@ -3176,6 +3332,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       stopSettle();
       hide();
       clearRemembered();
+      outcomes.record(target, "none", DIAG_REASONS.WINDOW_BLUR, documentRef);
       return;
     }
     blockedTarget = null;
@@ -3195,9 +3352,10 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       clipRect = painter.readClip?.(target, layerTop);
       hidden = clipRect !== void 0 ? rectOutsideClipRect(rect, clipRect) : outsideClip(target, rect);
     }
+    let hitCovered = false;
     if (!hidden) {
       const pt = caretProbePoint(rect);
-      const hitCovered = isOccludedAtPoint(target, pt.x, pt.y, documentRef);
+      hitCovered = isOccludedAtPoint(target, pt.x, pt.y, documentRef);
       occluded = hitCovered;
       occludedPoint = hitCovered ? pt : null;
       if (hitCovered) hidden = true;
@@ -3205,7 +3363,11 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       occluded = false;
       occludedPoint = null;
     }
+    let outcomeCaret = "roam-caret";
+    let outcomeReason = DIAG_REASONS.DRAWN;
     if (hidden) {
+      outcomeCaret = "browser";
+      outcomeReason = hitCovered ? DIAG_REASONS.OCCLUDED : DIAG_REASONS.SCROLLED_OUT;
       if (shouldShowFallbackCaret(target)) {
         hide({ keepFallbackFor: target });
         showFallbackCaret(target);
@@ -3219,13 +3381,26 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
         focusPulse = false;
         restoreFallbackCaret();
         hideNativeCaret(target);
-      } else if (shouldShowFallbackCaret(target)) {
-        hide({ keepFallbackFor: target });
-        showFallbackCaret(target);
       } else {
-        hide();
+        if (painter.isWindowUnfocused?.()) {
+          outcomeCaret = "none";
+          outcomeReason = DIAG_REASONS.WINDOW_BLUR;
+        } else if (layer?.topLayer) {
+          outcomeCaret = "browser";
+          outcomeReason = DIAG_REASONS.TOP_LAYER_FAIL;
+        } else {
+          outcomeCaret = "browser";
+          outcomeReason = DIAG_REASONS.SCROLLED_OUT;
+        }
+        if (shouldShowFallbackCaret(target)) {
+          hide({ keepFallbackFor: target });
+          showFallbackCaret(target);
+        } else {
+          hide();
+        }
       }
     }
+    outcomes.record(target, outcomeCaret, outcomeReason, documentRef);
     selection.paint(target, selColor, rect?.color || "");
     if (painted) rememberTarget(target);
     else clearRemembered();
@@ -3297,6 +3472,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     paletteTrustQuery = true;
     blockedTarget = null;
     if (!target || !isCaretHost(target)) {
+      outcomes.recordNonHost(target, documentRef);
       release();
       return;
     }
@@ -3432,6 +3608,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
         follow(target);
         hide();
         showComposeCaret(target);
+        outcomes.record(target, "browser", DIAG_REASONS.COMPOSING, documentRef);
       }
       return;
     }
@@ -3446,6 +3623,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     follow(target);
     hide();
     showComposeCaret(target);
+    outcomes.record(target, "browser", DIAG_REASONS.COMPOSING, documentRef);
   };
   const onCompositionEnd = () => {
     if (!composing) return;
@@ -3532,6 +3710,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     windowBlurred = true;
     clearRemembered();
     hide();
+    if (active && active.isConnected !== false) {
+      outcomes.record(active, "none", DIAG_REASONS.WINDOW_BLUR, documentRef);
+    }
   };
   const onWindowFocus = () => {
     windowBlurred = false;
@@ -3800,15 +3981,17 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     active = null;
     resetHostCaches();
   };
+  const diagnose = () => outcomes.snapshot(documentRef.activeElement, documentRef);
   return {
     refresh,
+    diagnose,
     dispose,
     get active() {
       return active;
     }
   };
 }
-function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTiming } = {}) {
+function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTiming, recorder } = {}) {
   const documentRef = doc || globalThis.document;
   const windowRef = win || documentRef?.defaultView || globalThis;
   const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -3824,10 +4007,12 @@ function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTi
     measurer,
     getSettings,
     recordTiming,
-    painter
+    painter,
+    recorder
   });
   return {
     refresh: follower.refresh,
+    diagnose: follower.diagnose,
     dispose: follower.dispose,
     get overlay() {
       return painter.overlay;
@@ -3837,7 +4022,7 @@ function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTi
     }
   };
 }
-function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, getEngine } = {}) {
+function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, getEngine, recorder } = {}) {
   const painter = createCanvasPainter({ measurer, getEngine });
   return installCaretFollower({
     doc,
@@ -3845,16 +4030,40 @@ function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, get
     measurer,
     getSettings,
     recordTiming,
-    painter
+    painter,
+    recorder
   });
 }
-var COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY;
+var DIAG_REASONS, RECENT_OUTCOMES_MAX, MAX_FIELD_LABEL, CHAT_CONTAINER_SELECTOR, COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY;
 var init_caret_lite = __esm({
   "src/caret-lite.js"() {
     init_caret_measure();
     init_cursor_smith();
     init_settings();
     init_theme();
+    DIAG_REASONS = Object.freeze({
+      DRAWN: "Drawn.",
+      NO_FIELD: "No text field has focus.",
+      PASSWORD: "Password fields always keep the browser caret.",
+      READONLY: "Read-only or disabled fields have no editing caret.",
+      UNMEASURABLE: "This field type or rich-text editor cannot be measured, so it keeps the browser caret.",
+      ROAM_GRID: "Roam Grid cells keep the browser caret.",
+      COVERED_PANEL: "The field is covered by a dialog or by the Studio.",
+      PALETTE_OPEN: "The command palette is open.",
+      SELECTION: "Text is selected.",
+      COMPOSING: "Text is being composed with an input method.",
+      WINDOW_BLUR: "The window is in the background.",
+      SCROLLED_OUT: "The caret is scrolled out of view.",
+      OCCLUDED: "Something on the page is on top of the field.",
+      TOP_LAYER_FAIL: "The caret could not be raised above a dialog.",
+      BROWSER_MODE: "The look needs no drawing, so the browser's caret is used in the caret colour.",
+      OFF: "Roam Caret is off.",
+      MOBILE: "Roam Caret does not draw on mobile.",
+      SUSPENDED: "Roam Caret is suspended."
+    });
+    RECENT_OUTCOMES_MAX = 8;
+    MAX_FIELD_LABEL = 40;
+    CHAT_CONTAINER_SELECTOR = ".rm-ai-chat, .roam-ai-chat, [class*='ai-chat'], [class*='chat-panel'], [data-testid*='chat']";
     COMMAND_PALETTE_CLASS = "rm-command-palette";
     COMMAND_PALETTE_SELECTOR = `.${COMMAND_PALETTE_CLASS}`;
     PALETTE_PORTAL_CLASS = "rm-modal-portal--command-palette";
@@ -7249,6 +7458,7 @@ function installCaretExtensionTools(win, registration) {
 }
 
 // src/extension.js
+init_theme();
 var VERSION = "0.8.0";
 var CANVAS_Z_INDEX = 40;
 var VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
@@ -7376,11 +7586,14 @@ var CursorSmithRuntime = class {
     this._liveDirty = false;
     this._writeErrorLogged = false;
     this._stopDiagnose = null;
+    this._diagRecorder = createOutcomeRecorder();
+    this._lastUndo = null;
     this.pendingPresetName = "";
     this.lifecycle.add(() => this.teardown());
   }
   teardown() {
     this._stopDiagnose?.();
+    this._lastUndo = null;
     this.closeSettings();
     this._unbindStudioKeys();
     this._removePanelStyle();
@@ -7488,7 +7701,8 @@ var CursorSmithRuntime = class {
         measurer: this._measurer,
         getSettings: () => this._settings,
         recordTiming: (ms) => this.recordTiming(ms),
-        getEngine: () => this._engine
+        getEngine: () => this._engine,
+        recorder: this._diagRecorder
       });
       this._canvasFollower.refresh();
     } catch (err) {
@@ -7515,7 +7729,8 @@ var CursorSmithRuntime = class {
         measurer: this._measurer,
         lifecycle: this.lifecycle,
         getSettings: () => this._settings,
-        recordTiming: (ms) => this.recordTiming(ms)
+        recordTiming: (ms) => this.recordTiming(ms),
+        recorder: this._diagRecorder
       });
       this._lite.refresh();
       this.applyBodyClasses();
@@ -7542,7 +7757,8 @@ var CursorSmithRuntime = class {
       this._native = installNativeCaret({
         doc: document,
         win: document.defaultView || globalThis,
-        getSettings: () => this._settings
+        getSettings: () => this._settings,
+        recorder: this._diagRecorder
       });
     } catch (err) {
       console.error("[roam-caret] native caret failed to start:", err);
@@ -7767,8 +7983,84 @@ var CursorSmithRuntime = class {
     if (typed && typed !== "Custom" && typed !== "Current") return typed;
     return this._settings.cursorStyle || "Box";
   }
+  theme() {
+    return isRoamDark(typeof document !== "undefined" ? document : null) ? "dark" : "light";
+  }
   lookState() {
-    return { settings: this._settings, mode: this._mode, mobile: this.mobile };
+    return {
+      settings: this._settings,
+      mode: this._mode,
+      mobile: this.mobile,
+      theme: this.theme(),
+      suspended: this._suspended
+    };
+  }
+  getUndoSnapshot() {
+    return this._lastUndo;
+  }
+  setUndoSnapshot(snapshot) {
+    this._lastUndo = snapshot || null;
+  }
+  async deleteSavedStyle(name) {
+    const current = this._settings.presets || {};
+    const nextPresets = { ...current };
+    delete nextPresets[name];
+    const nextPatch = { presets: nextPresets };
+    const wasActive = this._settings.activePreset === name;
+    if (wasActive) nextPatch.activePreset = "";
+    const nextSettings = this._buildNextSettings(nextPatch);
+    await persistOptions(this.extensionAPI, nextSettings);
+    this._settings = nextSettings;
+    this._liveDirty = false;
+    this.renderPanel();
+    const depotIds = wasActive ? ["cs-preset", SAVED_STYLES_ID] : [SAVED_STYLES_ID];
+    this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
+    if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
+    return name;
+  }
+  diagnoseState() {
+    const doc = typeof document !== "undefined" ? document : null;
+    const activeEl = doc?.activeElement || null;
+    const enabled = this._settings.enabled !== false;
+    const engine = this._mode === "canvas" ? "canvas" : this._mode === "native" ? "browser" : this._mode === "lite" ? "lite" : needsCanvas(this._settings) ? "canvas" : isPlainLine(this._settings) ? "browser" : "lite";
+    const ctrl = this._canvasFollower || this._lite || this._native;
+    const snap = ctrl?.diagnose?.() || this._diagRecorder.snapshot(activeEl, doc);
+    let now = snap.now;
+    let nowInChat = !!snap.nowInChat;
+    if (this._suspended || this.mobile || !enabled) {
+      const field = describeField(activeEl, doc);
+      const reason = this._suspended ? DIAG_REASONS.SUSPENDED : this.mobile ? DIAG_REASONS.MOBILE : DIAG_REASONS.OFF;
+      now = { field, caret: field ? "browser" : "none", reason };
+      nowInChat = field ? isChatField(activeEl) : false;
+    }
+    const rawMeasures = Array.isArray(this._diag?.measures) ? this._diag.measures.filter((v) => typeof v === "number" && Number.isFinite(v)) : [];
+    let msPerUpdate = null;
+    if (rawMeasures.length > 0) {
+      const sorted = [...rawMeasures].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      const medianVal = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+      const p90Val = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.9) - 1)];
+      msPerUpdate = {
+        median: Number(medianVal.toFixed(2)),
+        p90: Number(p90Val.toFixed(2)),
+        samples: sorted.length
+      };
+    }
+    return {
+      version: VERSION,
+      enabled,
+      mobile: this.mobile,
+      suspended: this._suspended,
+      engine,
+      theme: this.theme(),
+      now,
+      nowInChat,
+      recent: snap.recent,
+      cost: {
+        canvasBecause: canvasBecause(this._settings),
+        msPerUpdate
+      }
+    };
   }
   applyLookPatch(patch) {
     this._set(patch);

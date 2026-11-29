@@ -10,6 +10,7 @@ import {
   LOOK_KEYS,
   SCHEMA_VERSION,
   STRUCTURAL,
+  canvasBecause,
   codeToPreset,
   needsCanvas,
   normalizePresetSnapshot,
@@ -243,6 +244,9 @@ test("canvas-only Studio controls load the engine; lite-only looks do not", () =
   assert.equal(needsCanvas({ ...DEFAULTS, blinkingEnabled: false, blinkBreathing: true }), false);
   assert.equal(needsCanvas({ ...DEFAULTS, moveDelayMs: 120 }), true);
   assert.equal(needsCanvas({ ...DEFAULTS, cursorOpacity: 0.5, blinkSpeed: 3 }), false, "lite handles opacity and blink speed");
+  assert.deepEqual(canvasBecause(DEFAULTS), []);
+  assert.deepEqual(canvasBecause({ ...DEFAULTS, cursorStyle: "Beam", smear: true, lineSerifs: true, thunderstrike: true }), []);
+  assert.deepEqual(canvasBecause({ ...DEFAULTS, smoothEnabled: true, ghostEnabled: true, moveDelayMs: 40 }), ["smoothEnabled", "ghostEnabled", "moveDelayMs"]);
 });
 
 test("normalizeSettings keeps a built-in preset name as activePreset", () => {

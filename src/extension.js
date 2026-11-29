@@ -11,10 +11,14 @@ import {
 } from "./settings.js";
 import { createCaretMeasurer } from "./caret-measure.js";
 import {
+  DIAG_REASONS,
   STUDIO_OPEN_CLASS,
+  createOutcomeRecorder,
+  describeField,
   installCanvasCaret,
   installLiteCaret,
   installNativeCaret,
+  isChatField,
   isPlainLine,
 } from "./caret-lite.js";
 import {
@@ -23,6 +27,7 @@ import {
   BUILTIN_PRESETS,
   DEFAULTS,
   MAX_PRESETS,
+  canvasBecause,
   codeToPreset,
   needsCanvas,
   normalizePresetSnapshot,
@@ -33,6 +38,7 @@ import {
 } from "./cursor-smith.js";
 import { renderStudio, STUDIO_CSS } from "./studio.js";
 import { createCaretExtensionTools, installCaretExtensionTools } from "./ai-tools.js";
+import { isRoamDark } from "./theme.js";
 
 export const VERSION = "0.8.0";
 const CANVAS_Z_INDEX = 40; // PROVISIONAL
@@ -183,12 +189,15 @@ class CursorSmithRuntime {
     this._liveDirty = false;
     this._writeErrorLogged = false;
     this._stopDiagnose = null;
+    this._diagRecorder = createOutcomeRecorder();
+    this._lastUndo = null;
     this.pendingPresetName = "";
     this.lifecycle.add(() => this.teardown());
   }
 
   teardown() {
     this._stopDiagnose?.();
+    this._lastUndo = null;
     this.closeSettings();
     this._unbindStudioKeys();
     this._removePanelStyle();
@@ -309,6 +318,7 @@ class CursorSmithRuntime {
         getSettings: () => this._settings,
         recordTiming: (ms) => this.recordTiming(ms),
         getEngine: () => this._engine,
+        recorder: this._diagRecorder,
       });
       this._canvasFollower.refresh();
     } catch (err) {
@@ -338,6 +348,7 @@ class CursorSmithRuntime {
         lifecycle: this.lifecycle,
         getSettings: () => this._settings,
         recordTiming: (ms) => this.recordTiming(ms),
+        recorder: this._diagRecorder,
       });
       this._lite.refresh();
       this.applyBodyClasses();
@@ -367,6 +378,7 @@ class CursorSmithRuntime {
         doc: document,
         win: document.defaultView || globalThis,
         getSettings: () => this._settings,
+        recorder: this._diagRecorder,
       });
     } catch (err) {
       console.error("[roam-caret] native caret failed to start:", err);
@@ -622,8 +634,109 @@ class CursorSmithRuntime {
     return this._settings.cursorStyle || "Box";
   }
 
+  theme() {
+    return isRoamDark(typeof document !== "undefined" ? document : null) ? "dark" : "light";
+  }
+
   lookState() {
-    return { settings: this._settings, mode: this._mode, mobile: this.mobile };
+    return {
+      settings: this._settings,
+      mode: this._mode,
+      mobile: this.mobile,
+      theme: this.theme(),
+      suspended: this._suspended,
+    };
+  }
+
+  getUndoSnapshot() {
+    return this._lastUndo;
+  }
+
+  setUndoSnapshot(snapshot) {
+    this._lastUndo = snapshot || null;
+  }
+
+  async deleteSavedStyle(name) {
+    const current = this._settings.presets || {};
+    const nextPresets = { ...current };
+    delete nextPresets[name];
+    const nextPatch = { presets: nextPresets };
+    const wasActive = this._settings.activePreset === name;
+    if (wasActive) nextPatch.activePreset = "";
+    const nextSettings = this._buildNextSettings(nextPatch);
+    await persistOptions(this.extensionAPI, nextSettings);
+    this._settings = nextSettings;
+    this._liveDirty = false;
+    this.renderPanel();
+    const depotIds = wasActive ? ["cs-preset", SAVED_STYLES_ID] : [SAVED_STYLES_ID];
+    this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
+    if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
+    return name;
+  }
+
+  diagnoseState() {
+    const doc = typeof document !== "undefined" ? document : null;
+    const activeEl = doc?.activeElement || null;
+    const enabled = this._settings.enabled !== false;
+    const engine = this._mode === "canvas"
+      ? "canvas"
+      : this._mode === "native"
+        ? "browser"
+        : this._mode === "lite"
+          ? "lite"
+          : needsCanvas(this._settings)
+            ? "canvas"
+            : isPlainLine(this._settings)
+              ? "browser"
+              : "lite";
+
+    const ctrl = this._canvasFollower || this._lite || this._native;
+    const snap = ctrl?.diagnose?.() || this._diagRecorder.snapshot(activeEl, doc);
+
+    let now = snap.now;
+    let nowInChat = !!snap.nowInChat;
+    if (this._suspended || this.mobile || !enabled) {
+      const field = describeField(activeEl, doc);
+      const reason = this._suspended
+        ? DIAG_REASONS.SUSPENDED
+        : this.mobile
+          ? DIAG_REASONS.MOBILE
+          : DIAG_REASONS.OFF;
+      now = { field, caret: field ? "browser" : "none", reason };
+      nowInChat = field ? isChatField(activeEl) : false;
+    }
+
+    const rawMeasures = Array.isArray(this._diag?.measures)
+      ? this._diag.measures.filter((v) => typeof v === "number" && Number.isFinite(v))
+      : [];
+    let msPerUpdate = null;
+    if (rawMeasures.length > 0) {
+      const sorted = [...rawMeasures].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      const medianVal = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+      const p90Val = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.9) - 1)];
+      msPerUpdate = {
+        median: Number(medianVal.toFixed(2)),
+        p90: Number(p90Val.toFixed(2)),
+        samples: sorted.length,
+      };
+    }
+
+    return {
+      version: VERSION,
+      enabled,
+      mobile: this.mobile,
+      suspended: this._suspended,
+      engine,
+      theme: this.theme(),
+      now,
+      nowInChat,
+      recent: snap.recent,
+      cost: {
+        canvasBecause: canvasBecause(this._settings),
+        msPerUpdate,
+      },
+    };
   }
 
   applyLookPatch(patch) {

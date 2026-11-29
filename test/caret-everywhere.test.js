@@ -5,7 +5,10 @@ import test from "node:test";
 import { createCaretMeasurer, isTextTarget } from "../src/caret-measure.js";
 import {
   CAMERA_EVENT,
+  DIAG_REASONS,
   coveredByPanel,
+  createOutcomeRecorder,
+  describeField,
   hasStylesheetHiddenCaret,
   installCanvasCaret,
   installCaretFollower,
@@ -3493,6 +3496,116 @@ test("D15: top-layer dialog field is exempt from blockedByPalette, and mid-compo
     env.fireDoc("compositionend", { target: block });
     raf.flush();
     assert.equal(shown(), true, `${mode}: compositionend resumes custom caret`);
+
+    ctrl.dispose();
+  }
+});
+
+test("C6 diagnostics: describeField leaks no graph content, caps label at 40 chars, and maps where", () => {
+  const env = createFakeEnv();
+  const sidebar = makeChainNode({ className: "rm-right-sidebar", parent: env.body });
+  const block = makeField({
+    tagName: "TEXTAREA",
+    className: "rm-block__input secret-class",
+    parent: sidebar,
+    doc: env.doc,
+  });
+  block.id = "block-input-secret-uid";
+  block.value = "Top secret note contents";
+  block.setAttribute = () => {};
+  block.getAttribute = (name) => (name === "aria-label"
+    ? "A very long accessible label that exceeds forty characters easily"
+    : null);
+
+  const info = describeField(block, env.doc);
+  assert.equal(info.kind, "block");
+  assert.equal(info.where, "right sidebar");
+  assert.equal(info.topLayer, false);
+  assert.equal([...info.label].length, 40);
+  const serialized = JSON.stringify(info);
+  assert.equal(serialized.includes("secret-uid"), false);
+  assert.equal(serialized.includes("secret-class"), false);
+  assert.equal(serialized.includes("Top secret"), false);
+
+  const topbar = makeChainNode({ className: "rm-topbar", parent: env.body });
+  const search = makeField({ tagName: "INPUT", parent: topbar, doc: env.doc });
+  search.type = "search";
+  const topInfo = describeField(search, env.doc);
+  assert.equal(topInfo.kind, "input");
+  assert.equal(topInfo.type, "search");
+  assert.equal(topInfo.where, "top bar");
+});
+
+test("C6 diagnostics: outcome recorder tracks up to 8 distinct field outcomes and all three modes report via diagnose()", () => {
+  const env = createFakeEnv();
+  const raf = rafQueue(env.win);
+  const recorder = createOutcomeRecorder();
+
+  // Fill more than 8 distinct fields; recent stays capped at 8, newest first, no null-field entries.
+  for (let i = 0; i < 10; i++) {
+    const f = makeField({ tagName: "INPUT", parent: env.body, doc: env.doc });
+    f.placeholder = `Field ${i}`;
+    recorder.record(f, "roam-caret", DIAG_REASONS.DRAWN, env.doc);
+    recorder.record(f, "roam-caret", DIAG_REASONS.DRAWN, env.doc); // duplicate ignored
+  }
+  recorder.recordNonHost(env.body, env.doc); // NO_FIELD updates now, not recent
+  const snap = recorder.snapshot(env.body, env.doc);
+  assert.equal(snap.now.caret, "none");
+  assert.equal(snap.now.reason, DIAG_REASONS.NO_FIELD);
+  assert.equal(snap.recent.length, 8);
+  assert.equal(snap.recent[0].field.label, "Field 9");
+  assert.equal(snap.recent[7].field.label, "Field 2");
+
+  // Browser-caret mode reports BROWSER_MODE.
+  const nativeRec = createOutcomeRecorder();
+  const nativeCtrl = installNativeCaret({
+    doc: env.doc,
+    win: env.win,
+    getSettings: () => ({ ...DEFAULTS, cursorStyle: "Line", glow: false }),
+    recorder: nativeRec,
+  });
+  const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+  env.doc.activeElement = block;
+  env.fireDoc("focusin", { target: block });
+  const nativeSnap = nativeCtrl.diagnose();
+  assert.equal(nativeSnap.now.caret, "browser");
+  assert.equal(nativeSnap.now.reason, DIAG_REASONS.BROWSER_MODE);
+  assert.equal(nativeSnap.now.field.kind, "block");
+  nativeCtrl.dispose();
+
+  // Lite and canvas modes report drawn, selection, password, and occluded reasons.
+  for (const mode of ["lite", "canvas"]) {
+    const modeEnv = createFakeEnv();
+    const modeRaf = rafQueue(modeEnv.win);
+    const measurer = makeMeasurer(modeEnv);
+    const settings = { ...DEFAULTS, hideNativeCaret: true, smoothEnabled: mode === "canvas" };
+    const engine = mode === "canvas" ? makeFakeEngine(modeEnv, measurer, { settings }) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: modeEnv.doc, win: modeEnv.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: modeEnv.doc, win: modeEnv.win, measurer, getSettings: () => settings, getEngine: () => engine });
+
+    const field = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: modeEnv.body, doc: modeEnv.doc });
+    modeEnv.doc.activeElement = field;
+    modeEnv.fireDoc("focusin", { target: field });
+    modeRaf.flush();
+    assert.equal(ctrl.diagnose().now.caret, "roam-caret", `${mode}: drawn caret`);
+    assert.equal(ctrl.diagnose().now.reason, DIAG_REASONS.DRAWN, `${mode}: drawn reason`);
+
+    field.selectionStart = 0;
+    field.selectionEnd = 2;
+    modeEnv.fireDoc("selectionchange", {});
+    modeRaf.flush();
+    assert.equal(ctrl.diagnose().now.caret, "none", `${mode}: selection caret`);
+    assert.equal(ctrl.diagnose().now.reason, DIAG_REASONS.SELECTION, `${mode}: selection reason`);
+
+    const pw = makeField({ tagName: "INPUT", parent: modeEnv.body, doc: modeEnv.doc });
+    pw.type = "password";
+    modeEnv.doc.activeElement = pw;
+    modeEnv.fireDoc("focusin", { target: pw });
+    const pwSnap = ctrl.diagnose();
+    assert.equal(pwSnap.now.caret, "browser", `${mode}: password caret`);
+    assert.equal(pwSnap.now.reason, DIAG_REASONS.PASSWORD, `${mode}: password reason`);
+    assert.ok(pwSnap.recent.length >= 3, `${mode}: recent keeps prior outcomes`);
 
     ctrl.dispose();
   }
