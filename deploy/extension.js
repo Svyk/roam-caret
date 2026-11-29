@@ -2049,15 +2049,21 @@ function isCaretHost(el) {
   return true;
 }
 function hasStylesheetHiddenCaret(el) {
-  if (!el) return false;
+  if (!el || String(el.tagName || "").toUpperCase() !== "TEXTAREA") return false;
   if (isDemo(el)) return true;
   if (el.classList?.contains?.("rm-block__input")) return true;
   if (String(el.className || "").split(/\s+/).includes("rm-block__input")) return true;
-  if (el.tagName === "TEXTAREA" && String(el.id || "").startsWith("block-input-")) return true;
+  if (String(el.id || "").startsWith("block-input-")) return true;
   return false;
 }
 function isInnerTopLayer(node, doc) {
   return !!node && node !== doc?.documentElement && node !== doc?.body;
+}
+function hasPopoverAttribute(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (typeof node.hasAttribute === "function") return !!node.hasAttribute("popover");
+  if (typeof node.getAttribute === "function") return node.getAttribute("popover") !== null;
+  return typeof node.popover === "string";
 }
 function coveredByPanel(el, doc, topLayerNode) {
   const classes = doc?.body?.classList;
@@ -2091,9 +2097,10 @@ function stackingZIndex(el, doc, win) {
 }
 function resolveHostLayer(el, doc, win, cachedTopLayer) {
   const demo = isDemo(el);
-  const topLayer = cachedTopLayer !== void 0 ? cachedTopLayer : topLayerAncestor(el);
-  const top = stackingZIndex(el, doc, win);
-  let zIndex = top >= BASE_Z_INDEX ? top + 1 : BASE_Z_INDEX;
+  const top = cachedTopLayer !== void 0 ? cachedTopLayer : topLayerAncestor(el);
+  const topLayer = isInnerTopLayer(top, doc) ? top : null;
+  const topZ = stackingZIndex(el, doc, win);
+  let zIndex = topZ >= BASE_Z_INDEX ? topZ + 1 : BASE_Z_INDEX;
   if (demo) zIndex = Math.max(zIndex, DEMO_Z_INDEX);
   return { zIndex, demo, topLayer };
 }
@@ -2121,7 +2128,8 @@ function createTopLayerPromoter(getElement) {
       demote();
       return false;
     }
-    if (!topLayerNode) {
+    const needsPromotion = !!topLayerNode && topLayerNode !== el.ownerDocument?.documentElement && topLayerNode !== el.ownerDocument?.body && !topLayerNode.contains?.(el);
+    if (!needsPromotion) {
       if (promotedEl) demote();
       return true;
     }
@@ -2167,11 +2175,14 @@ function opacityOf(settings) {
   const value = Number(settings?.cursorOpacity);
   return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
 }
+function hasCommandPaletteElement(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (node.classList?.contains(COMMAND_PALETTE_CLASS)) return true;
+  return !!(node.firstElementChild && node.querySelector?.(COMMAND_PALETTE_SELECTOR));
+}
 function containsPalette(node) {
   if (!node || node.nodeType !== 1) return false;
-  const classes = node.classList;
-  if (classes?.contains(COMMAND_PALETTE_CLASS) || classes?.contains(PALETTE_PORTAL_CLASS)) return true;
-  return !!(node.firstElementChild && node.querySelector?.(COMMAND_PALETTE_SELECTOR));
+  return hasCommandPaletteElement(node) || !!node.classList?.contains(PALETTE_PORTAL_CLASS);
 }
 function caretOutsideTextarea(rect, strict) {
   const box = rect.box;
@@ -2639,6 +2650,7 @@ function createLitePainter({ doc, win, lifecycle, reducedMotion: initialReducedM
     show,
     hide,
     demoteTopLayer: () => topLayer.demote(),
+    ownsElement: (node) => !!node && (node === overlay || !!overlay.contains?.(node)),
     restartBlink,
     onMotionChange,
     dispose,
@@ -2727,6 +2739,10 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
     show,
     hide,
     demoteTopLayer,
+    ownsElement: (node) => {
+      const wrap = getWrap();
+      return !!node && !!wrap && (node === wrap || !!wrap.contains?.(node));
+    },
     isWindowUnfocused,
     dispose
   };
@@ -2746,7 +2762,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
   let paletteOpen = readPaletteOpen();
   let paletteTrustQuery = true;
-  let paletteBlockedTarget = null;
+  let blockedTarget = null;
+  let measuredColorEl = null;
+  let measuredColor = "";
   const perf = windowRef?.performance || globalThis.performance;
   const now = typeof perf?.now === "function" ? () => perf.now() : null;
   const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -2757,6 +2775,10 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const rememberTarget = (el) => {
     lastEl = el;
     lastSig = computeSig(el);
+  };
+  const clearRemembered = () => {
+    lastEl = null;
+    lastSig = "";
   };
   const readSettings = () => {
     if (typeof getSettings === "function") settings = getSettings() || {};
@@ -2832,6 +2854,10 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const opacity = opacityOf(settings);
     return color && opacity < 1 ? hexToRgba(color, opacity) : color;
   };
+  const innerTopLayer = (el) => {
+    const top = topLayerAncestor(el);
+    return isInnerTopLayer(top, documentRef) ? top : null;
+  };
   let contextFor = null;
   let layerInPalette = false;
   let layerTop = null;
@@ -2839,7 +2865,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (el === contextFor) return;
     contextFor = el;
     layerInPalette = !!el.closest?.(IN_PALETTE_SELECTOR);
-    layerTop = topLayerAncestor(el);
+    layerTop = innerTopLayer(el);
   };
   let layerFor = null;
   let cachedLayer = { zIndex: BASE_Z_INDEX, demo: false, topLayer: null };
@@ -2926,10 +2952,11 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const release = () => {
     composing = false;
     active = null;
-    lastEl = null;
-    lastSig = "";
+    clearRemembered();
+    measuredColorEl = null;
+    measuredColor = "";
     focusPulse = false;
-    paletteBlockedTarget = null;
+    blockedTarget = null;
     resetHostCaches();
     follow(null);
     stopSettle();
@@ -2944,7 +2971,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (active && active.isConnected === false) release();
     const target = el || documentRef.activeElement;
     if (!target || target.isConnected === false || !isCaretHost(target)) {
-      paletteBlockedTarget = null;
+      blockedTarget = null;
       follow(null);
       stopSettle();
       hide();
@@ -2953,39 +2980,43 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     resolveHostContext(target);
-    if (coveredByPanel(target, documentRef, layerTop)) {
-      paletteBlockedTarget = null;
+    const covered = coveredByPanel(target, documentRef, layerTop);
+    let blockedByPalette = false;
+    if (!covered && paletteOpen && !layerInPalette) {
+      if (paletteTrustQuery) paletteOpen = readPaletteOpen();
+      blockedByPalette = paletteOpen;
+    }
+    if (covered || blockedByPalette) {
+      active = target;
+      blockedTarget = target;
       follow(null);
-      stopSettle();
       hide();
-      rememberTarget(target);
+      clearRemembered();
       return;
     }
     const color = caretColor();
     if (hasRangeSelection(target)) {
-      paletteBlockedTarget = null;
+      active = target;
+      blockedTarget = null;
       stopSettle();
-      hide();
       const last = measurer.latest?.();
-      selection.paint(target, selectionColor(color), last?.el === target ? last.color || "" : "");
-      rememberTarget(target);
+      const textColor = (last?.el === target ? last.color || "" : "") || (measuredColorEl === target ? measuredColor : "");
+      hide();
+      selection.paint(target, selectionColor(color), textColor);
+      clearRemembered();
       return;
     }
-    if (paletteOpen && !layerInPalette) {
-      if (paletteTrustQuery) paletteOpen = readPaletteOpen();
-      if (paletteOpen) {
-        paletteBlockedTarget = target;
-        hide();
-        rememberTarget(target);
-        return;
-      }
-    }
-    paletteBlockedTarget = null;
+    blockedTarget = null;
     active = target;
     follow(target);
     const rect = measurer.measure(target);
     followedBox = rect?.box || null;
+    if (rect?.color) {
+      measuredColorEl = target;
+      measuredColor = rect.color;
+    }
     const box = rect?.box;
+    let painted = false;
     if (!rect || !rect.visible || box && !(box.width > 0 && box.height > 0) || caretOutsideTextarea(rect, isDemo(target)) || outsideClip(target, rect)) {
       if (shouldShowFallbackCaret(target)) {
         hide({ keepFallbackFor: target });
@@ -2996,6 +3027,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     } else {
       const layer = resolveLayer(target);
       if (painter.show(rect, target, color, layer, settings, { ping, focusPulse })) {
+        painted = true;
         focusPulse = false;
         restoreFallbackCaret();
         hideNativeCaret(target);
@@ -3007,7 +3039,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       }
     }
     selection.paint(target, selectionColor(color), rect?.color || "");
-    rememberTarget(target);
+    if (painted) rememberTarget(target);
+    else clearRemembered();
     if (t0 != null) recordTiming(now() - t0);
   };
   const flush = () => {
@@ -3049,17 +3082,18 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const target = event?.target;
     composing = false;
     restoreComposeCaret();
-    if (layerTop && (!target || !isCaretHost(target) || topLayerAncestor(target) !== layerTop)) {
+    if (layerTop && (!target || !isCaretHost(target) || innerTopLayer(target) !== layerTop)) {
       painter.demoteTopLayer?.();
     }
     resetHostCaches();
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
-    paletteBlockedTarget = null;
+    blockedTarget = null;
     if (!target || !isCaretHost(target)) {
       release();
       return;
     }
+    active = target;
     focusPulse = true;
     schedule(true);
     settle();
@@ -3072,13 +3106,13 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (target && target === fallbackCaretEl) restoreFallbackCaret();
     const next = event?.relatedTarget ?? (documentRef.activeElement !== target ? documentRef.activeElement : null);
     if (target && target === selection.host && next !== target) selection.clear();
-    if (layerTop && (!next || topLayerAncestor(next) !== layerTop)) {
+    if (layerTop && (!next || innerTopLayer(next) !== layerTop)) {
       painter.demoteTopLayer?.();
     }
     if (next && next.isConnected !== false && isCaretHost(next)) return;
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
-    paletteBlockedTarget = null;
+    blockedTarget = null;
     release();
   };
   const onHostResize = (entries) => {
@@ -3117,23 +3151,23 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     settleStable = 0;
   };
   const settleCheck = () => {
-    if (paletteBlockedTarget) {
+    if (blockedTarget) {
       const target = documentRef.activeElement;
-      if (!target || target !== paletteBlockedTarget || target.isConnected === false) {
-        paletteBlockedTarget = null;
+      if (!target || target !== blockedTarget || target.isConnected === false) {
+        blockedTarget = null;
         if (active && active.isConnected === false) release();
         else stopSettle();
         return;
       }
-      if (paletteTrustQuery) {
-        paletteOpen = readPaletteOpen();
-        if (!paletteOpen) {
-          paletteBlockedTarget = null;
-          settleStable = 0;
-          measureAndApply(target, true);
-          return;
-        }
+      resolveHostContext(target);
+      if (coveredByPanel(target, documentRef, layerTop)) return;
+      if (paletteOpen && !layerInPalette) {
+        if (paletteTrustQuery) paletteOpen = readPaletteOpen();
+        if (paletteOpen) return;
       }
+      blockedTarget = null;
+      settleStable = 0;
+      measureAndApply(target, true);
       return;
     }
     if (!followed || documentRef.activeElement !== followed) {
@@ -3153,7 +3187,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   const continueSettle = () => {
     if (!settleUntil || disposed) return;
-    if (!followed && !paletteBlockedTarget || settleStable >= SETTLE_STABLE_FRAMES || clock() > settleUntil) {
+    if (!followed && !blockedTarget || settleStable >= SETTLE_STABLE_FRAMES || clock() > settleUntil) {
       stopSettle();
       return;
     }
@@ -3202,7 +3236,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     const target = documentRef.activeElement;
-    if (target === lastEl && computeSig(target) === lastSig && !paletteBlockedTarget) {
+    if (target === lastEl && computeSig(target) === lastSig && !blockedTarget) {
       if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }
@@ -3252,7 +3286,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const onTopLayerEvent = (event) => {
     if (disposed) return;
     const source = event?.target;
-    if (!source) return;
+    if (!source || painter.ownsElement?.(source)) return;
+    if (event.type === "toggle" && !hasPopoverAttribute(source)) return;
+    if (event.type === "close" && String(source.tagName || "").toUpperCase() !== "DIALOG") return;
     const affectsLayer = layerTop && (source === layerTop || source.contains?.(layerTop) || layerTop.contains?.(source));
     const affectsActive = active && (source === active || source.contains?.(active));
     if (!affectsLayer && !affectsActive) return;
@@ -3313,39 +3349,90 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     };
     portalObserver = new MO((records) => {
       if (disposed) return;
-      let changed = false;
+      let paletteChanged = false;
+      let childAdded = false;
+      let childRemoved = false;
+      let bodyClassChanged = false;
       for (const record of records) {
-        for (const node of record.removedNodes || []) {
+        if (record.type === "attributes" && record.target === documentRef.body) {
+          bodyClassChanged = true;
+          continue;
+        }
+        const removed = record.removedNodes || [];
+        if (removed.length > 0) childRemoved = true;
+        for (const node of removed) {
           if (node === observedModalPortal) observedModalPortal = null;
           if (containsPalette(node)) {
             paletteOpen = paletteTrustQuery ? readPaletteOpen() : false;
-            changed = true;
+            paletteChanged = true;
           }
         }
-        for (const node of record.addedNodes || []) {
+        const added = record.addedNodes || [];
+        if (added.length > 0) childAdded = true;
+        for (const node of added) {
           if (node?.id === MODAL_PORTAL_ID) attachModalPortal(node);
-          if (containsPalette(node)) {
+          if (hasCommandPaletteElement(node)) {
             paletteOpen = true;
             paletteTrustQuery = readPaletteOpen();
-            changed = true;
+            paletteChanged = true;
+          } else if (node?.nodeType === 1 && node.classList?.contains(PALETTE_PORTAL_CLASS)) {
+            const openNow = readPaletteOpen();
+            if (openNow !== paletteOpen) {
+              paletteOpen = openNow;
+              paletteChanged = true;
+            }
           }
         }
       }
       if (active && active.isConnected === false) {
         release();
+        const nextTarget = documentRef.activeElement;
+        if (nextTarget && nextTarget.isConnected !== false && isCaretHost(nextTarget)) {
+          schedule(true);
+          settle();
+        }
         return;
+      }
+      if (blockedTarget && blockedTarget.isConnected === false) {
+        blockedTarget = null;
       }
       if (followed && coveredByPanel(followed, documentRef, layerTop)) {
         measureAndApply(followed, false);
+        settle();
         return;
       }
-      if (followed) settle();
-      if (!changed) return;
-      const target = documentRef.activeElement;
-      if (!composing && target && isCaretHost(target)) schedule(true);
-      else hide();
+      if (blockedTarget) {
+        const target = documentRef.activeElement;
+        if (composing || !target || target !== blockedTarget || target.isConnected === false) {
+          if (target?.isConnected === false) release();
+          return;
+        }
+        if (paletteChanged || childRemoved || bodyClassChanged && !coveredByPanel(target, documentRef, layerTop)) {
+          schedule(true);
+          settle();
+        }
+        return;
+      }
+      if (followed && (childAdded || childRemoved)) settle();
+      if (paletteChanged) {
+        const target = documentRef.activeElement;
+        if (!composing && target && isCaretHost(target)) schedule(true);
+        else hide();
+        return;
+      }
+      if (bodyClassChanged && !followed && !composing) {
+        const target = documentRef.activeElement;
+        if (target && target.isConnected !== false && isCaretHost(target) && !coveredByPanel(target, documentRef)) {
+          schedule(true);
+          settle();
+        }
+      }
     });
-    portalObserver.observe(documentRef.body, { childList: true });
+    portalObserver.observe(documentRef.body, {
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class"]
+    });
     attachModalPortal(findModalPortal());
   }
   const docListeners = [
@@ -3406,7 +3493,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     portalObserver = null;
     observedModalPortal = null;
-    paletteBlockedTarget = null;
+    blockedTarget = null;
+    measuredColorEl = null;
+    measuredColor = "";
     windowBlurred = false;
     for (const [type, fn, capture] of docListeners) {
       documentRef.removeEventListener(type, fn, capture);
