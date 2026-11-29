@@ -1155,6 +1155,38 @@ test("R2-F4: commitLookPatch guards _setStyleName after persist, and failed-writ
       assert.equal(runtime._settings.caretWidthPx, 11);
       assert.ok("PersistedLook" in (api.settings.get(OPTIONS_KEY)?.presets || {}));
       assert.equal(errors.length, 1, "guarded _setStyleName logs once");
+
+      // 3. R3-F7: deleteSavedStyle rollback restores deleted preset and clears stale activePreset
+      //    when a concurrent Studio edit broke the preset match while persistOptions was in flight.
+      const savedRes = await tools.caret_set_look.execute({
+        look: { cursorStyle: "Beam", caretWidthPx: 4 },
+        save_as: "DeleteRollback",
+      });
+      assert.equal(savedRes.ok, true);
+      assert.equal(runtime._settings.activePreset, "DeleteRollback");
+
+      let rejectDelete = null;
+      api.settings.set = async (key, value) => {
+        if (key === OPTIONS_KEY && !rejectDelete) {
+          return new Promise((_res, rej) => { rejectDelete = rej; });
+        }
+        return origSet(key, value);
+      };
+      const delP = tools.caret_delete_style.execute({ name: "DeleteRollback" });
+      await Promise.resolve();
+      api.settings.set = origSet;
+      // Concurrent Studio edit changes cursorStyle while delete persist is in flight.
+      runtime._set({ cursorStyle: "Underline" });
+      await Promise.resolve();
+
+      rejectDelete(new Error("storage offline"));
+      const delRes = await delP;
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(delRes.ok, false, "failed delete reports failure");
+      assert.ok("DeleteRollback" in (runtime._settings.presets || {}), "deleted preset is restored on rollback");
+      assert.equal(runtime._settings.cursorStyle, "Underline", "concurrent Studio edit survives delete rollback");
+      assert.equal(runtime._settings.activePreset, "", "stale activePreset is NOT restored onto edited look");
     });
   } finally {
     console.error = origError;

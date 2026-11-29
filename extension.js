@@ -1965,10 +1965,6 @@ function shouldPickUpstream({
     if (affinity.prevTop < midTop) return Number.isFinite(affinity.prevPos) && pos > affinity.prevPos + 1;
     return false;
   }
-  if ((affinity.mode === "up" || affinity.mode === "down") && Number.isFinite(affinity.refTop)) {
-    const targetTop = affinity.mode === "up" ? affinity.refTop - lineHeightPx : affinity.refTop + lineHeightPx;
-    return Math.abs(upTop - targetTop) < Math.abs(downTop - targetTop);
-  }
   return false;
 }
 function editableText(documentRef, element) {
@@ -3596,11 +3592,6 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
     dispose
   };
 }
-function isMacPlatform(win) {
-  const nav = win?.navigator || globalThis.navigator;
-  const plat = String(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
-  return /mac/i.test(plat);
-}
 function canBeTwoPlace(el) {
   if (!el || el.tagName === "INPUT") return false;
   const val = el.value;
@@ -3613,7 +3604,6 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const documentRef = doc || globalThis.document;
   const windowRef = win || documentRef?.defaultView || globalThis;
   const outcomes = recorder || createOutcomeRecorder();
-  const isMac = isMacPlatform(windowRef);
   let settings = typeof getSettings === "function" ? getSettings() || {} : {};
   let active = null;
   let disposed = false;
@@ -3625,13 +3615,11 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let framePing = false;
   let dirty = false;
   let focusPulse = false;
-  const lastPlaced = { el: null, pos: -1, len: -1, top: 0, y: 0, bottom: 0 };
-  const prevPlaced = { el: null, pos: -1, len: -1, top: 0 };
-  const pendingHint = { mode: "", clientY: 0, refTop: 0, matchTop: NaN };
+  const lastPlaced = { el: null, pos: -1, len: -1, top: 0 };
+  const pointerHint = { active: false, clientY: 0 };
   const savedUpstream = { el: null, pos: -1, len: -1 };
+  const affinitySpec = { mode: "", clientY: NaN, prevTop: NaN, prevPos: -1 };
   const affinityMeasureOpts = { verified: true, affinity: null };
-  let pendingKeyupMove = false;
-  let lastChangeWasInput = false;
   const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
   let paletteOpen = readPaletteOpen();
   let paletteTrustQuery = true;
@@ -3659,21 +3647,17 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     savedUpstream.pos = -1;
     savedUpstream.len = -1;
   };
+  const clearPointerHint = () => {
+    pointerHint.active = false;
+  };
   const clearWrapAffinity = () => {
     lastPlaced.el = null;
     lastPlaced.pos = -1;
     lastPlaced.len = -1;
-    prevPlaced.el = null;
-    prevPlaced.pos = -1;
-    prevPlaced.len = -1;
-    pendingHint.mode = "";
-    pendingHint.matchTop = NaN;
+    clearPointerHint();
     clearSavedUpstream();
-    pendingKeyupMove = false;
-    lastChangeWasInput = false;
   };
-  const isSavedUpstreamFor = (el) => savedUpstream.el === el && savedUpstream.len === (el?.value?.length ?? -1) && savedUpstream.pos === (el?.selectionStart ?? -1);
-  const pointerOutsideCaretLine = (clientY) => lastPlaced.el !== null && (clientY < lastPlaced.y - 0.5 || clientY > lastPlaced.bottom + 0.5);
+  const isSavedUpstreamFor = (el, pos, len) => savedUpstream.el === el && savedUpstream.len === len && savedUpstream.pos === pos;
   const perf = windowRef?.performance || globalThis.performance;
   const now = typeof perf?.now === "function" ? () => perf.now() : null;
   const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -3919,8 +3903,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       hide();
       clearRemembered();
       invalidateHitTest();
-      pendingHint.mode = "";
-      pendingHint.matchTop = NaN;
+      clearPointerHint();
       outcomes.record(target, "none", covered ? DIAG_REASONS.COVERED_PANEL : DIAG_REASONS.PALETTE_OPEN, documentRef);
       return;
     }
@@ -3939,9 +3922,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       selection.paint(target, selColor, textColor, dark);
       clearRemembered();
       invalidateHitTest();
-      pendingHint.mode = "";
-      pendingHint.matchTop = NaN;
-      clearSavedUpstream();
+      clearWrapAffinity();
       outcomes.record(target, "none", DIAG_REASONS.SELECTION, documentRef);
       return;
     }
@@ -3953,54 +3934,51 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       hide();
       clearRemembered();
       invalidateHitTest();
-      pendingHint.mode = "";
-      pendingHint.matchTop = NaN;
+      clearWrapAffinity();
       outcomes.record(target, "none", DIAG_REASONS.WINDOW_BLUR, documentRef);
       return;
     }
     blockedTarget = null;
     active = target;
     follow(target);
-    const hadHint = !!pendingHint.mode;
+    const curLen = target.value?.length ?? -1;
+    const curPos = target.selectionStart ?? -1;
     let measureOpts = VERIFIED_MEASURE_OPTS;
-    if (hadHint) {
-      affinityMeasureOpts.affinity = pendingHint;
+    if (pointerHint.active) {
+      affinitySpec.mode = "pointer";
+      affinitySpec.clientY = pointerHint.clientY;
+      affinitySpec.prevTop = NaN;
+      affinitySpec.prevPos = -1;
+      affinityMeasureOpts.affinity = affinitySpec;
       measureOpts = affinityMeasureOpts;
-    } else if (isSavedUpstreamFor(target)) {
+    } else if (isSavedUpstreamFor(target, curPos, curLen)) {
       affinityMeasureOpts.affinity = UPSTREAM_AFFINITY;
       measureOpts = affinityMeasureOpts;
+    } else if (lastPlaced.el === target && lastPlaced.len === curLen) {
+      affinitySpec.mode = "prev";
+      affinitySpec.clientY = NaN;
+      affinitySpec.prevTop = lastPlaced.top;
+      affinitySpec.prevPos = lastPlaced.pos;
+      affinityMeasureOpts.affinity = affinitySpec;
+      measureOpts = affinityMeasureOpts;
     }
+    clearPointerHint();
     const rect = measurer.measure(target, measureOpts);
-    pendingHint.mode = "";
-    pendingHint.matchTop = NaN;
     if (rect) {
-      const curLen = target.value?.length ?? -1;
-      const curPos = rect.pos ?? (target.selectionStart ?? -1);
-      if (lastPlaced.el === target && lastPlaced.pos !== curPos) {
-        prevPlaced.el = lastPlaced.el;
-        prevPlaced.pos = lastPlaced.pos;
-        prevPlaced.len = lastPlaced.len;
-        prevPlaced.top = lastPlaced.top;
-        pendingKeyupMove = !hadHint;
-      } else if (lastPlaced.el !== target) {
-        prevPlaced.el = null;
-        prevPlaced.pos = -1;
-        prevPlaced.len = -1;
-        pendingKeyupMove = false;
-      }
+      const placedPos = rect.pos ?? curPos;
       lastPlaced.el = target;
-      lastPlaced.pos = curPos;
+      lastPlaced.pos = placedPos;
       lastPlaced.len = curLen;
       lastPlaced.top = Number.isFinite(rect.markerTop) ? rect.markerTop : 0;
-      lastPlaced.y = rect.y;
-      lastPlaced.bottom = rect.y + (rect.height || 0);
       if (rect.wrapAffinity === "upstream") {
         savedUpstream.el = target;
-        savedUpstream.pos = curPos;
+        savedUpstream.pos = placedPos;
         savedUpstream.len = curLen;
-      } else if (savedUpstream.el === target && (savedUpstream.pos !== curPos || savedUpstream.len !== curLen || rect.wrapAffinity === "downstream")) {
+      } else if (savedUpstream.el !== null) {
         clearSavedUpstream();
       }
+    } else if (savedUpstream.el !== null) {
+      clearSavedUpstream();
     }
     followedBox = rect?.box || null;
     if (rect?.color) {
@@ -4097,9 +4075,13 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const wasDirty = dirty;
     framePing = false;
     dirty = false;
-    if (disposed || composing) return;
+    if (disposed || composing) {
+      clearPointerHint();
+      return;
+    }
     if (wasDirty) measureAndApply(documentRef.activeElement, ping);
     else settleCheck();
+    clearPointerHint();
     continueSettle();
   };
   function requestFrame() {
@@ -4311,11 +4293,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     if (composing) return;
-    clearSavedUpstream();
-    pendingHint.mode = "";
-    pendingHint.matchTop = NaN;
-    pendingKeyupMove = false;
-    lastChangeWasInput = true;
+    clearWrapAffinity();
     schedule(true);
   };
   const onCompositionStart = (event) => {
@@ -4344,69 +4322,16 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const target = documentRef.activeElement;
     let forceRemeasure = false;
     if (type === "selectionchange") {
-      if (target && (target !== lastPlaced.el || (target.selectionStart ?? -1) !== lastPlaced.pos || (target.value?.length ?? -1) !== lastPlaced.len)) {
+      if (savedUpstream.el !== null && (!target || target !== savedUpstream.el || (target.selectionStart ?? -1) !== savedUpstream.pos || (target.value?.length ?? -1) !== savedUpstream.len)) {
         clearSavedUpstream();
-        lastChangeWasInput = false;
       }
+    } else if (type === "keyup") {
+      clearPointerHint();
     } else if (type === "mouseup") {
       if (typeof event.clientY === "number" && target && target.isConnected !== false && target !== skippedNonHost && isTextTarget(target) && (!event.target || event.target === target || target.contains?.(event.target))) {
-        pendingHint.mode = "pointer";
-        pendingHint.clientY = event.clientY;
-        pendingHint.matchTop = NaN;
-        pendingKeyupMove = false;
-        if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target) && pointerOutsideCaretLine(event.clientY)) {
-          forceRemeasure = true;
-        }
-      }
-    } else if (type === "keyup" && target && target.tagName === "TEXTAREA" && target !== skippedNonHost && isTextTarget(target)) {
-      const key = event.key;
-      const curPos = target.selectionStart ?? -1;
-      const curLen = target.value?.length ?? -1;
-      if (key === "End" || isMac && event.metaKey && key === "ArrowRight" || isMac && event.ctrlKey && (key === "e" || key === "E")) {
-        pendingHint.mode = "upstream";
-        pendingHint.matchTop = NaN;
-        pendingKeyupMove = false;
-        if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target) && !isSavedUpstreamFor(target)) {
-          forceRemeasure = true;
-        }
-      } else if (isMac && key === "Meta" && !lastChangeWasInput && canBeTwoPlace(target)) {
-        let matchTop = NaN;
-        if (lastPlaced.el === target && lastPlaced.len === curLen && lastPlaced.pos !== curPos && curPos > lastPlaced.pos) {
-          matchTop = lastPlaced.top;
-        } else if (pendingKeyupMove && prevPlaced.el === target && prevPlaced.len === curLen && curPos > prevPlaced.pos) {
-          matchTop = prevPlaced.top;
-        }
-        pendingKeyupMove = false;
-        if (Number.isFinite(matchTop)) {
-          pendingHint.mode = "upstream";
-          pendingHint.matchTop = matchTop;
-          if (target === lastEl && sameTargetSig(target) && !blockedTarget && !isSavedUpstreamFor(target)) {
-            forceRemeasure = true;
-          }
-        }
-      } else if (key === "ArrowUp" || key === "ArrowDown") {
-        let refTop = NaN;
-        if (lastPlaced.el === target && lastPlaced.pos !== curPos) {
-          refTop = lastPlaced.top;
-        } else if (pendingKeyupMove && prevPlaced.el === target) {
-          refTop = prevPlaced.top;
-        }
-        pendingKeyupMove = false;
-        if (Number.isFinite(refTop)) {
-          pendingHint.mode = key === "ArrowUp" ? "up" : "down";
-          pendingHint.refTop = refTop;
-          pendingHint.matchTop = NaN;
-          if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
-            forceRemeasure = true;
-          }
-        }
-      } else if (key === "Home" || key === "ArrowLeft" || key === "ArrowRight") {
-        const wasUpstream = isSavedUpstreamFor(target);
-        clearSavedUpstream();
-        pendingHint.mode = "";
-        pendingHint.matchTop = NaN;
-        pendingKeyupMove = false;
-        if (wasUpstream && target === lastEl && sameTargetSig(target) && !blockedTarget) {
+        pointerHint.active = true;
+        pointerHint.clientY = event.clientY;
+        if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
           forceRemeasure = true;
         }
       }
@@ -4416,6 +4341,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     if (!forceRemeasure && target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
+      clearPointerHint();
       if (type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }
@@ -4436,6 +4362,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       const contains = typeof source.contains === "function" ? source.contains(target) : source === target;
       if (!contains) return;
     }
+    clearPointerHint();
     invalidateHitTest();
     schedule(false);
   };
@@ -4451,12 +4378,12 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (typeof event?.clientY === "number") {
       const target = documentRef.activeElement;
       if (target && target.isConnected !== false && target !== skippedNonHost && isTextTarget(target) && (!event.target || event.target === target || target.contains?.(event.target))) {
-        pendingHint.mode = "pointer";
-        pendingHint.clientY = event.clientY;
-        pendingHint.matchTop = NaN;
-        pendingKeyupMove = false;
-        if (!frame && target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target) && pointerOutsideCaretLine(event.clientY)) {
+        pointerHint.active = true;
+        pointerHint.clientY = event.clientY;
+        if (!(frame && dirty) && target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
           schedule(true);
+        } else if (!frame && !followed) {
+          clearPointerHint();
         }
       }
     }
@@ -4493,6 +4420,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   const onWindowBlur = () => {
     readSettings();
+    clearWrapAffinity();
     if (settings.hideOnWindowBlur === false) return;
     windowBlurred = true;
     clearRemembered();
@@ -4504,6 +4432,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   const onWindowFocus = () => {
     windowBlurred = false;
+    clearWrapAffinity();
     invalidateHitTest();
     schedule(true);
   };
@@ -4715,6 +4644,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const target = documentRef.activeElement || active;
     if (!target || !isCaretHost(target) || !target.closest?.(".pxd-root")) return;
     measurer.invalidate?.();
+    clearPointerHint();
     invalidateHitTest();
     hide();
     schedule(false);

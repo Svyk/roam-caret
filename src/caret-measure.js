@@ -529,10 +529,6 @@ function shouldPickUpstream({
     if (affinity.prevTop < midTop) return Number.isFinite(affinity.prevPos) && pos > affinity.prevPos + 1;
     return false;
   }
-  if ((affinity.mode === "up" || affinity.mode === "down") && Number.isFinite(affinity.refTop)) {
-    const targetTop = affinity.mode === "up" ? affinity.refTop - lineHeightPx : affinity.refTop + lineHeightPx;
-    return Math.abs(upTop - targetTop) < Math.abs(downTop - targetTop);
-  }
   return false;
 }
 
