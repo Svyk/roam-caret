@@ -6561,3 +6561,157 @@ test("R7-2 (R6-F1): pointer hint records only primary button/pointer and clears 
   lite.dispose();
   assert.equal(env.docListeners.some((l) => l.type === "pointercancel"), false, "dispose removes pointercancel listener");
 });
+
+test("R7-3 (R6-F2): reapplyClip measures when index or text length changed, and onHostResize runs 0.6.9 box check on <0.5px size delta", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const origNow = performance.now;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    let fakeNow = 1000;
+    let nextId = 1;
+    const queue = new Map();
+    performance.now = () => fakeNow;
+    env.win.performance = { now: () => fakeNow };
+    env.win.requestAnimationFrame = (cb) => { const id = nextId++; queue.set(id, cb); return id; };
+    env.win.cancelAnimationFrame = (id) => { queue.delete(id); };
+    globalThis.requestAnimationFrame = env.win.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = env.win.cancelAnimationFrame;
+
+    const runOneFrame = () => {
+      fakeNow += 16.67;
+      const batch = [...queue.entries()];
+      queue.clear();
+      for (const [, cb] of batch) cb(fakeNow);
+    };
+
+    try {
+      let scrollerBox = { left: 0, top: 50, right: 800, bottom: 500, width: 800, height: 450 };
+      const scroller = makeChainNode({ tagName: "DIV", className: "rm-article-wrapper", parent: env.body });
+      scroller.getBoundingClientRect = () => ({ ...scrollerBox });
+      const flow = makeChainNode({ tagName: "DIV", className: "rm-block-children", parent: scroller });
+      const origComputed = env.win.getComputedStyle;
+      env.win.getComputedStyle = (el) => {
+        if (el === scroller) return { overflowX: "visible", overflowY: "auto", position: "static", zIndex: "auto", display: "block" };
+        return origComputed ? origComputed(el) : { overflowX: "visible", overflowY: "visible", position: "static", zIndex: "auto", display: "block" };
+      };
+      let fieldBox = { left: 100, top: 200, width: 300, height: 40, right: 400, bottom: 240 };
+      const block = makeField({
+        tagName: "TEXTAREA",
+        className: "rm-block__input",
+        parent: flow,
+        doc: env.doc,
+        box: fieldBox,
+      });
+      block.getBoundingClientRect = () => ({ ...fieldBox });
+      block.value = "hello";
+      block.selectionStart = 5;
+      block.selectionEnd = 5;
+
+      const subs = new Set();
+      let latestRect = null;
+      let measureCalls = 0;
+      const measurer = {
+        measure(el) {
+          measureCalls += 1;
+          const b = el.getBoundingClientRect();
+          const rect = {
+            x: b.left + (el.selectionStart || 0) * 8,
+            y: b.top + 4,
+            width: 8,
+            height: 19,
+            visible: true,
+            glyph: "",
+            color: "rgb(20, 20, 20)",
+            fontSize: "14px",
+            fontFamily: "Inter",
+            box: b,
+            el,
+            pos: el.selectionStart ?? 0,
+            markerLeft: (el.selectionStart || 0) * 8,
+            markerTop: 4,
+          };
+          latestRect = rect;
+          for (const fn of subs) fn(rect);
+          return rect;
+        },
+        latest() { return latestRect; },
+        clear() { latestRect = null; for (const fn of subs) fn(null); },
+        restore(r) { latestRect = r; for (const fn of subs) fn(r); },
+        subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+        invalidate() {},
+      };
+
+      const settings = {
+        ...DEFAULTS,
+        cursorStyle: "Box",
+        smoothEnabled: mode === "canvas",
+        energyEffect: mode === "canvas",
+        hideNativeCaret: true,
+      };
+      const engine = mode === "canvas" ? new CursorEngine({ settings, doc: env.doc, measurer }) : null;
+      const follower = mode === "canvas"
+        ? installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine })
+        : installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+      if (engine) engine.start();
+
+      const ro = env.resizeObservers[0];
+      env.doc.activeElement = block;
+      env.fireDoc("focusin", { target: block });
+      if (engine) env.fireWin("focusin", { target: block });
+      for (let i = 0; i < 6; i += 1) runOneFrame();
+      assert.equal(measurer.latest().x, 140);
+      assert.equal(measurer.latest().y, 204);
+
+      // 1. Caret moved (ArrowLeft updates selectionStart 5 -> 4 before queued selectionchange) right before ResizeObserver on scroller:
+      //    reapplyClip delegates to normal measure instead of painting old x=140 and marking pos=4 as measured!
+      measureCalls = 0;
+      env.fireDoc("keydown", { key: "ArrowLeft", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
+      block.selectionStart = 4;
+      block.selectionEnd = 4;
+      scrollerBox = { left: 0, top: 50, right: 800, bottom: 480, width: 800, height: 430 };
+      ro.fire(scroller, 800, 430);
+      assert.equal(measureCalls, 1, `${mode}: reapplyClip measures when index differs from last measured`);
+      assert.equal(measurer.latest().x, 132, `${mode}: caret updated to pos=4 immediately`);
+      env.fireDoc("selectionchange", {});
+      env.fireDoc("keyup", { key: "ArrowLeft", target: block, isTrusted: true });
+      runOneFrame();
+      assert.equal(measurer.latest().x, 132);
+
+      // 2. Text length changed right before ResizeObserver on scroller (same selectionStart=4, value grows):
+      measureCalls = 0;
+      block.value = "hello world";
+      scrollerBox = { left: 0, top: 50, right: 800, bottom: 460, width: 800, height: 410 };
+      ro.fire(scroller, 800, 410);
+      assert.equal(measureCalls, 1, `${mode}: reapplyClip measures when text length differs from last measured`);
+
+      // 3. Sibling resize shifts field top (200 -> 320) while ResizeObserver batch includes followed with <0.5px width delta (300 -> 300.25):
+      measureCalls = 0;
+      fieldBox = { left: 100, top: 320, width: 300.25, height: 40, right: 400.25, bottom: 360 };
+      scrollerBox = { left: 0, top: 50, right: 800, bottom: 520, width: 800, height: 470 };
+      ro.cb([
+        { target: block, borderBoxSize: [{ inlineSize: 300.25, blockSize: 40 }] },
+        { target: flow, borderBoxSize: [{ inlineSize: 800, blockSize: 400 }] },
+        { target: scroller, borderBoxSize: [{ inlineSize: 800, blockSize: 470 }] },
+      ]);
+      assert.equal(measureCalls, 1, `${mode}: <0.5px size delta still runs 0.6.9 box check and measures moved field`);
+      assert.equal(measurer.latest().y, 324, `${mode}: caret moved immediately to new field top`);
+
+      // 4. Same <0.5px RO entry when field did NOT move at all still runs 0 measures:
+      measureCalls = 0;
+      scrollerBox = { left: 0, top: 50, right: 800, bottom: 500, width: 800, height: 450 };
+      ro.cb([
+        { target: block, borderBoxSize: [{ inlineSize: 300.25, blockSize: 40 }] },
+        { target: scroller, borderBoxSize: [{ inlineSize: 800, blockSize: 450 }] },
+      ]);
+      assert.equal(measureCalls, 0, `${mode}: unchanged box with <0.5px RO entry still runs 0 measures`);
+
+      follower.dispose();
+      if (engine) engine.stop();
+    } finally {
+      performance.now = origNow;
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
+  }
+});

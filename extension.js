@@ -4383,6 +4383,15 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (windowBlurred && settings.hideOnWindowBlur !== false) return;
     const rect = lastMeasuredRect;
     if (!rect || rect.el !== target) return;
+    const curLen = target.value?.length ?? -1;
+    const curPos = target.selectionStart ?? -1;
+    const curEnd = target.selectionEnd ?? -1;
+    if (lastDrawn.el !== target || curLen !== lastDrawn.len || curPos !== lastDrawn.pos || curPos !== (rect.pos ?? -1) || curEnd !== curPos || selectionChangedSinceMeasure) {
+      painter.invalidateClip?.();
+      invalidateHitTest();
+      measureAndApply(target, false);
+      return;
+    }
     readSettings();
     painter.invalidateClip?.();
     const clipRect = painter.readClip?.(target, layerTop);
@@ -4441,8 +4450,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       }
     }
     outcomes.record(target, outcomeCaret, outcomeReason, documentRef);
-    if (painted) rememberTarget(target);
-    else clearRemembered();
+    if (!painted) clearRemembered();
   };
   let frameToken = 0;
   const flush = () => {
@@ -4615,13 +4623,22 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const widthSame = !!(size && box) && sameSize(size.inlineSize, box.width);
     const heightSame = !!(size && box) && sameSize(size.blockSize, box.height);
     if (widthSame && heightSame) {
+      if (documentRef.activeElement !== followed) {
+        if (clipResized) painter.invalidateClip?.();
+        return;
+      }
+      if (!sameBox(followed.getBoundingClientRect(), followedBox)) {
+        if (clipResized) painter.invalidateClip?.();
+        invalidateHitTest();
+        measureAndApply(followed, false);
+        return;
+      }
       if (clipResized) {
         if (clipUpdatedInSettle) {
           clipUpdatedInSettle = false;
           return;
         }
-        if (documentRef.activeElement === followed) reapplyClip(followed);
-        else painter.invalidateClip?.();
+        reapplyClip(followed);
       }
       return;
     }
