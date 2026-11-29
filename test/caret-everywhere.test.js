@@ -3084,79 +3084,126 @@ test("Part B2: occlusion guard checks elementFromPoint on field's root once per 
     const env = createFakeEnv();
     const raf = rafQueue(env.win);
     const measurer = makeMeasurer(env);
+    let overlayWritesThisUpdate = 0;
+    let overlayEl = null;
+    const origCreateEl = env.doc.createElement.bind(env.doc);
+    env.doc.createElement = (tag) => {
+      const el = origCreateEl(tag);
+      const baseStyle = el.style;
+      el.style = new Proxy(baseStyle, {
+        set(target, prop, value) {
+          if (overlayEl && el === overlayEl) overlayWritesThisUpdate += 1;
+          target[prop] = value;
+          return true;
+        },
+      });
+      return el;
+    };
     const settings = { ...DEFAULTS, hideNativeCaret: true, hideOnWindowBlur: true, smoothEnabled: mode === "canvas" };
     const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
     const ctrl = mode === "lite"
       ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
       : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+    overlayEl = mode === "lite" ? ctrl.overlay : null;
     const shown = () => (mode === "lite" ? ctrl.overlay.style.display !== "none" : measurer.latest() !== null);
 
-    let hitResult = null;
-    const probeCalls = [];
-    env.doc.elementFromPoint = (x, y) => {
-      probeCalls.push({ x, y });
-      return hitResult;
-    };
-
+    const blockBox = { left: 100, top: 200, width: 300, height: 30, right: 400, bottom: 230 };
     const block = makeField({
       tagName: "TEXTAREA",
       className: "rm-block__input",
       parent: env.body,
       doc: env.doc,
-      box: { left: 100, top: 200, width: 300, height: 30 },
+      box: blockBox,
     });
-    const childOfBlock = { nodeType: 1, parentNode: block, parentElement: block };
+    const childOfBlock = { nodeType: 1, parentNode: block, parentElement: block, style: {} };
     block.contains = (node) => node === block || node === childOfBlock;
     const cover = makeChainNode({ className: "cs-studio-preview", parent: env.body });
+    const transparentOverlay = { nodeType: 1, style: { pointerEvents: "none" } };
 
-    // 1. elementFromPoint returns the field -> painted, exactly 1 probe call.
-    hitResult = block;
+    // Coordinate-aware elementFromPoint honoring viewport bounds, bounding boxes, and pointer-events: none.
+    const layers = [];
+    const probeCalls = [];
+    let writesBeforeProbe = 0;
+    const containsPoint = (b, x, y) => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
+    env.doc.elementFromPoint = (x, y) => {
+      writesBeforeProbe = overlayWritesThisUpdate;
+      probeCalls.push({ x, y });
+      if (x < 0 || y < 0 || x >= env.win.innerWidth || y >= env.win.innerHeight) return null;
+      for (let i = layers.length - 1; i >= 0; i -= 1) {
+        const entry = layers[i];
+        if (!entry.active) continue;
+        if (entry.el.style?.pointerEvents === "none") continue;
+        const b = typeof entry.box === "function" ? entry.box() : entry.box;
+        if (containsPoint(b, x, y)) return entry.el;
+      }
+      return null;
+    };
+
+    const blockLayer = { el: block, box: () => block.getBoundingClientRect(), active: true };
+    const childLayer = { el: childOfBlock, box: () => block.getBoundingClientRect(), active: false };
+    const coverLayer = { el: cover, box: { left: 80, top: 180, right: 420, bottom: 250 }, active: false };
+    const transparentLayer = { el: transparentOverlay, box: { left: 0, top: 0, right: 1200, bottom: 700 }, active: true };
+    layers.push(blockLayer, childLayer, coverLayer, transparentLayer);
+
+    // 1. elementFromPoint skips pointer-events: none overlay and hits field at caret point -> painted, 1 probe, read-before-write.
+    overlayWritesThisUpdate = 0;
     env.doc.activeElement = block;
     env.fireDoc("focusin", { target: block });
     raf.flush();
     assert.equal(shown(), true, `${mode}: paints when elementFromPoint returns field`);
     assert.equal(probeCalls.length, 1, `${mode}: exactly one elementFromPoint per update`);
+    assert.equal(writesBeforeProbe, 0, `${mode}: elementFromPoint runs in read phase before overlay style writes`);
+    if (mode === "lite") assert.ok(overlayWritesThisUpdate > 0, "lite: overlay style writes occurred after the hit test");
+    assert.ok(probeCalls[0].x >= blockBox.left + 1 && probeCalls[0].x <= blockBox.right - 1, `${mode}: probe x clamped inside field`);
+    assert.ok(probeCalls[0].y >= blockBox.top + 1 && probeCalls[0].y <= blockBox.bottom - 1, `${mode}: probe y clamped inside field`);
     assert.equal(block.style.getPropertyValue("caret-color"), "transparent");
 
-    // 2. elementFromPoint returns a child of the field -> painted.
+    // 2. elementFromPoint hits a child inside the field -> painted.
     probeCalls.length = 0;
-    hitResult = childOfBlock;
+    childLayer.active = true;
     ctrl.refresh();
     assert.equal(shown(), true, `${mode}: paints when elementFromPoint returns a child of the field`);
     assert.equal(probeCalls.length, 1);
+    childLayer.active = false;
 
-    // 3. elementFromPoint returns another element -> not painted, fallback caret shown.
+    // 3. Cover box positioned over the caret point -> hidden, fallback caret shown.
     probeCalls.length = 0;
-    hitResult = cover;
+    coverLayer.active = true;
     ctrl.refresh();
     assert.equal(shown(), false, `${mode}: hidden when covered by another element`);
     assert.equal(block.style.getPropertyValue("caret-color"), "auto", `${mode}: fallback caret shown when covered`);
     assert.equal(probeCalls.length, 1);
 
-    // 4. elementFromPoint returns null (outside viewport) -> treated as covered, fallback caret shown.
+    // 4. Point outside viewport -> elementFromPoint returns null -> treated as covered, fallback caret shown.
     probeCalls.length = 0;
-    hitResult = null;
+    coverLayer.active = false;
+    blockLayer.active = false;
     ctrl.refresh();
     assert.equal(shown(), false, `${mode}: null treated as covered`);
     assert.equal(block.style.getPropertyValue("caret-color"), "auto");
     assert.equal(probeCalls.length, 1);
+    blockLayer.active = true;
 
-    // 5. Recovery when scrolled out from under the cover (no key press needed).
+    // 5. Recovery when scrolled out from under the cover (cover stays at top 180..250, block moves to top 300..330).
+    coverLayer.active = true;
+    ctrl.refresh();
+    assert.equal(shown(), false);
     probeCalls.length = 0;
-    hitResult = block;
+    block.getBoundingClientRect = () => ({ left: 100, top: 300, width: 300, height: 30, right: 400, bottom: 330 });
     env.fireWin("scroll", { target: env.doc });
     raf.flush();
-    assert.equal(shown(), true, `${mode}: recovers on scroll without a key press`);
+    assert.equal(shown(), true, `${mode}: recovers when scrolled out from under cover without a key press`);
     assert.equal(block.style.getPropertyValue("caret-color"), "transparent", `${mode}: fallback caret removed when uncovered`);
     assert.equal(probeCalls.length, 1);
+    assert.ok(probeCalls[0].y >= 301 && probeCalls[0].y <= 329, `${mode}: probe tracks scrolled field coordinates`);
 
     // 6. Recovery when a cover mounted on body is removed (no key press needed).
-    hitResult = cover;
+    block.getBoundingClientRect = () => blockBox;
     ctrl.refresh();
     assert.equal(shown(), false);
     assert.equal(block.style.getPropertyValue("caret-color"), "auto");
     probeCalls.length = 0;
-    hitResult = block;
+    coverLayer.active = false;
     const bodyObserver = env.observers.find((o) => o.targets.some((t) => t.target === env.body));
     bodyObserver.cb([{ addedNodes: [], removedNodes: [cover] }]);
     raf.flush();
@@ -3208,17 +3255,18 @@ test("Part B2: occlusion guard checks elementFromPoint on field's root once per 
 
     // 8. Shadow root: uses field.getRootNode().elementFromPoint, not document.elementFromPoint, and clamps probe 1px inside box.
     const shadowCalls = [];
+    const shadowBox = { left: 50, top: 80, width: 100, height: 24, right: 150, bottom: 104 };
     const shadowRoot = {
       elementFromPoint(x, y) {
         shadowCalls.push({ x, y });
-        return shadowField;
+        return containsPoint(shadowBox, x, y) ? shadowField : null;
       },
     };
     const shadowField = makeField({
       tagName: "INPUT",
       parent: env.body,
       doc: env.doc,
-      box: { left: 50, top: 80, width: 100, height: 24 },
+      box: shadowBox,
     });
     shadowField.getRootNode = () => shadowRoot;
     const origMeasure = measurer.measure.bind(measurer);
@@ -3240,18 +3288,23 @@ test("Part B2: occlusion guard checks elementFromPoint on field's root once per 
     measurer.measure = origMeasure;
     const studio = makeChainNode({ className: "cs-studio", parent: env.body });
     const previewCard = makeChainNode({ className: "cs-studio-preview", parent: studio });
-    const previewDemo = makeField({ tagName: "TEXTAREA", className: "cs-demo", parent: previewCard, doc: env.doc });
-    const hexField = makeField({ tagName: "INPUT", parent: studio, doc: env.doc });
+    const previewDemoBox = { left: 100, top: 40, width: 300, height: 70, right: 400, bottom: 110 };
+    const previewDemo = makeField({ tagName: "TEXTAREA", className: "cs-demo", parent: previewCard, doc: env.doc, box: previewDemoBox });
+    const hexFieldBox = { left: 100, top: 80, width: 180, height: 28, right: 280, bottom: 108 };
+    const hexField = makeField({ tagName: "INPUT", parent: studio, doc: env.doc, box: hexFieldBox });
     env.body.classList.add("cs-studio-open");
 
-    hitResult = previewDemo;
+    layers.push(
+      { el: hexField, box: hexFieldBox, active: true },
+      { el: previewCard, box: { left: 80, top: 20, right: 440, bottom: 130 }, active: true },
+      { el: previewDemo, box: previewDemoBox, active: true },
+    );
     env.doc.activeElement = previewDemo;
     env.fireDoc("focusin", { target: previewDemo });
     raf.flush();
     assert.equal(shown(), true, `${mode}: Studio preview paints when uncovered`);
 
-    // Focus hexField scrolled under previewCard -> elementFromPoint hits previewCard -> hidden.
-    hitResult = previewCard;
+    // Focus hexField scrolled under previewCard (top 80..108 sits under previewCard 20..130 and previewDemo 40..110) -> hidden.
     env.doc.activeElement = hexField;
     env.fireDoc("focusin", { target: hexField });
     raf.flush();

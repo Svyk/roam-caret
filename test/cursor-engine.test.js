@@ -333,8 +333,28 @@ test("D9: torch parks when settled and not pulsing, wakes on activity/mousemove;
   };
 
   let docFocused = true;
-  const timers = [];
-  const rafs = [];
+  let nextTimerId = 1;
+  let nextRafId = 1;
+  const timers = new Map();
+  const rafs = new Map();
+  const cancelledRafs = new Set();
+  const scheduleTimer = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const cancelTimer = (id) => {
+    timers.delete(id);
+  };
+  const scheduleRaf = (fn) => {
+    const id = nextRafId++;
+    rafs.set(id, fn);
+    return id;
+  };
+  const cancelRaf = (id) => {
+    rafs.delete(id);
+    cancelledRafs.add(id);
+  };
   const win = {
     innerWidth: 800,
     innerHeight: 600,
@@ -343,8 +363,8 @@ test("D9: torch parks when settled and not pulsing, wakes on activity/mousemove;
     getComputedStyle: () => ({ position: "fixed", zIndex: "10", overflowX: "visible", overflowY: "visible" }),
     addEventListener: addTo(winListeners),
     removeEventListener: removeFrom(winListeners),
-    setTimeout: (fn, ms) => (timers.push({ fn, ms }), timers.length),
-    clearTimeout() {},
+    setTimeout: scheduleTimer,
+    clearTimeout: cancelTimer,
     visualViewport: { addEventListener() {}, removeEventListener() {} },
   };
   const doc = {
@@ -373,16 +393,20 @@ test("D9: torch parks when settled and not pulsing, wakes on activity/mousemove;
     requestAnimationFrame: globalThis.requestAnimationFrame,
     cancelAnimationFrame: globalThis.cancelAnimationFrame,
   };
-  globalThis.setTimeout = (fn, ms) => (timers.push({ fn, ms }), timers.length);
-  globalThis.clearTimeout = () => {};
-  globalThis.requestAnimationFrame = (fn) => (rafs.push(fn), rafs.length);
-  globalThis.cancelAnimationFrame = () => {};
+  globalThis.setTimeout = scheduleTimer;
+  globalThis.clearTimeout = cancelTimer;
+  globalThis.requestAnimationFrame = scheduleRaf;
+  globalThis.cancelAnimationFrame = cancelRaf;
 
   const drainRafs = (limit = 10) => {
     let steps = 0;
-    while (rafs.length && steps++ < limit) {
-      const batch = rafs.splice(0, rafs.length);
-      for (const fn of batch) fn();
+    while (rafs.size && steps++ < limit) {
+      const batch = [...rafs.entries()];
+      rafs.clear();
+      cancelledRafs.clear();
+      for (const [id, fn] of batch) {
+        if (!cancelledRafs.has(id)) fn();
+      }
     }
     return steps;
   };
@@ -410,7 +434,7 @@ test("D9: torch parks when settled and not pulsing, wakes on activity/mousemove;
       drainRafs(20);
       assert.equal(engine._parked, true, "canvas loop parks immediately with no caret");
       assert.equal(engine._torchParked, true, "torch loop parks when settled and not pulsing");
-      assert.equal(timers.length, 0, "no 150ms idle polling timer is armed");
+      assert.equal(timers.size, 0, "no 150ms idle polling timer is armed");
       assert.equal(topbarQueries, 1, "chromeInsets queries .rm-topbar once");
 
       // Repeated getClipRect calls do not re-query .rm-topbar.
@@ -430,7 +454,7 @@ test("D9: torch parks when settled and not pulsing, wakes on activity/mousemove;
       // With no caret (lastActive === null), wheel/scroll/pointer do NOT wake the canvas loop.
       assert.equal(engine._parked, true, "canvas loop parked after resize with no caret");
       assert.equal(engine._torchParked, true, "torch parked after resize");
-      rafs.length = 0;
+      rafs.clear();
       for (const type of ["wheel", "scroll", "pointerdown", "pointerup", "mouseup"]) {
         for (const fn of winListeners.get(type) || []) fn({});
       }
@@ -439,22 +463,24 @@ test("D9: torch parks when settled and not pulsing, wakes on activity/mousemove;
       // Drain the torch wake from pointer/scroll, then test mousemove waking parked torch.
       drainRafs(5);
       assert.equal(engine._torchParked, true);
-      rafs.length = 0;
+      rafs.clear();
       for (const fn of winListeners.get("mousemove") || []) fn({ clientX: 120, clientY: 90 });
       assert.equal(engine._torchParked, false, "mousemove wakes parked torch");
-      assert.equal(rafs.length, 1, "torch schedules one rAF on wake");
+      assert.equal(rafs.size, 1, "torch schedules one rAF on wake");
 
       // Unfocused window hides and parks torch without timers.
       docFocused = false;
-      timers.length = 0;
+      timers.clear();
       drainRafs(5);
       assert.equal(engine._torchParked, true, "unfocused window parks torch");
-      assert.equal(timers.length, 0);
+      assert.equal(timers.size, 0);
     } finally {
       performance.now = origNow;
     }
 
     engine.stop();
+    assert.equal(timers.size, 0, "stop cancels any pending timers");
+    assert.equal(rafs.size, 0, "stop cancels any pending rAFs");
   } finally {
     Object.assign(globalThis, saved);
   }
