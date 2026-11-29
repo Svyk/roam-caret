@@ -228,6 +228,7 @@ function needsCanvas(settings) {
   if (!settings) return false;
   for (const key of CANVAS_EFFECT_KEYS) {
     if (settings[key] !== true) continue;
+    if (key === "smear" && settings.cursorStyle === "Beam") continue;
     if (key === "lineSerifs" && settings.cursorStyle !== "Line") continue;
     if (key === "blinkBreathing" && settings.blinkingEnabled === false) continue;
     if ((key === "thunderstrike" || key === "backspaceDisintegrate") && settings.flameTrail !== true) continue;

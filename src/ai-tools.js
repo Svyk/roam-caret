@@ -127,6 +127,7 @@ const NEEDS = {
   speedDemonSparks: [(s) => s.speedDemon === true, "speedDemon is on"],
   energyAurora: [(s) => s.energyEffect === true && s.gradientEnabled === true, "energyEffect and gradientEnabled are on"],
   blinkBreathing: [(s) => s.blinkingEnabled === true, "blinkingEnabled is on"],
+  smear: [(s) => s.cursorStyle !== "Beam", "cursorStyle is not Beam"],
   smearTaper: [(s) => s.smear === true, "smear is on"],
   comboGlow: [(s) => s.comboEnabled === true, "comboEnabled is on"],
   comboShower: [(s) => s.comboEnabled === true, "comboEnabled is on"],

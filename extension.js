@@ -58,6 +58,7 @@ function needsCanvas(settings) {
   if (!settings) return false;
   for (const key of CANVAS_EFFECT_KEYS) {
     if (settings[key] !== true) continue;
+    if (key === "smear" && settings.cursorStyle === "Beam") continue;
     if (key === "lineSerifs" && settings.cursorStyle !== "Line") continue;
     if (key === "blinkBreathing" && settings.blinkingEnabled === false) continue;
     if ((key === "thunderstrike" || key === "backspaceDisintegrate") && settings.flameTrail !== true) continue;
@@ -4635,6 +4636,13 @@ function fillCursorShape(e, ctx, rx, ry, rw, rh) {
   ctx.closePath();
   ctx.fill();
 }
+function applyCaretGlow(e, ctx, color, alpha, opacity) {
+  if (!e.settings.glow) return;
+  const boost = comboGlow(e);
+  const glowAlpha = Math.min(1, (0.3 + boost * 0.7) * alpha * opacity);
+  ctx.shadowColor = typeof color === "string" && color.startsWith("#") ? hexToRgba2(color, glowAlpha) : color;
+  ctx.shadowBlur = (8 + boost * 14) * alpha;
+}
 function drawLineCaret(e, isUnderline) {
   const ctx = e.ctx;
   const settings = e.settings;
@@ -4657,10 +4665,7 @@ function drawLineCaret(e, isUnderline) {
   const alpha = blinkAlpha(e, now);
   const color = e.getActiveColor() || active.textColor || "#ffffff";
   ctx.save();
-  if ((settings.crtEffect || comboGlow(e) > 0) && settings.glow) {
-    ctx.shadowColor = color;
-    ctx.shadowBlur = (8 + comboGlow(e) * 14) * alpha;
-  }
+  applyCaretGlow(e, ctx, color, alpha, opacity);
   let rx;
   let ry;
   let rw;
@@ -4738,10 +4743,7 @@ function drawBeamCaret(e) {
   const alpha = blinkAlpha(e, now);
   const color = e.getActiveColor() || active.textColor || "#ffffff";
   ctx.save();
-  if ((settings.crtEffect || comboGlow(e) > 0) && settings.glow) {
-    ctx.shadowColor = color;
-    ctx.shadowBlur = (8 + comboGlow(e) * 14) * alpha;
-  }
+  applyCaretGlow(e, ctx, color, alpha, opacity);
   const { rx, ry, rw, rh } = beamRect(active.x, active.top, active.h, caretW);
   ctx.fillStyle = settings.energyEffect ? createEnergyGradient(e, rx, ry, rw, rh, color, 0.9 * alpha * opacity) : cursorPaint(e, rx, ry, rw, rh, color, 0.9 * alpha * opacity);
   fillBeamShape(ctx, rx, ry, rw, rh);
@@ -4772,10 +4774,7 @@ function drawBoxCaret(e) {
   const alpha = blinkAlpha(e, now);
   const renderW = active.w;
   ctx.save();
-  if ((settings.crtEffect || comboGlow(e) > 0) && settings.glow) {
-    ctx.shadowColor = color;
-    ctx.shadowBlur = (10 + comboGlow(e) * 16) * alpha;
-  }
+  applyCaretGlow(e, ctx, color, alpha, opacity);
   const paintStyle = settings.energyEffect ? createEnergyGradient(e, active.x, active.top, renderW, active.h, color, 0.9 * alpha * opacity) : cursorPaint(e, active.x, active.top, renderW, active.h, color, 0.9 * alpha * opacity);
   if (hollow) {
     const corners = e.smearCorners() || {
@@ -5456,6 +5455,7 @@ var init_cursor_engine = __esm({
     __name2(underlineThickness, "underlineThickness");
     __name2(forEachTrailPoint, "forEachTrailPoint");
     __name2(fillCursorShape, "fillCursorShape");
+    __name2(applyCaretGlow, "applyCaretGlow");
     __name2(drawLineCaret, "drawLineCaret");
     BEAM_RADIUS = 3;
     __name2(beamRect, "beamRect");
@@ -5944,7 +5944,7 @@ var init_cursor_engine = __esm({
         this._smearDtT = now;
         dt = Math.min(dt, 0.05);
         const settings = this.settings;
-        const rect = settings.smear ? this.getActiveRect() : null;
+        const rect = settings.smear && this.styleFor("cursorStyle") !== "Beam" ? this.getActiveRect() : null;
         if (!rect) {
           this.smearQuad = null;
           this.smearShape = null;
@@ -6678,6 +6678,7 @@ var NEEDS = {
   speedDemonSparks: [(s) => s.speedDemon === true, "speedDemon is on"],
   energyAurora: [(s) => s.energyEffect === true && s.gradientEnabled === true, "energyEffect and gradientEnabled are on"],
   blinkBreathing: [(s) => s.blinkingEnabled === true, "blinkingEnabled is on"],
+  smear: [(s) => s.cursorStyle !== "Beam", "cursorStyle is not Beam"],
   smearTaper: [(s) => s.smear === true, "smear is on"],
   comboGlow: [(s) => s.comboEnabled === true, "comboEnabled is on"],
   comboShower: [(s) => s.comboEnabled === true, "comboEnabled is on"],

@@ -238,6 +238,8 @@ test("canvas-only Studio controls load the engine; lite-only looks do not", () =
   assert.equal(saved.rowTypeTintAmount, 90);
   assert.equal(needsCanvas({ ...DEFAULTS, cursorStyle: "Line", lineSerifs: true }), true);
   assert.equal(needsCanvas({ ...DEFAULTS, cursorStyle: "Box", lineSerifs: true }), false, "serifs only draw on Line");
+  assert.equal(needsCanvas({ ...DEFAULTS, cursorStyle: "Beam", smear: true }), false, "smear draws nothing on Beam");
+  assert.equal(needsCanvas({ ...DEFAULTS, cursorStyle: "Box", smear: true }), true, "smear draws on Box");
   assert.equal(needsCanvas({ ...DEFAULTS, blinkingEnabled: false, blinkBreathing: true }), false);
   assert.equal(needsCanvas({ ...DEFAULTS, moveDelayMs: 120 }), true);
   assert.equal(needsCanvas({ ...DEFAULTS, cursorOpacity: 0.5, blinkSpeed: 3 }), false, "lite handles opacity and blink speed");

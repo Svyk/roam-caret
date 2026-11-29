@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CursorEngine, blinkWakeMs, caretCoords } from "../src/cursor-engine.js";
+import { CursorEngine, blinkWakeMs, caretCoords, draw } from "../src/cursor-engine.js";
 import { DEFAULTS } from "../src/cursor-smith.js";
 
 function makeEngine(overrides = {}) {
@@ -128,5 +128,71 @@ test("without blinking or a caret the loop still parks", () => {
     engine.stop();
   } finally {
     Object.assign(globalThis, saved);
+  }
+});
+
+test("D7: canvas painters draw glow whenever glow is on (without crtEffect), and combo glow adds on top", () => {
+  for (const variant of [
+    { cursorStyle: "Line", boxHollow: false },
+    { cursorStyle: "Underline", boxHollow: false },
+    { cursorStyle: "Beam", boxHollow: false },
+    { cursorStyle: "Box", boxHollow: false },
+    { cursorStyle: "Box", boxHollow: true },
+  ]) {
+    const { engine, set } = makeEngine({
+      ...variant,
+      glow: true,
+      crtEffect: false,
+      blinkingEnabled: false,
+      colorLight: "#00695e",
+      cursorOpacity: 1,
+    });
+    const drawn = [];
+    const ctx = {
+      shadowColor: "",
+      shadowBlur: 0,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 0,
+      lineJoin: "",
+      globalAlpha: 1,
+      clearRect() {},
+      save() {},
+      restore() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      closePath() {},
+      roundRect() {},
+      fillRect() {},
+      measureText: () => ({ fontBoundingBoxAscent: 10, fontBoundingBoxDescent: 3 }),
+      fillText() {},
+      fill() { drawn.push({ shadowColor: this.shadowColor, shadowBlur: this.shadowBlur }); },
+      stroke() { drawn.push({ shadowColor: this.shadowColor, shadowBlur: this.shadowBlur }); },
+    };
+    engine.ctx = ctx;
+    engine.canvas = { ownerDocument: { defaultView: { innerWidth: 800, innerHeight: 600 } } };
+    set(20, 1);
+    engine.updateActivePoint();
+    engine.updateSmoothCursor();
+    draw(engine);
+    assert.ok(drawn.length >= 1, `${variant.cursorStyle} drew`);
+    assert.equal(drawn[0].shadowBlur, 8, `${variant.cursorStyle}: glow shadowBlur matches lite painter`);
+    assert.equal(drawn[0].shadowColor, "rgba(0, 105, 94, 0.3)", `${variant.cursorStyle}: glow shadowColor at 0.3 alpha`);
+
+    // Combo glow adds on top.
+    drawn.length = 0;
+    engine.settings = { ...engine.settings, comboEnabled: true, comboGlow: true };
+    engine.comboLevel = 0.5;
+    draw(engine);
+    assert.ok(drawn[0].shadowBlur > 8, `${variant.cursorStyle}: combo glow adds blur on top`);
+
+    // With glow off, no shadow is set.
+    drawn.length = 0;
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = "";
+    engine.settings = { ...engine.settings, glow: false };
+    draw(engine);
+    assert.equal(drawn[0].shadowBlur, 0, `${variant.cursorStyle}: glow off sets no shadowBlur`);
   }
 });

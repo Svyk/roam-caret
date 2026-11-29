@@ -934,6 +934,14 @@ function fillCursorShape(e, ctx, rx, ry, rw, rh) {
   ctx.fill();
 }
 __name(fillCursorShape, "fillCursorShape");
+function applyCaretGlow(e, ctx, color, alpha, opacity) {
+  if (!e.settings.glow) return;
+  const boost = comboGlow(e);
+  const glowAlpha = Math.min(1, (0.3 + boost * 0.7) * alpha * opacity);
+  ctx.shadowColor = typeof color === "string" && color.startsWith("#") ? hexToRgba(color, glowAlpha) : color;
+  ctx.shadowBlur = (8 + boost * 14) * alpha;
+}
+__name(applyCaretGlow, "applyCaretGlow");
 function drawLineCaret(e, isUnderline) {
   const ctx = e.ctx;
   const settings = e.settings;
@@ -956,10 +964,7 @@ function drawLineCaret(e, isUnderline) {
   const alpha = blinkAlpha(e, now);
   const color = e.getActiveColor() || active.textColor || "#ffffff";
   ctx.save();
-  if ((settings.crtEffect || comboGlow(e) > 0) && settings.glow) {
-    ctx.shadowColor = color;
-    ctx.shadowBlur = (8 + comboGlow(e) * 14) * alpha;
-  }
+  applyCaretGlow(e, ctx, color, alpha, opacity);
   let rx;
   let ry;
   let rw;
@@ -1041,10 +1046,7 @@ function drawBeamCaret(e) {
   const alpha = blinkAlpha(e, now);
   const color = e.getActiveColor() || active.textColor || "#ffffff";
   ctx.save();
-  if ((settings.crtEffect || comboGlow(e) > 0) && settings.glow) {
-    ctx.shadowColor = color;
-    ctx.shadowBlur = (8 + comboGlow(e) * 14) * alpha;
-  }
+  applyCaretGlow(e, ctx, color, alpha, opacity);
   const { rx, ry, rw, rh } = beamRect(active.x, active.top, active.h, caretW);
   ctx.fillStyle = settings.energyEffect ? createEnergyGradient(e, rx, ry, rw, rh, color, 0.9 * alpha * opacity) : cursorPaint(e, rx, ry, rw, rh, color, 0.9 * alpha * opacity);
   fillBeamShape(ctx, rx, ry, rw, rh);
@@ -1078,10 +1080,7 @@ function drawBoxCaret(e) {
   const alpha = blinkAlpha(e, now);
   const renderW = active.w;
   ctx.save();
-  if ((settings.crtEffect || comboGlow(e) > 0) && settings.glow) {
-    ctx.shadowColor = color;
-    ctx.shadowBlur = (10 + comboGlow(e) * 16) * alpha;
-  }
+  applyCaretGlow(e, ctx, color, alpha, opacity);
   const paintStyle = settings.energyEffect ? createEnergyGradient(e, active.x, active.top, renderW, active.h, color, 0.9 * alpha * opacity) : cursorPaint(e, active.x, active.top, renderW, active.h, color, 0.9 * alpha * opacity);
   if (hollow) {
     const corners = e.smearCorners() || {
@@ -2191,7 +2190,7 @@ var CursorEngine = class {
     this._smearDtT = now;
     dt = Math.min(dt, 0.05);
     const settings = this.settings;
-    const rect = settings.smear ? this.getActiveRect() : null;
+    const rect = settings.smear && this.styleFor("cursorStyle") !== "Beam" ? this.getActiveRect() : null;
     if (!rect) {
       this.smearQuad = null;
       this.smearShape = null;
