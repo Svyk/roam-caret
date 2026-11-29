@@ -459,3 +459,146 @@ test("D9: torch parks when settled and not pulsing, wakes on activity/mousemove;
     Object.assign(globalThis, saved);
   }
 });
+
+test("D11: typing effects fire only for real typing keys into a caret host, never on shortcuts, passwords, non-hosts, or IME composition, and _lastPrintableKey expires", () => {
+  const winListeners = new Map();
+  const win = {
+    innerWidth: 800,
+    innerHeight: 600,
+    devicePixelRatio: 1,
+    navigator: { userAgent: "" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = winListeners.get(type);
+      if (arr) {
+        const i = arr.indexOf(fn);
+        if (i >= 0) arr.splice(i, 1);
+      }
+    },
+    visualViewport: { addEventListener() {}, removeEventListener() {} },
+  };
+  const body = { tagName: "BODY", classList: { contains: () => false }, appendChild() {} };
+  const doc = {
+    body,
+    documentElement: { classList: { contains: () => false } },
+    defaultView: win,
+    activeElement: body,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement() {
+      return {
+        isConnected: true,
+        style: {},
+        appendChild() {},
+        remove() {},
+        getContext: () => ({ setTransform() {}, clearRect() {}, save() {}, restore() {} }),
+        get ownerDocument() { return doc; },
+      };
+    },
+  };
+  const fireKey = (ev) => {
+    for (const fn of winListeners.get("keydown") || []) fn(ev);
+  };
+  const fireWin = (type, ev = {}) => {
+    for (const fn of winListeners.get(type) || []) fn(ev);
+  };
+
+  let now = 5000;
+  const origNow = performance.now;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+  const origWindow = globalThis.window;
+  let audioCreated = 0;
+  globalThis.window = {
+    AudioContext: class {
+      constructor() { audioCreated += 1; }
+    },
+  };
+  performance.now = () => now;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+
+  try {
+    const engine = new CursorEngine({
+      settings: {
+        ...DEFAULTS,
+        speedDemon: true,
+        comboEnabled: true,
+        soundEnabled: true,
+        shakeEnabled: true,
+        popLetters: true,
+        flameTrail: true,
+        thunderstrike: true,
+      },
+      doc,
+      measurer: { latest: () => null },
+    });
+    engine.start();
+
+    const assertNoEffects = (label) => {
+      assert.equal(engine.heat, 0, `${label}: no heat`);
+      assert.equal(engine.combo, 0, `${label}: no combo`);
+      assert.equal(audioCreated, 0, `${label}: no sound`);
+      assert.equal(engine._lastPrintableKey, "", `${label}: no _lastPrintableKey`);
+      assert.equal(engine._enterPending, 0, `${label}: no _enterPending`);
+      assert.equal(engine._deletePending, 0, `${label}: no _deletePending`);
+      assert.equal(engine._shakeUntil, 0, `${label}: no shake`);
+    };
+
+    // 1. No caret host (document.body).
+    doc.activeElement = body;
+    fireKey({ key: "j" });
+    fireKey({ key: "Enter" });
+    fireKey({ key: "Backspace" });
+    assertNoEffects("body focused");
+
+    // 2. Password field.
+    doc.activeElement = { tagName: "INPUT", type: "password", getAttribute: () => "password" };
+    fireKey({ key: "s" });
+    assertNoEffects("password field");
+
+    // 3. Roam Grid textarea (.rg-root).
+    doc.activeElement = { tagName: "TEXTAREA", closest: (sel) => (sel === ".rg-root" ? {} : null) };
+    fireKey({ key: "x" });
+    assertNoEffects("roam grid");
+
+    // 4. Valid caret host, but shortcuts (Cmd, Ctrl, Ctrl+Alt) and IME composition.
+    const ta = { tagName: "TEXTAREA", closest: () => null };
+    doc.activeElement = ta;
+    fireKey({ key: "p", metaKey: true });
+    fireKey({ key: "c", ctrlKey: true });
+    fireKey({ key: "a", ctrlKey: true, altKey: true });
+    fireKey({ key: "Enter", isComposing: true });
+    fireKey({ key: "a", keyCode: 229 });
+    fireKey({ key: "Backspace", isComposing: true });
+    assertNoEffects("shortcuts and IME composition");
+
+    // 5. Real typing into caret host fires effects.
+    fireKey({ key: "z" });
+    assert.ok(engine.heat > 0, "real key adds heat");
+    assert.equal(engine.combo, 1, "real key bumps combo");
+    assert.equal(audioCreated, 1, "real key triggers sound");
+    assert.equal(engine._lastPrintableKey, "z");
+
+    // Focus change drops _lastPrintableKey.
+    fireWin("focusout");
+    assert.equal(engine._lastPrintableKey, "", "focus change drops _lastPrintableKey");
+
+    // Expiry drops _lastPrintableKey after 250ms.
+    fireKey({ key: "q" });
+    engine.lastActive = { x: 10, top: 10, w: 8, h: 16, char: "a", el: ta, textColor: "#fff", fontSize: 14, fontFamily: "Inter" };
+    now += 300;
+    assert.equal(engine.resolveHoldChar(), "a", "expired _lastPrintableKey does not pop");
+    assert.equal(engine.particles.length, 0);
+
+    engine.stop();
+  } finally {
+    performance.now = origNow;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCaf;
+    globalThis.window = origWindow;
+  }
+});

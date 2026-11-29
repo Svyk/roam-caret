@@ -7,7 +7,7 @@ import {
   TORCH_CLASS,
 } from "./cursor-smith.js";
 import { isTextTarget, scaledCaretWidth } from "./caret-measure.js";
-import { stackingZIndex, topLayerAncestor } from "./caret-lite.js";
+import { isCaretHost, stackingZIndex, topLayerAncestor } from "./caret-lite.js";
 import { isRoamDark } from "./theme.js";
 
 const ABOVE_TOPBAR_SELECTOR = ".cs-studio, .bp3-dialog, .bp3-overlay-content, .rm-command-palette, .rm-modal-portal--command-palette";
@@ -1430,19 +1430,34 @@ function installWakeListeners(e) {
     e.lastMouseMove = Date.now();
     e.wakeTorch();
   }, "onMouseMove");
-  const onKeyDown = /* @__PURE__ */ __name((ev) => {
+  const onFocusChange = /* @__PURE__ */ __name(() => {
+    e._lastPrintableKey = "";
+    e._lastPrintableKeyT = 0;
+    e._lastPrintableKeyEl = null;
+    e._deletePending = 0;
+    e._enterPending = 0;
     e.markActivity();
-    if (ev.key === "Backspace" || ev.key === "Delete") {
+  }, "onFocusChange");
+  const onKeyDown = /* @__PURE__ */ __name((ev) => {
+    const host = doc.activeElement;
+    const inHost = isCaretHost(host);
+    if (inHost || e.lastActive) e.markActivity();
+    else if (e.torchEngineActive) e.wakeTorch();
+    if (!inHost) return;
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (ev.metaKey || ev.ctrlKey) return;
+    const k = ev.key;
+    if (k === "Backspace" || k === "Delete") {
       e._deletePending = performance.now();
       e.kickShake();
     }
-    if (ev.key === "Enter") e._enterPending = performance.now();
-    const isPasswordField = String(doc.activeElement?.type || "").toLowerCase() === "password";
-    if (typeof ev.key === "string" && ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !isPasswordField) {
-      e._lastPrintableKey = ev.key;
+    if (k === "Enter") e._enterPending = performance.now();
+    if (typeof k === "string" && k.length === 1) {
+      e._lastPrintableKey = k;
+      e._lastPrintableKeyT = performance.now();
+      e._lastPrintableKeyEl = host;
     }
-    const k = ev.key;
-    const isTyping = !ev.isComposing && !ev.repeat && (typeof k === "string" && k.length === 1 || k === "Backspace" || k === "Enter" || k === " " || k === "Spacebar" || k === "Tab");
+    const isTyping = !ev.repeat && (typeof k === "string" && k.length === 1 || k === "Backspace" || k === "Delete" || k === "Enter" || k === " " || k === "Spacebar" || k === "Tab");
     if (isTyping) {
       if (e.settings.speedDemon) {
         e.heat = Math.min(1, e.heat + 0.09 * (e.settings.speedDemonSensitivity ?? 1));
@@ -1472,8 +1487,8 @@ function installWakeListeners(e) {
   on(win, "pointerdown", onCaretActivity, capPassive);
   on(win, "pointerup", onCaretActivity, capPassive);
   on(win, "mouseup", onCaretActivity, capPassive);
-  on(win, "focusin", onActivity, capPassive);
-  on(win, "focusout", onActivity, capPassive);
+  on(win, "focusin", onFocusChange, capPassive);
+  on(win, "focusout", onFocusChange, capPassive);
   on(win, "wheel", onCaretActivity, capPassive);
   on(win, "scroll", onCaretActivity, capPassive);
   on(win, "mousemove", onMouseMove, capPassive);
@@ -1847,6 +1862,8 @@ var CursorEngine = class {
     this._popRainbowHue = 0;
     this._tickErrors = 0;
     this._lastPrintableKey = "";
+    this._lastPrintableKeyT = 0;
+    this._lastPrintableKeyEl = null;
     this._deletePending = 0;
     this._enterPending = 0;
     this._lastActivityT = 0;
@@ -2057,8 +2074,16 @@ var CursorEngine = class {
    */
   resolveHoldChar() {
     const key = this._lastPrintableKey;
+    const t = this._lastPrintableKeyT || 0;
+    const el = this._lastPrintableKeyEl;
     this._lastPrintableKey = "";
-    if (key && key !== "\n" && key.trim()) {
+    this._lastPrintableKeyT = 0;
+    this._lastPrintableKeyEl = null;
+    if (
+      key && key !== "\n" && key.trim()
+      && (!t || performance.now() - t < 250)
+      && (!el || !this.lastActive?.el || el === this.lastActive.el)
+    ) {
       if (this.settings.popLetters && this.lastActive) {
         spawnLetterParticle(this, key, this.lastActive);
       }
