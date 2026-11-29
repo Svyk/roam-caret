@@ -1,4 +1,4 @@
-/* Roam Caret v0.7.1 | MIT | generated; edit src/ */
+/* Roam Caret v0.8.0 | MIT | generated; edit src/ */
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __esm = (fn, res, err) => function __init() {
@@ -715,6 +715,777 @@ body.${BODY_ACTIVE_CLASS} .${ROOT_CLASS}-panel .cs-demo {
   }
 });
 
+// src/studio.js
+function editForKey(ev) {
+  if (ev.metaKey || ev.ctrlKey && !ev.altKey) return null;
+  const key = ev.key;
+  if (key === "Enter") return { text: "\n", inputType: "insertLineBreak" };
+  if (key === "Backspace") return { dir: -1, inputType: "deleteContentBackward" };
+  if (key === "Delete") return { dir: 1, inputType: "deleteContentForward" };
+  if (typeof key === "string" && [...key].length === 1) return { text: key, inputType: "insertText" };
+  return null;
+}
+function editForInput(ev) {
+  const type = ev.inputType;
+  if (type === "insertText" && ev.data) return { text: ev.data, inputType: type };
+  if (type === "insertLineBreak" || type === "insertParagraph") return { text: "\n", inputType: type };
+  if (type === "deleteContentBackward") return { dir: -1, inputType: type };
+  if (type === "deleteContentForward") return { dir: 1, inputType: type };
+  return null;
+}
+function charSize(value, index, dir) {
+  const code = value.charCodeAt(dir < 0 ? index - 1 : index);
+  const paired = dir < 0 ? code >= 56320 && code <= 57343 : code >= 55296 && code <= 56319;
+  return paired ? 2 : 1;
+}
+function applyEdit(field, edit) {
+  const value = String(field.value ?? "");
+  let start = Math.min(field.selectionStart ?? value.length, value.length);
+  let end = Math.min(field.selectionEnd ?? start, value.length);
+  if (start > end) [start, end] = [end, start];
+  const text = edit.text || "";
+  if (!text && start === end) {
+    if (edit.dir < 0) start = Math.max(0, start - charSize(value, start, -1));
+    else end = Math.min(value.length, end + charSize(value, end, 1));
+  }
+  field.value = value.slice(0, start) + text + value.slice(end);
+  const caret = start + text.length;
+  field.setSelectionRange?.(caret, caret);
+  const win = field.ownerDocument?.defaultView || globalThis;
+  const Ctor = win.InputEvent || win.Event;
+  if (typeof Ctor !== "function" || typeof field.dispatchEvent !== "function") return;
+  try {
+    field.dispatchEvent(new Ctor("input", { bubbles: true, inputType: edit.inputType, data: text || null }));
+  } catch {
+  }
+}
+function onPreviewEvent(ev) {
+  if (ev.key === "Escape") return;
+  ev.stopPropagation();
+  if (!ev.defaultPrevented || ev.isComposing) return;
+  const edit = ev.type === "keydown" ? editForKey(ev) : ev.type === "beforeinput" ? editForInput(ev) : null;
+  if (edit) applyEdit(ev.currentTarget || ev.target, edit);
+}
+function shieldPreviewField(el) {
+  if (!el?.addEventListener) return () => {
+  };
+  for (const type of SHIELDED_EVENTS) el.addEventListener(type, onPreviewEvent);
+  return () => {
+    for (const type of SHIELDED_EVENTS) el.removeEventListener(type, onPreviewEvent);
+  };
+}
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "class") el.className = v;
+      else if (k === "style") el.style.cssText = v;
+      else if (k === "onClick" || k === "onChange" || k === "onInput") el.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (PROP_ATTRS.has(k)) el[k] = v;
+      else if (typeof v === "boolean") {
+        if (v) el.setAttribute(k, "");
+      } else if (v != null) el.setAttribute(k, String(v));
+    }
+  }
+  for (const child of children.flat().filter((c) => c != null)) {
+    if (typeof child === "string" || typeof child === "number") el.appendChild(document.createTextNode(String(child)));
+    else el.appendChild(child);
+  }
+  return el;
+}
+function sub(children) {
+  return h("div", { class: "cs-studio-sub", style: "margin-left:18px;margin-top:2px" }, children);
+}
+function note(text) {
+  return h("p", null, text);
+}
+function row(...kids) {
+  return h("div", { class: "cs-studio-row" }, kids);
+}
+function pct(v) {
+  return Math.round(v * 100) + "%";
+}
+function fmtMul(v) {
+  return v.toFixed(1) + "×";
+}
+function gradientColors(s, hexFn) {
+  const n = Math.max(2, Math.min(4, Math.round(s.gradientCount || 2)));
+  const out = [];
+  for (let i = 1; i <= n; i++) out.push(hexFn("gradientDark" + i, `Dark ${i}`));
+  for (let i = 1; i <= n; i++) out.push(hexFn("gradientLight" + i, `Light ${i}`));
+  return out;
+}
+function renderStudio(root, ctl) {
+  const s = ctl.settings;
+  const check = (key, label, desc) => {
+    const input = h("input", {
+      type: "checkbox",
+      class: "bp3-control-input",
+      checked: !!s[key],
+      onChange: (e) => {
+        ctl.set({ [key]: e.target.checked });
+        if (RERENDER_KEYS.has(key)) ctl.rerender();
+      }
+    });
+    const labelEl = h("label", { class: "bp3-control bp3-switch" }, input, h("span", { class: "bp3-control-indicator" }), label);
+    if (desc) return row(labelEl, note(desc));
+    return row(labelEl);
+  };
+  const num = (key, label, { min, max, step, unit }) => {
+    const input = h("input", {
+      type: "number",
+      class: "bp3-input",
+      value: Number(s[key]),
+      min,
+      max,
+      step,
+      onInput: (e) => {
+        const v = Number(e.target.value);
+        if (Number.isFinite(v)) ctl.setLive({ [key]: v });
+      },
+      onChange: (e) => ctl.set({ [key]: Number(e.target.value) })
+    });
+    const bits = [label, input];
+    if (unit) bits.push(" " + unit);
+    return row(...bits);
+  };
+  const range = (key, label, { min, max, step, format }) => {
+    const input = h("input", {
+      type: "range",
+      class: "bp3-input",
+      value: Number(s[key]),
+      min,
+      max,
+      step,
+      onInput: (e) => ctl.setLive({ [key]: Number(e.target.value) }),
+      onChange: (e) => ctl.set({ [key]: Number(e.target.value) })
+    });
+    const val = format ? format(Number(s[key])) : String(s[key]);
+    return row(label, " ", val, input);
+  };
+  const hex = (key, label) => {
+    const text = h("input", {
+      type: "text",
+      class: "bp3-input",
+      value: s[key] || "",
+      onChange: (e) => {
+        const value = String(e.target.value || "").trim();
+        if (HEX6.test(value)) ctl.set({ [key]: value });
+      }
+    });
+    const picker = h("input", {
+      type: "color",
+      value: s[key] || "#000000",
+      onChange: (e) => {
+        text.value = e.target.value;
+        ctl.set({ [key]: e.target.value });
+      }
+    });
+    return row(label, picker, text);
+  };
+  const select = (key, items) => {
+    const sel = h("select", {
+      onChange: (e) => {
+        ctl.set({ [key]: e.target.value });
+        if (RERENDER_KEYS.has(key)) ctl.rerender();
+      }
+    }, items.map((item) => h("option", { value: item.value, selected: s[key] === item.value }, item.label)));
+    return row(h("div", { class: "bp3-html-select" }, sel));
+  };
+  const group = (title, children) => h("div", { class: "bp3-card cs-studio-group" }, h("h4", { class: "bp3-heading" }, title), ...children.filter(Boolean));
+  const button = (label, onClick) => h("button", { type: "button", class: "bp3-button bp3-minimal bp3-small", onClick }, label);
+  const prev = root.querySelector(".cs-demo");
+  const prevValue = prev ? prev.value : "";
+  const prevFocused = !!prev && root.ownerDocument.activeElement === prev;
+  const prevStart = prev ? prev.selectionStart : 0;
+  const prevEnd = prev ? prev.selectionEnd : 0;
+  const demo = h("textarea", {
+    class: "cs-demo",
+    rows: "3",
+    spellcheck: "false",
+    "aria-label": "Cursor preview",
+    placeholder: "Type here to see your cursor…\nPress Enter for Thunderstrike."
+  });
+  if (prevValue) demo.value = prevValue;
+  shieldPreviewField(demo);
+  const shapeItems = (ENUMS.cursorStyle.includes("Beam") ? ["Beam", "Line", "Box", "Underline"] : ["Line", "Box", "Underline"]).map((v) => ({ value: v, label: v }));
+  const caretBody = [
+    select("cursorStyle", shapeItems),
+    num("caretWidthPx", "Thickness", { min: 1, max: 12, step: 0.5, unit: "px" }),
+    range("cursorOpacity", "Opacity", { min: 0.1, max: 1, step: 0.01, format: (v) => pct(v) }),
+    check("glow", "Glow", "Soft halo around the caret."),
+    s.cursorStyle === "Box" ? check("boxHollow", "Hollow", "Outline only, no fill.") : null,
+    s.cursorStyle === "Box" && s.boxHollow ? sub([num("boxHollowWidth", "Outline width", { min: 1, max: 8, step: 0.5, unit: "px" })]) : null,
+    s.cursorStyle === "Box" && !s.boxHollow ? check("showChar", "Show the letter inside", "Draws the character under the cursor in inverted colour.") : null,
+    s.cursorStyle === "Line" ? check("lineSerifs", "Serifs", "Caps on the stem — the classic I-beam.") : null,
+    s.cursorStyle === "Underline" ? num("underlineWidthPx", "Bar thickness", { min: 0, max: 12, step: 0.5, unit: "px" }) : null,
+    s.cursorStyle === "Underline" ? note("0 scales the bar with the line height.") : null
+  ];
+  const colorBody = [
+    check("gradientEnabled", "Gradient", "Paint the cursor with a colour ramp instead of one flat colour."),
+    ...s.gradientEnabled ? [
+      num("gradientCount", "Number of stops", { min: 2, max: 4, step: 1 }),
+      note("Set gradient stops by hand below."),
+      ...gradientColors(s, hex)
+    ] : [
+      hex("colorDark", "Dark theme"),
+      hex("colorLight", "Light theme")
+    ]
+  ];
+  const blinkBody = [
+    check("blinkingEnabled", "Blinking"),
+    ...s.blinkingEnabled ? [sub([
+      range("blinkSpeed", "Speed", { min: 0.1, max: 5, step: 0.1, format: fmtMul }),
+      range("blinkOnOffBalance", "Balance", { min: 0.1, max: 0.9, step: 0.01, format: (v) => pct(v) + " lit" }),
+      num("blinkDelayMs", "Delay after typing", { min: 0, max: 5e3, step: 50, unit: "ms" }),
+      note("How long the cursor stays fully lit after any move or keystroke before blinking resumes."),
+      check("blinkBreathing", "Breathing", "Shrink and swell instead of fading out, so the cursor never disappears."),
+      s.blinkBreathing ? sub([range("blinkBreathDepth", "Breath depth", { min: 0.05, max: 0.5, step: 0.01, format: pct })]) : null
+    ])] : [],
+    check("hideNativeCaret", "Hide Roam's native caret", "Turn this off to see both at once — useful when diagnosing alignment."),
+    check("hideOnWindowBlur", "Hide when the window loses focus", "What every other writing app does.")
+  ];
+  const smoothBody = [
+    check("smoothEnabled", "Smooth movement", "The cursor glides between positions instead of jumping."),
+    ...s.smoothEnabled ? [sub([
+      range("smoothness", "Glide", { min: 0.05, max: 0.3, step: 0.01, format: pct }),
+      range("catchUpSpeed", "Catch-up speed", { min: 0.3, max: 0.8, step: 0.01, format: pct }),
+      check("smoothAdaptive", "Speed up when typing fast"),
+      s.smoothAdaptive ? sub([range("maxCatchUpSpeed", "Max catch-up", { min: 0.5, max: 1, step: 0.01, format: pct })]) : null,
+      check("smoothStopBlinking", "Don't blink while typing")
+    ])] : [],
+    check("snapOnNewline", "Snap across line breaks", "Jump to the new line instead of sweeping diagonally through the text between."),
+    num("moveDelayMs", "Movement delay", { min: 0, max: 400, step: 10, unit: "ms" })
+  ];
+  const smearBody = [
+    check("smear", "Motion smear", "The cursor stretches along its line of travel."),
+    ...s.smear ? [sub([
+      range("smearStiffness", "Stiffness", { min: 0.05, max: 1, step: 0.01, format: pct }),
+      range("smearTrailingStiffness", "Trailing stiffness", { min: 0.05, max: 1, step: 0.01, format: pct }),
+      range("smearDamping", "Damping", { min: 0.1, max: 1, step: 0.01, format: pct }),
+      check("smearTaper", "Tapered trail", "Narrow the trailing end to a point, like a comet tail."),
+      s.smearTaper ? sub([range("smearTaperAmount", "Taper amount", { min: 0, max: 1, step: 0.01, format: pct })]) : null
+    ])] : []
+  ];
+  const effectsBody = [
+    check("popLetters", "Popping letters", "Typed characters fly off the cursor."),
+    s.popLetters ? sub([check("popRainbow", "Rainbow", "Step each letter through the colour wheel.")]) : null,
+    check("flameTrail", "Pixel trail", "A burst of fading pixels every time the cursor moves."),
+    ...s.flameTrail ? [sub([
+      check("backspaceDisintegrate", "Backspace disintegration", "Deleting throws the pixels outward in inverted colours."),
+      check("thunderstrike", "Thunderstrike", "Enter calls down a bolt of pixelated lightning onto the new line."),
+      ...s.thunderstrike ? [sub([
+        num("thunderstrikeSize", "Bolt size", { min: 1, max: 8, step: 1, unit: "px" }),
+        range("thunderstrikeStrength", "Strength", { min: 0.1, max: 1, step: 0.01, format: pct })
+      ])] : []
+    ])] : [],
+    check("stardustEnabled", "Stardust", "A slow stream of drifting, fading motes."),
+    ...s.stardustEnabled ? [sub([
+      check("stardustAlwaysOn", "Always on", "Stream continuously instead of only while idle."),
+      s.stardustAlwaysOn ? null : num("stardustDelayMs", "Idle delay", { min: 0, max: 1e4, step: 100, unit: "ms" }),
+      range("stardustRate", "Density", { min: 0.2, max: 3, step: 0.1, format: fmtMul }),
+      check("stardustOrbit", "Orbit", "Motes circle the cursor like fireflies instead of drifting up."),
+      s.stardustOrbit ? sub([num("stardustOrbitRadius", "Orbit radius", { min: 6, max: 80, step: 1, unit: "px" })]) : null
+    ])] : [],
+    check("speedDemon", "Speed demon", "The cursor heats toward white-hot as you type faster."),
+    ...s.speedDemon ? [sub([
+      range("speedDemonSensitivity", "Sensitivity", { min: 0.5, max: 2, step: 0.1, format: fmtMul }),
+      check("speedDemonSparks", "Fire sparks", "Throw embers off the cursor at high heat."),
+      ...s.speedDemonSparks ? [sub([
+        range("speedDemonSparkQuantity", "Spark quantity", { min: 0, max: 3, step: 0.1, format: fmtMul }),
+        num("speedDemonSparkTrail", "Spark trail", { min: 0, max: 30, step: 1, unit: "px" })
+      ])] : []
+    ])] : [],
+    check("energyEffect", "Energy beam", "A brightness wave travelling along the cursor."),
+    ...s.energyEffect ? [sub([
+      range("energySpeed", "Beam speed", { min: 0.2, max: 3, step: 0.1, format: fmtMul }),
+      s.gradientEnabled ? check("energyAurora", "Aurora", "Warp and cross-mix the gradient instead of scrolling it rigidly.") : note("Turn Gradient on for the Aurora variant.")
+    ])] : [],
+    check("crtEffect", "CRT effect", "A phosphor trail behind the cursor, and the glow halo."),
+    ...s.crtEffect ? [sub([
+      num("trailLength", "Trail length", { min: 1, max: 40, step: 1 }),
+      num("trailFadeMs", "Trail fade", { min: 80, max: 2e3, step: 10, unit: "ms" })
+    ])] : []
+  ];
+  const contextBody = [
+    check("selectionColorEnabled", "Selection colour", "Switch colour while text is selected."),
+    ...s.selectionColorEnabled ? [sub([
+      hex("selectionColorDark", "Dark theme"),
+      hex("selectionColorLight", "Light theme")
+    ])] : [],
+    check("rowTypeTint", "Tint by row type", "Headings, tasks, code and quotes each shift the cursor's hue."),
+    ...s.rowTypeTint ? [sub([
+      range("rowTypeTintAmount", "Shift", { min: 0, max: 180, step: 5, format: (v) => v + "°" }),
+      note("Plain text keeps your colour; every other row type moves away from it.")
+    ])] : []
+  ];
+  const idleBody = [
+    check("idleFadeEnabled", "Fade when idle", "Dim the cursor after you stop typing."),
+    ...s.idleFadeEnabled ? [sub([
+      num("idleFadeDelayMs", "After", { min: 500, max: 3e4, step: 250, unit: "ms" }),
+      range("idleFadeTo", "Fade to", { min: 0, max: 0.9, step: 0.01, format: pct })
+    ])] : [],
+    check("ghostEnabled", "Ghost cursor", "A second, fainter cursor trailing behind the real one."),
+    ...s.ghostEnabled ? [sub([
+      range("ghostOpacity", "Ghost opacity", { min: 0.05, max: 0.8, step: 0.01, format: pct }),
+      range("ghostLag", "Catch-up", { min: 0.01, max: 0.3, step: 0.01, format: pct })
+    ])] : []
+  ];
+  const feedbackBody = [
+    check("comboEnabled", "Combo", "Sustained typing streaks escalate the cursor."),
+    ...s.comboEnabled ? [sub([
+      num("comboThreshold", "Full combo at", { min: 5, max: 100, step: 1, unit: " keys" }),
+      check("comboGlow", "Glow with the streak"),
+      check("comboShower", "Throw sparks at high streak"),
+      note("A streak resets after about a second without typing.")
+    ])] : [],
+    check("shakeEnabled", "Shake on delete", "A short kick when you press Backspace or Delete."),
+    ...s.shakeEnabled ? [sub([
+      range("shakeStrength", "Strength", { min: 0.5, max: 12, step: 0.5, format: (v) => v + "px" }),
+      num("shakeDurationMs", "Duration", { min: 60, max: 600, step: 10, unit: "ms" })
+    ])] : [],
+    check("soundEnabled", "Typewriter sound", "A synthesised click on every keystroke."),
+    ...s.soundEnabled ? [sub([
+      range("soundVolume", "Volume", { min: 0.01, max: 1, step: 0.01, format: pct }),
+      range("soundPitch", "Pitch", { min: 0.4, max: 2.5, step: 0.05, format: (v) => v.toFixed(2) + "×" }),
+      range("soundVariation", "Variation", { min: 0, max: 1, step: 0.01, format: pct }),
+      note("Never included when you roll a random look — a surprise noise is not consent.")
+    ])] : []
+  ];
+  const torchBody = [
+    check("torchEffect", "Torch spotlight", "Darken the panel except for a pool of light around the cursor."),
+    ...s.torchEffect ? [sub([
+      select("overlayFollowMode", [
+        { value: "caret", label: "Follow cursor" },
+        { value: "mouse", label: "Follow pointer" },
+        { value: "auto", label: "Auto" }
+      ]),
+      num("overlayRadius", "Light size", { min: 60, max: 900, step: 10, unit: "px" }),
+      range("overlayDarkness", "Darkness", { min: 0, max: 1, step: 0.01, format: pct }),
+      range("overlayIntensity", "Warmth", { min: 0, max: 1, step: 0.01, format: pct }),
+      hex("overlayColor", "Light colour"),
+      range("overlaySpeed", "Follow speed", { min: 0.02, max: 1, step: 0.01, format: pct }),
+      check("overlayBlinkSync", "Blink sync", "The light breathes with the cursor's blink."),
+      s.overlayBlinkSync ? sub([range("overlayBlinkDepth", "Blink depth", { min: 0.05, max: 0.6, step: 0.01, format: pct })]) : null
+    ])] : []
+  ];
+  const resetBody = [
+    row(button("Random look", () => ctl.randomize()), button("Reset to defaults", () => ctl.resetLook()))
+  ];
+  const built = [
+    group("Preview", [h("div", { class: "cs-studio-preview" }, demo, note("Nothing typed here is saved."))]),
+    group("Caret", caretBody),
+    group("Colour", colorBody),
+    group("Blinking", blinkBody),
+    group("Smooth movement", smoothBody),
+    group("Motion smear", smearBody),
+    group("After effects", effectsBody),
+    group("Context", contextBody),
+    group("Idle & ghost", idleBody),
+    group("Feedback", feedbackBody),
+    group("Torch", torchBody),
+    group("Reset", resetBody)
+  ];
+  if (typeof root.replaceChildren === "function") root.replaceChildren(...built);
+  else {
+    while (root.firstChild) root.removeChild(root.firstChild);
+    for (const child of built) root.appendChild(child);
+  }
+  if (prevFocused) {
+    try {
+      demo.focus({ preventScroll: true });
+      demo.setSelectionRange(prevStart, prevEnd);
+    } catch {
+    }
+  }
+}
+var STUDIO_CSS, RERENDER_KEYS, PROP_ATTRS, HEX6, SHIELDED_EVENTS;
+var init_studio = __esm({
+  "src/studio.js"() {
+    init_cursor_smith();
+    STUDIO_CSS = `.cs-studio-overlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:flex-start;justify-content:center;padding:24px 16px;overflow:auto;background:rgba(16,22,26,.55);color-scheme:light}
+.bp3-dark .cs-studio-overlay,.rm-dark-theme .cs-studio-overlay,.bt-theme-dark .cs-studio-overlay,.roam-body.dark .cs-studio-overlay{color-scheme:dark}
+.cs-studio{position:relative;z-index:10001;width:min(560px,100%);max-height:calc(100vh - 48px);overflow:auto;box-sizing:border-box;padding:12px 14px 20px;border:1px solid rgba(127,127,127,.22);border-radius:8px;background:Canvas;color:CanvasText;box-shadow:0 12px 40px rgba(0,0,0,.18)}
+.cs-studio-preview{position:sticky;top:0;z-index:1;background:Canvas;padding-bottom:8px}
+.cs-demo{display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:68px;padding:8px 10px;border-radius:6px;border:1px solid rgba(127,127,127,.12);background:rgba(127,127,127,.06);color:inherit;font:inherit;line-height:1.5}
+.cs-toast{font-size:12px;color:rgba(127,127,127,.8)}
+.cs-studio-overlay>.cs-toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:10002;padding:6px 10px;border-radius:6px;background:Canvas;border:1px solid rgba(127,127,127,.22)}
+.cs-studio-row{margin:6px 0}
+.cs-studio-group{margin:10px 0;padding:10px 12px}
+.cs-studio-group h4{margin:0 0 8px;font-size:13px}
+.cs-studio-row p{margin:4px 0;font-size:11px;opacity:.65}`;
+    RERENDER_KEYS = /* @__PURE__ */ new Set([
+      "cursorStyle",
+      "gradientEnabled",
+      "blinkingEnabled",
+      "blinkBreathing",
+      "smoothEnabled",
+      "smoothAdaptive",
+      "smear",
+      "smearTaper",
+      "popLetters",
+      "flameTrail",
+      "thunderstrike",
+      "stardustEnabled",
+      "stardustAlwaysOn",
+      "stardustOrbit",
+      "speedDemon",
+      "speedDemonSparks",
+      "energyEffect",
+      "crtEffect",
+      "selectionColorEnabled",
+      "rowTypeTint",
+      "idleFadeEnabled",
+      "ghostEnabled",
+      "comboEnabled",
+      "shakeEnabled",
+      "soundEnabled",
+      "torchEffect",
+      "overlayBlinkSync",
+      "boxHollow"
+    ]);
+    PROP_ATTRS = /* @__PURE__ */ new Set(["value", "checked", "selected"]);
+    HEX6 = /^#[0-9a-fA-F]{6}$/;
+    SHIELDED_EVENTS = ["keydown", "keypress", "keyup", "beforeinput", "input"];
+  }
+});
+
+// src/settings.js
+function hexToRgba(hex, alpha) {
+  let h2 = (hex || "#39ff14").replace("#", "");
+  if (h2.length === 3) h2 = h2.split("").map((c) => c + c).join("");
+  const int = Number.parseInt(h2, 16) || 0;
+  return `rgba(${int >> 16 & 255}, ${int >> 8 & 255}, ${int & 255}, ${alpha})`;
+}
+function loadOptions(extensionAPI) {
+  const raw = extensionAPI.settings.get(OPTIONS_KEY);
+  return raw == null ? null : raw;
+}
+async function persistOptions(extensionAPI, value) {
+  await extensionAPI.settings.set(OPTIONS_KEY, value);
+}
+function projectToDepot(settings) {
+  const out = {};
+  for (const [depotId, blobKey] of Object.entries(MIRROR)) {
+    const value = settings[blobKey];
+    if (depotId === "cs-preset") {
+      out[depotId] = settings.activePreset || "Custom";
+    } else if (depotId === SAVED_STYLES_ID) {
+      const name = settings.activePreset;
+      const saved = !!name && !!settings.presets && Object.prototype.hasOwnProperty.call(settings.presets, name);
+      out[depotId] = saved ? name : SAVED_STYLES_PROMPT;
+    } else if (depotId === "cs-width") {
+      out[depotId] = String(value);
+    } else if (depotId === "cs-color-light" || depotId === "cs-color-dark") {
+      out[depotId] = value;
+    } else {
+      out[depotId] = value;
+    }
+  }
+  return out;
+}
+async function mirrorToDepot(extensionAPI, settings, keys) {
+  const projected = projectToDepot(settings);
+  const ids = keys ?? Object.keys(MIRROR);
+  let writes = 0;
+  for (const id of ids) {
+    if (!(id in MIRROR)) continue;
+    const value = projected[id];
+    if (extensionAPI.settings.get(id) !== value) {
+      await extensionAPI.settings.set(id, value);
+      writes += 1;
+    }
+  }
+  return writes;
+}
+function createPreviewComponent(React = globalThis.window?.React) {
+  if (typeof React?.createElement !== "function") return null;
+  const h2 = React.createElement;
+  return function RoamCaretPreview() {
+    let unshield = null;
+    const ref = (el) => {
+      unshield?.();
+      unshield = el ? shieldPreviewField(el) : null;
+    };
+    return h2(
+      "div",
+      { className: "cs-demo-wrap" },
+      h2("textarea", {
+        ref,
+        className: "cs-demo",
+        rows: 4,
+        spellCheck: false,
+        autoCorrect: "off",
+        autoCapitalize: "off",
+        placeholder: "Type here"
+      })
+    );
+  };
+}
+function createSaveStyleComponent(React = globalThis.window?.React, { name = "", placeholder = "", onName, onSave } = {}) {
+  if (typeof React?.createElement !== "function") return null;
+  const h2 = React.createElement;
+  return function RoamCaretSaveStyle() {
+    let field = null;
+    return h2(
+      "div",
+      { className: "cs-save-style" },
+      h2("input", {
+        ref: (el) => {
+          field = el;
+        },
+        className: "bp3-input cs-save-name",
+        type: "text",
+        defaultValue: name,
+        placeholder,
+        spellCheck: false,
+        "aria-label": "Style name",
+        onChange: (event) => onName?.(event.target?.value ?? "")
+      }),
+      h2("button", {
+        type: "button",
+        className: "bp3-button",
+        onClick: () => onSave?.(field ? field.value : name)
+      }, "Save")
+    );
+  };
+}
+function buildDepotPanel({
+  settings = {},
+  builtinNames,
+  userNames,
+  styleName = "",
+  handlers = {},
+  React = globalThis.window?.React
+} = {}) {
+  const savedNames = userNames || Object.keys(settings.presets || {});
+  const presetItems = [
+    "Custom",
+    ...builtinNames || Object.keys(BUILTIN_PRESETS),
+    ...savedNames
+  ];
+  const onChange = handlers.onChange ?? (() => {
+  });
+  const shape = settings.cursorStyle || "Box";
+  const saveStyle = createSaveStyleComponent(React, {
+    name: styleName,
+    placeholder: shape,
+    onName: (value) => onChange(STYLE_NAME_ID, value),
+    onSave: (name) => handlers.onSaveStyle?.(name)
+  });
+  const saveRows = saveStyle ? [{
+    id: "cs-save-style",
+    name: "Save as",
+    description: "Type a name and press Save. It joins Styles and becomes the look. Empty uses the shape.",
+    action: {
+      type: "reactComponent",
+      component: saveStyle
+    }
+  }] : [
+    {
+      id: STYLE_NAME_ID,
+      name: "Style name",
+      description: "Type a name, then press Save. Empty uses the shape.",
+      action: {
+        type: "input",
+        placeholder: shape,
+        onChange: (event) => onChange(STYLE_NAME_ID, event.target?.value ?? event)
+      }
+    },
+    {
+      id: "cs-save-style",
+      name: "Save style",
+      description: "Adds the look to Styles under that name and makes it the look.",
+      action: {
+        type: "button",
+        content: "Save",
+        onClick: handlers.onSaveStyle
+      }
+    }
+  ];
+  const rows = [
+    {
+      id: "cs-enabled",
+      name: "Enabled",
+      action: {
+        type: "switch",
+        onChange: (event) => onChange("cs-enabled", event.target.checked)
+      }
+    },
+    {
+      id: "cs-preset",
+      name: "Look",
+      action: {
+        type: "select",
+        items: presetItems,
+        onChange: (event) => onChange("cs-preset", event.target?.value ?? event)
+      }
+    },
+    {
+      id: SAVED_STYLES_ID,
+      name: "Styles",
+      description: savedNames.length ? "Your saved and imported styles. Pick one to use it." : "Save or import a style to list it here.",
+      action: {
+        type: "select",
+        items: [SAVED_STYLES_PROMPT, ...savedNames],
+        onChange: (event) => onChange(SAVED_STYLES_ID, event.target?.value ?? event)
+      }
+    },
+    ...saveRows,
+    {
+      id: "cs-shape",
+      name: "Shape",
+      action: {
+        type: "select",
+        items: ["Beam", "Line", "Box", "Underline"],
+        onChange: (event) => onChange("cs-shape", event.target?.value ?? event)
+      }
+    },
+    {
+      id: "cs-color-light",
+      name: "Color (light)",
+      action: {
+        type: "input",
+        placeholder: "#00695e",
+        onChange: (event) => onChange("cs-color-light", event.target?.value ?? event)
+      }
+    },
+    {
+      id: "cs-color-dark",
+      name: "Color (dark)",
+      action: {
+        type: "input",
+        placeholder: "#48d0c0",
+        onChange: (event) => onChange("cs-color-dark", event.target?.value ?? event)
+      }
+    },
+    {
+      id: "cs-width",
+      name: "Width (px)",
+      description: "Line and Beam. A Line with Glow and Show letter off uses the browser's own 1px caret.",
+      action: {
+        type: "input",
+        placeholder: "3",
+        onChange: (event) => onChange("cs-width", event.target?.value ?? event)
+      }
+    },
+    {
+      id: "cs-glow",
+      name: "Glow",
+      description: "Soft halo around the caret.",
+      action: {
+        type: "switch",
+        onChange: (event) => onChange("cs-glow", event.target.checked)
+      }
+    },
+    {
+      id: "cs-blink",
+      name: "Blink",
+      action: {
+        type: "switch",
+        onChange: (event) => onChange("cs-blink", event.target.checked)
+      }
+    },
+    {
+      id: "cs-show-char",
+      name: "Show letter in Box",
+      action: {
+        type: "switch",
+        onChange: (event) => onChange("cs-show-char", event.target.checked)
+      }
+    },
+    {
+      id: "cs-hide-native",
+      name: "Hide Roam's caret",
+      action: {
+        type: "switch",
+        onChange: (event) => onChange("cs-hide-native", event.target.checked)
+      }
+    },
+    {
+      id: "cs-hide-blur",
+      name: "Hide when window unfocused",
+      action: {
+        type: "switch",
+        onChange: (event) => onChange("cs-hide-blur", event.target.checked)
+      }
+    },
+    {
+      id: "cs-copy-code",
+      name: "Copy share code",
+      action: {
+        type: "button",
+        content: "Copy",
+        onClick: handlers.onCopyCode
+      }
+    },
+    {
+      id: "cs-import-code",
+      name: "Share code to import",
+      action: {
+        type: "input",
+        onChange: (event) => onChange("cs-import-code", event.target?.value ?? event)
+      }
+    },
+    {
+      id: "cs-import",
+      name: "Import share code",
+      action: {
+        type: "button",
+        content: "Import",
+        onClick: handlers.onImport
+      }
+    },
+    {
+      id: "cs-studio",
+      name: "Open Studio",
+      description: "Every effect, live preview.",
+      action: {
+        type: "button",
+        content: "Open",
+        onClick: handlers.onStudio
+      }
+    }
+  ];
+  const preview = createPreviewComponent(React);
+  if (preview) {
+    rows.push({
+      id: "cs-preview",
+      name: "Preview",
+      action: {
+        type: "reactComponent",
+        component: preview
+      }
+    });
+  }
+  return { tabTitle: "Roam Caret", settings: rows };
+}
+var OPTIONS_KEY, STYLE_NAME_ID, SAVED_STYLES_ID, SAVED_STYLES_PROMPT, MIRROR;
+var init_settings = __esm({
+  "src/settings.js"() {
+    init_cursor_smith();
+    init_studio();
+    OPTIONS_KEY = "options";
+    STYLE_NAME_ID = "cs-style-name";
+    SAVED_STYLES_ID = "cs-saved-styles";
+    SAVED_STYLES_PROMPT = "Pick a style";
+    MIRROR = Object.freeze({
+      "cs-enabled": "enabled",
+      "cs-preset": "activePreset",
+      [SAVED_STYLES_ID]: "activePreset",
+      "cs-shape": "cursorStyle",
+      "cs-color-light": "colorLight",
+      "cs-color-dark": "colorDark",
+      "cs-width": "caretWidthPx",
+      "cs-glow": "glow",
+      "cs-blink": "blinkingEnabled",
+      "cs-show-char": "showChar",
+      "cs-hide-native": "hideNativeCaret",
+      "cs-hide-blur": "hideOnWindowBlur"
+    });
+  }
+});
+
 // src/caret-measure.js
 function deviceMinPx(devicePixelRatio) {
   const dpr = Number(devicePixelRatio);
@@ -809,7 +1580,8 @@ function isTextTarget(element) {
   if (!element || !element.tagName) return false;
   if (element.tagName === "TEXTAREA") return true;
   if (element.tagName !== "INPUT") return false;
-  const type = (element.getAttribute?.("type") || "text").toLowerCase();
+  const raw = element.getAttribute?.("type") ?? element.type ?? "text";
+  const type = (String(raw || "") || "text").toLowerCase();
   return ["text", "search", "url", "tel"].includes(type);
 }
 function isSkippedHost(el) {
@@ -1164,7 +1936,9 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     },
     // No caret field has focus: the canvas engine stops drawing the last one.
     clear() {
+      if (latestRect === null) return;
       latestRect = null;
+      notify(null);
     },
     subscribe(fn) {
       subscribers.add(fn);
@@ -1241,6 +2015,1319 @@ var init_theme = __esm({
   }
 });
 
+// src/caret-lite.js
+function isPasswordField(el) {
+  if (!el) return false;
+  const type = String(el.type || el.getAttribute?.("type") || "").toLowerCase();
+  return type === "password";
+}
+function isDemo(el) {
+  return !!el?.classList?.contains?.("cs-demo") || String(el?.className || "").split(/\s+/).includes("cs-demo");
+}
+function matchesSafe(node, selector) {
+  if (typeof node?.matches !== "function") return false;
+  try {
+    return !!node.matches(selector);
+  } catch {
+    return false;
+  }
+}
+function topLayerAncestor(el) {
+  let node = el;
+  let guard = 0;
+  while (node && guard++ < 256) {
+    for (const selector of TOP_LAYER_SELECTORS) {
+      if (matchesSafe(node, selector)) return node;
+    }
+    node = node.parentElement || (node.parentNode?.nodeType === 1 ? node.parentNode : null);
+  }
+  return null;
+}
+function isCaretHost(el) {
+  if (!isTextTarget(el) || isPasswordField(el)) return false;
+  if (isSkippedHost(el)) return false;
+  return true;
+}
+function coveredByPanel(el, doc, inTopLayer) {
+  const classes = doc?.body?.classList;
+  if (!classes) return false;
+  const studioOpen = classes.contains(STUDIO_OPEN_CLASS);
+  const modalOpen = classes.contains(MODAL_OPEN_CLASS);
+  if (!studioOpen && !modalOpen) return false;
+  const top = inTopLayer !== void 0 ? !!inTopLayer : !!topLayerAncestor(el);
+  if (top) return false;
+  if (studioOpen) return !el.closest?.(STUDIO_SELECTOR);
+  return !el.closest?.(IN_MODAL_SELECTOR);
+}
+function stackingZIndex(el, doc, win) {
+  if (typeof win?.getComputedStyle !== "function") return 0;
+  let top = 0;
+  try {
+    let node = el;
+    let guard = 0;
+    while (node && node !== doc?.body && node !== doc?.documentElement && guard++ < 256) {
+      const st = win.getComputedStyle(node);
+      if (st.position && st.position !== "static") {
+        const z = Number.parseInt(st.zIndex, 10);
+        if (z > top) top = z;
+      }
+      node = node.parentElement;
+    }
+  } catch {
+    return 0;
+  }
+  return top;
+}
+function resolveHostLayer(el, doc, win, cachedTopLayer) {
+  const demo = isDemo(el);
+  const topLayer = cachedTopLayer !== void 0 ? cachedTopLayer : topLayerAncestor(el);
+  const top = stackingZIndex(el, doc, win);
+  let zIndex = top >= BASE_Z_INDEX ? top + 1 : BASE_Z_INDEX;
+  if (demo) zIndex = Math.max(zIndex, DEMO_Z_INDEX);
+  return { zIndex, demo, topLayer };
+}
+function createTopLayerPromoter(getElement) {
+  let promotedEl = null;
+  let forAncestor = null;
+  const demote = () => {
+    const el = promotedEl || getElement();
+    if (promotedEl) {
+      try {
+        el?.hidePopover?.();
+      } catch {
+      }
+      try {
+        el?.removeAttribute?.("popover");
+      } catch {
+      }
+    }
+    promotedEl = null;
+    forAncestor = null;
+  };
+  const sync = (topLayerNode) => {
+    const el = getElement();
+    if (!el) {
+      demote();
+      return false;
+    }
+    if (!topLayerNode) {
+      if (promotedEl) demote();
+      return true;
+    }
+    if (promotedEl === el && forAncestor === topLayerNode) return true;
+    if (promotedEl) demote();
+    if (typeof el.showPopover !== "function") return false;
+    try {
+      el.setAttribute("popover", "manual");
+      el.showPopover();
+      promotedEl = el;
+      forAncestor = topLayerNode;
+      return true;
+    } catch {
+      try {
+        el.hidePopover?.();
+      } catch {
+      }
+      try {
+        el.removeAttribute?.("popover");
+      } catch {
+      }
+      promotedEl = null;
+      forAncestor = null;
+      return false;
+    }
+  };
+  return {
+    sync,
+    demote,
+    get promoted() {
+      return !!promotedEl;
+    }
+  };
+}
+function isPlainLine(settings) {
+  return !!settings && settings.cursorStyle === "Line" && !settings.glow && !settings.showChar && !settings.gradientEnabled && !needsCanvas(settings);
+}
+function axisScale(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
+function opacityOf(settings) {
+  const value = Number(settings?.cursorOpacity);
+  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+}
+function containsPalette(node) {
+  if (!node || node.nodeType !== 1) return false;
+  const classes = node.classList;
+  if (classes?.contains(COMMAND_PALETTE_CLASS) || classes?.contains(PALETTE_PORTAL_CLASS)) return true;
+  return !!(node.firstElementChild && node.querySelector?.(COMMAND_PALETTE_SELECTOR));
+}
+function caretOutsideTextarea(rect, strict) {
+  const box = rect.box;
+  if (!box) return false;
+  const right = box.right ?? box.left + box.width;
+  const bottom = box.bottom ?? box.top + box.height;
+  const margin = strict ? 0 : CARET_BOX_MARGIN_PX;
+  const low = strict ? rect.y + (rect.height || 0) : rect.y;
+  return rect.x < box.left - margin || rect.x > right + margin || rect.y < box.top - margin || low > bottom + margin;
+}
+function resolveClipChain(el, doc, win) {
+  const chain = [];
+  if (typeof win?.getComputedStyle !== "function") return chain;
+  try {
+    let curPos = win.getComputedStyle(el).position;
+    if (curPos === "fixed") return chain;
+    let node = el.parentElement;
+    let guard = 0;
+    while (node && node !== doc?.body && node !== doc?.documentElement && guard++ < 24) {
+      const st = win.getComputedStyle(node);
+      const positioned = st.position !== "static";
+      const clips = st.overflowX !== "visible" || st.overflowY !== "visible";
+      if (clips && (curPos !== "absolute" || positioned)) chain.push(node);
+      if (positioned) {
+        if (st.position === "fixed") break;
+        curPos = st.position;
+      }
+      node = node.parentElement;
+    }
+  } catch {
+    return [];
+  }
+  return chain;
+}
+function parseRgb(value) {
+  const text = String(value || "").trim();
+  const hex = /^#([0-9a-f]{6})$/i.exec(text);
+  if (hex) {
+    const int = Number.parseInt(hex[1], 16);
+    return [int >> 16 & 255, int >> 8 & 255, int & 255];
+  }
+  const nums = text.match(/[\d.]+/g);
+  if (!/^rgba?\(/i.test(text) || !nums || nums.length < 3) return null;
+  return nums.slice(0, 3).map(Number);
+}
+function luminance([r, g, b]) {
+  const lin = (c) => {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+function contrast(a, b) {
+  const la = luminance(a);
+  const lb = luminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+function glyphColorOn(boxColor, textColor) {
+  const box = parseRgb(boxColor);
+  const text = parseRgb(textColor);
+  if (!box) return textColor || "";
+  if (!text) return luminance(box) > 0.179 ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)";
+  const inverted = text.map((c) => 255 - c);
+  const pick = contrast(text, box) >= contrast(inverted, box) ? text : inverted;
+  return `rgb(${pick.map((c) => Math.round(c)).join(", ")})`;
+}
+function hasRangeSelection(el) {
+  if (el?.selectionStart == null || el?.selectionEnd == null) return false;
+  return el.selectionStart !== el.selectionEnd;
+}
+function observerClass(win) {
+  const MO = win?.MutationObserver || globalThis.MutationObserver;
+  return typeof MO === "function" ? MO : null;
+}
+function resizeObserverClass(win) {
+  const RO = win?.ResizeObserver || globalThis.ResizeObserver;
+  return typeof RO === "function" ? RO : null;
+}
+function flowRootOf(el, doc, win) {
+  if (typeof win?.getComputedStyle !== "function") return null;
+  try {
+    let child = el;
+    let node = el?.parentElement;
+    let guard = 0;
+    while (node && node !== doc?.body && node !== doc?.documentElement && guard++ < 256) {
+      const oy = win.getComputedStyle(node).overflowY;
+      if (oy === "auto" || oy === "scroll") return child === el ? null : child;
+      child = node;
+      node = node.parentElement;
+    }
+  } catch {
+  }
+  return null;
+}
+function sameSize(a, b) {
+  return Math.abs(a - b) < 0.5;
+}
+function createSelectionPainter() {
+  let host = null;
+  let key = "";
+  const clear = () => {
+    const el = host;
+    if (!el) return;
+    host = null;
+    key = "";
+    try {
+      el.classList?.remove(SELECTION_CLASS);
+      el.style.removeProperty(SELECTION_BG);
+      el.style.removeProperty(SELECTION_TEXT);
+    } catch {
+    }
+  };
+  const paint = (el, color, textColor = "") => {
+    if (!el || !color) {
+      clear();
+      return;
+    }
+    const next = `${color}|${textColor}`;
+    if (el === host && next === key) return;
+    if (host && host !== el) clear();
+    try {
+      el.style.setProperty(SELECTION_BG, color);
+      el.style.setProperty(SELECTION_TEXT, glyphColorOn(color, textColor));
+      el.classList?.add(SELECTION_CLASS);
+      host = el;
+      key = next;
+    } catch {
+    }
+  };
+  return {
+    paint,
+    clear,
+    get host() {
+      return host;
+    }
+  };
+}
+function installNativeCaret({ doc, win, getSettings } = {}) {
+  const documentRef = doc || globalThis.document;
+  const windowRef = win || documentRef?.defaultView || globalThis;
+  const painted = /* @__PURE__ */ new Set();
+  const selection = createSelectionPainter();
+  let disposed = false;
+  const colorFor = () => {
+    const settings = typeof getSettings === "function" && getSettings() || {};
+    const hex = isRoamDark(documentRef) ? settings.colorDark : settings.colorLight;
+    if (!hex) return "";
+    const opacity = opacityOf(settings);
+    return opacity < 1 ? hexToRgba(hex, opacity) : hex;
+  };
+  const clear = (el) => {
+    painted.delete(el);
+    if (el === selection.host) selection.clear();
+    try {
+      el.style.removeProperty("caret-color");
+    } catch {
+    }
+  };
+  const paint = (el) => {
+    const color = colorFor();
+    if (!color) {
+      clear(el);
+      return;
+    }
+    try {
+      el.style.setProperty("caret-color", color, "important");
+      painted.add(el);
+    } catch {
+    }
+    selection.paint(el, color);
+  };
+  const refresh = () => {
+    if (disposed) return;
+    const target = documentRef.activeElement;
+    for (const el of [...painted]) if (el !== target) clear(el);
+    if (target && isCaretHost(target)) paint(target);
+  };
+  const onFocusIn = (event) => {
+    const target = event?.target;
+    if (target && isCaretHost(target)) paint(target);
+  };
+  const onFocusOut = (event) => {
+    const target = event?.target;
+    if (target && painted.has(target)) clear(target);
+  };
+  documentRef.addEventListener("focusin", onFocusIn, false);
+  documentRef.addEventListener("focusout", onFocusOut, false);
+  let themeObserver = null;
+  const MO = observerClass(windowRef);
+  if (MO) {
+    themeObserver = new MO(() => refresh());
+    for (const node of [documentRef.documentElement, documentRef.body]) {
+      if (node) themeObserver.observe(node, { attributes: true, attributeFilter: ["class"] });
+    }
+  }
+  refresh();
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    documentRef.removeEventListener("focusin", onFocusIn, false);
+    documentRef.removeEventListener("focusout", onFocusOut, false);
+    try {
+      themeObserver?.disconnect();
+    } catch {
+    }
+    themeObserver = null;
+    for (const el of [...painted]) clear(el);
+    selection.clear();
+  };
+  return { refresh, dispose };
+}
+function scaleCssLength(value, scale) {
+  const text = value == null ? "" : String(value);
+  if (!(scale > 0) || scale === 1 || !text.endsWith("px")) return text;
+  const n = Number.parseFloat(text);
+  return Number.isFinite(n) ? `${n * scale}px` : text;
+}
+function createLitePainter({ doc, win, lifecycle, reducedMotion: initialReducedMotion = false } = {}) {
+  const documentRef = doc || globalThis.document;
+  const windowRef = win || documentRef?.defaultView || globalThis;
+  let reducedMotion = !!initialReducedMotion;
+  const overlay = documentRef.createElement("div");
+  overlay.className = "cs-lite-caret";
+  const style = overlay.style;
+  style.pointerEvents = "none";
+  style.position = "fixed";
+  style.top = "0";
+  style.left = "0";
+  style.zIndex = String(BASE_Z_INDEX);
+  style.willChange = "transform";
+  style.transformOrigin = "0 0";
+  style.display = "none";
+  const glyph = documentRef.createElement("span");
+  glyph.className = "cs-lite-glyph";
+  glyph.style.display = "none";
+  glyph.style.textAlign = "center";
+  glyph.style.whiteSpace = "pre";
+  overlay.appendChild(glyph);
+  const parent = documentRef.body || documentRef.documentElement;
+  if (lifecycle?.node) lifecycle.node(overlay, parent);
+  else parent.append(overlay);
+  const topLayer = createTopLayerPromoter(() => overlay);
+  const styleCache = {
+    display: "none",
+    transform: "",
+    width: "",
+    height: "",
+    background: "",
+    border: "",
+    borderRadius: "",
+    boxShadow: "",
+    opacity: "",
+    zIndex: String(BASE_Z_INDEX)
+  };
+  const writeStyle = (prop, value) => {
+    if (styleCache[prop] === value) return;
+    styleCache[prop] = value;
+    style[prop] = value;
+  };
+  const glyphCache = {
+    display: "none",
+    color: "",
+    fontFamily: "",
+    fontSize: "",
+    fontWeight: "",
+    fontStyle: "",
+    lineHeight: ""
+  };
+  const writeGlyph = (prop, value) => {
+    if (glyphCache[prop] === value) return;
+    glyphCache[prop] = value;
+    glyph.style[prop] = value;
+  };
+  let glyphText = "";
+  let glyphColorKey = "";
+  let glyphColor = "";
+  let demoLayer = false;
+  const canAnimate = typeof overlay.animate === "function";
+  let blinkAnim = null;
+  let blinkOn = false;
+  let blinkKey = "";
+  let blinkSettings = null;
+  const stopBlink = () => {
+    if (!blinkOn) return;
+    blinkOn = false;
+    try {
+      blinkAnim?.cancel();
+    } catch {
+    }
+  };
+  const syncBlink = (ping, settings) => {
+    if (!canAnimate || !settings?.blinkingEnabled || reducedMotion) {
+      stopBlink();
+      return;
+    }
+    if (settings !== blinkSettings || !blinkAnim) {
+      blinkSettings = settings;
+      const speed = Math.max(0.1, Number(settings.blinkSpeed) || 1.2);
+      const duration = Math.round(2500 / speed);
+      const lit = Math.min(0.9, Math.max(0.1, Number(settings.blinkOnOffBalance) || 0.5));
+      const delay = Math.max(0, Number(settings.blinkDelayMs) || 0);
+      const opacity = opacityOf(settings);
+      const key = `${duration}|${lit}|${delay}|${opacity}`;
+      if (key !== blinkKey || !blinkAnim) {
+        try {
+          blinkAnim?.cancel();
+        } catch {
+        }
+        blinkKey = key;
+        blinkAnim = overlay.animate(
+          [
+            { opacity },
+            { opacity, offset: lit },
+            { opacity: 0, offset: lit },
+            { opacity: 0 }
+          ],
+          { duration, delay, iterations: Infinity }
+        );
+        blinkOn = true;
+        return;
+      }
+    }
+    if (!blinkOn) {
+      blinkOn = true;
+      blinkAnim.play();
+      return;
+    }
+    if (ping) blinkAnim.currentTime = 0;
+  };
+  const restartBlink = () => {
+    if (blinkOn && blinkAnim) blinkAnim.currentTime = 0;
+  };
+  const pulseCard = (el) => {
+    if (reducedMotion || !canAnimate || !el?.closest?.(".pxd-root")) return;
+    try {
+      overlay.animate(
+        [{ filter: "brightness(1.8)" }, { filter: "brightness(1)" }],
+        { duration: 420, easing: "ease-out" }
+      );
+    } catch {
+    }
+  };
+  const paintGlyph = (rect, cursorStyle, color, height, settings) => {
+    const show2 = cursorStyle === "Box" && !settings.boxHollow && !!settings.showChar && !!rect.glyph;
+    if (!show2) {
+      writeGlyph("display", "none");
+      if (glyphText) {
+        glyphText = "";
+        glyph.textContent = "";
+      }
+      return;
+    }
+    if (rect.glyph !== glyphText) {
+      glyphText = rect.glyph;
+      glyph.textContent = rect.glyph;
+    }
+    const colorKey = `${color}|${rect.color || ""}`;
+    if (colorKey !== glyphColorKey) {
+      glyphColorKey = colorKey;
+      glyphColor = glyphColorOn(color, rect.color);
+    }
+    writeGlyph("display", "block");
+    writeGlyph("color", glyphColor);
+    writeGlyph("fontFamily", rect.fontFamily || "");
+    writeGlyph("fontSize", scaleCssLength(rect.fontSize, axisScale(rect.scaleY)));
+    writeGlyph("fontWeight", rect.fontWeight || "");
+    writeGlyph("fontStyle", rect.fontStyle || "");
+    writeGlyph(
+      "lineHeight",
+      rect.lineHeight && rect.lineHeight !== "normal" ? scaleCssLength(rect.lineHeight, axisScale(rect.scaleY)) : `${height}px`
+    );
+  };
+  let glowColor = "";
+  let glowShadow = "";
+  const glowFor = (color) => {
+    if (color !== glowColor) {
+      glowColor = color;
+      glowShadow = `0 0 0 1px ${hexToRgba(color, 0.18)}, 0 0 8px ${hexToRgba(color, 0.3)}`;
+    }
+    return glowShadow;
+  };
+  const hide = () => {
+    writeStyle("display", "none");
+    stopBlink();
+    topLayer.demote();
+  };
+  const show = (rect, el, color, layer, settings, opts = {}) => {
+    if (!topLayer.sync(layer?.topLayer || null)) {
+      hide();
+      return false;
+    }
+    const cursorStyle = settings.cursorStyle || "Box";
+    let x = rect.x;
+    let y = rect.y;
+    let width = rect.width;
+    let height = rect.height;
+    const dpr = windowRef.devicePixelRatio;
+    const stroke = (cssPx) => scaledCaretWidth(cssPx, axisScale(rect.scaleX), dpr);
+    if (cursorStyle === "Line") {
+      width = stroke(settings.caretWidthPx ?? 2);
+      height = rect.height;
+      writeStyle("borderRadius", "");
+      writeStyle("border", "");
+      writeStyle("background", color);
+    } else if (cursorStyle === "Underline") {
+      const bar = stroke(settings.underlineWidthPx || 2);
+      width = rect.width;
+      height = bar;
+      y = rect.y + rect.height - bar;
+      writeStyle("borderRadius", "");
+      writeStyle("border", "");
+      writeStyle("background", color);
+    } else if (cursorStyle === "Beam") {
+      width = stroke(settings.caretWidthPx ?? 3);
+      height = Math.max(deviceMinPx(dpr), rect.height * 0.82);
+      y = rect.y + (rect.height - height) / 2;
+      x = rect.x - width / 2;
+      writeStyle("borderRadius", "3px");
+      writeStyle("border", "");
+      writeStyle("background", color);
+    } else {
+      writeStyle("borderRadius", "1px");
+      if (settings.boxHollow) {
+        writeStyle("background", "transparent");
+        writeStyle("border", `${stroke(settings.boxHollowWidth || 2)}px solid ${color}`);
+      } else {
+        writeStyle("border", "");
+        writeStyle("background", color);
+      }
+    }
+    const opacity = opacityOf(settings);
+    writeStyle("display", "");
+    writeStyle("transform", `translate(${x}px, ${y}px)`);
+    writeStyle("width", `${width}px`);
+    writeStyle("height", `${height}px`);
+    writeStyle("opacity", opacity < 1 ? String(opacity) : "");
+    writeStyle("boxShadow", settings.glow ? glowFor(color) : "");
+    const demo = !!layer?.demo;
+    if (demo !== demoLayer) {
+      demoLayer = demo;
+      overlay.classList.toggle(DEMO_CLASS, demo);
+    }
+    writeStyle("zIndex", String(layer?.zIndex ?? BASE_Z_INDEX));
+    paintGlyph(rect, cursorStyle, color, height, settings);
+    syncBlink(!!opts.ping, settings);
+    if (opts.focusPulse) pulseCard(el);
+    return true;
+  };
+  const onMotionChange = (nextReduced, settings) => {
+    reducedMotion = !!nextReduced;
+    if (styleCache.display !== "none") syncBlink(true, settings);
+    else stopBlink();
+  };
+  const dispose = () => {
+    try {
+      blinkAnim?.cancel();
+    } catch {
+    }
+    blinkAnim = null;
+    blinkOn = false;
+    topLayer.demote();
+    overlay.remove();
+  };
+  return {
+    show,
+    hide,
+    restartBlink,
+    onMotionChange,
+    dispose,
+    get overlay() {
+      return overlay;
+    }
+  };
+}
+function createCanvasPainter({ measurer, getEngine } = {}) {
+  let lastWrap = null;
+  let lastZ = "";
+  let lastTarget = null;
+  const getWrap = () => (typeof getEngine === "function" ? getEngine()?.canvasWrapper : null) || null;
+  const topLayer = createTopLayerPromoter(getWrap);
+  const writeZ = (wrap, zIndex) => {
+    if (!wrap) return false;
+    const next = String(zIndex);
+    if (wrap === lastWrap && next === lastZ) return false;
+    lastWrap = wrap;
+    lastZ = next;
+    try {
+      wrap.style.zIndex = next;
+    } catch {
+    }
+    return true;
+  };
+  const hide = () => {
+    measurer?.clear?.();
+    topLayer.demote();
+    const wrap = getWrap();
+    if (wrap) writeZ(wrap, BASE_Z_INDEX);
+    lastTarget = null;
+  };
+  const show = (rect, el, _color, layer) => {
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    const wrap = engine?.canvasWrapper || null;
+    if (!engine || !wrap || wrap.isConnected === false) {
+      measurer?.clear?.();
+      topLayer.demote();
+      return false;
+    }
+    if (typeof engine.windowFocused === "function" && !engine.windowFocused()) {
+      measurer?.clear?.();
+      topLayer.demote();
+      return false;
+    }
+    if (el !== lastTarget || topLayer.promoted !== !!layer?.topLayer) {
+      lastTarget = el;
+      if ("_clipChainFor" in engine) engine._clipChainFor = null;
+    }
+    const clip = typeof engine.getClipRect === "function" ? engine.getClipRect(el) : null;
+    if (clip) {
+      if (clip.width <= 0 || clip.height <= 0 || rect.x < clip.left - 1 || rect.x > clip.right + 1 || rect.y < clip.top - 1 || rect.y + rect.height > clip.bottom + 1) {
+        measurer?.clear?.();
+        topLayer.demote();
+        return false;
+      }
+    }
+    const wasPromoted = topLayer.promoted;
+    if (!topLayer.sync(layer?.topLayer || null)) {
+      measurer?.clear?.();
+      return false;
+    }
+    const zChanged = writeZ(wrap, layer?.zIndex ?? BASE_Z_INDEX);
+    if (zChanged || wasPromoted !== topLayer.promoted) {
+      engine.markActivity?.();
+    }
+    return true;
+  };
+  const dispose = () => {
+    hide();
+    lastWrap = null;
+    lastZ = "";
+  };
+  return {
+    show,
+    hide,
+    dispose
+  };
+}
+function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, painter } = {}) {
+  const documentRef = doc || globalThis.document;
+  const windowRef = win || documentRef?.defaultView || globalThis;
+  let settings = typeof getSettings === "function" ? getSettings() || {} : {};
+  let active = null;
+  let disposed = false;
+  let lastEl = null;
+  let lastSig = "";
+  let frame = 0;
+  let framePing = false;
+  let dirty = false;
+  let focusPulse = false;
+  const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
+  let paletteOpen = readPaletteOpen();
+  const perf = windowRef?.performance || globalThis.performance;
+  const now = typeof perf?.now === "function" ? () => perf.now() : null;
+  const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
+  const computeSig = (el) => {
+    if (!el) return "";
+    return [el.value?.length, el.selectionStart, el.selectionEnd].join("\0");
+  };
+  const rememberTarget = (el) => {
+    lastEl = el;
+    lastSig = computeSig(el);
+  };
+  const readSettings = () => {
+    if (typeof getSettings === "function") settings = getSettings() || {};
+    return settings;
+  };
+  let nativeHiddenEl = null;
+  let nativePrev = null;
+  const restoreNativeCaret = () => {
+    const el = nativeHiddenEl;
+    if (!el) return;
+    const prev = nativePrev;
+    nativeHiddenEl = null;
+    nativePrev = null;
+    try {
+      if (prev) el.style.setProperty("caret-color", prev.value, prev.priority);
+      else el.style.removeProperty("caret-color");
+    } catch {
+    }
+  };
+  const hideNativeCaret = (el) => {
+    const want = settings.hideNativeCaret !== false;
+    if (want && el === nativeHiddenEl) return;
+    restoreNativeCaret();
+    if (!want) return;
+    try {
+      const st = el.style;
+      const value = st.getPropertyValue("caret-color");
+      nativePrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
+      st.setProperty("caret-color", "transparent", "important");
+      nativeHiddenEl = el;
+    } catch {
+      nativePrev = null;
+    }
+  };
+  const selection = createSelectionPainter();
+  const hide = () => {
+    painter.hide();
+    restoreNativeCaret();
+  };
+  const caretColor = () => isRoamDark(documentRef) ? settings.colorDark || "" : settings.colorLight || "";
+  const selectionColor = (color) => {
+    const opacity = opacityOf(settings);
+    return color && opacity < 1 ? hexToRgba(color, opacity) : color;
+  };
+  let contextFor = null;
+  let layerInPalette = false;
+  let layerTop = null;
+  const resolveHostContext = (el) => {
+    if (el === contextFor) return;
+    contextFor = el;
+    layerInPalette = !!el.closest?.(IN_PALETTE_SELECTOR);
+    layerTop = topLayerAncestor(el);
+  };
+  let layerFor = null;
+  let cachedLayer = { zIndex: BASE_Z_INDEX, demo: false, topLayer: null };
+  const resolveLayer = (el) => {
+    if (el === layerFor) return cachedLayer;
+    layerFor = el;
+    cachedLayer = resolveHostLayer(el, documentRef, windowRef, layerTop);
+    return cachedLayer;
+  };
+  let clipFor = null;
+  let clipChain = [];
+  const outsideClip = (el, rect) => {
+    if (el !== clipFor) {
+      clipFor = el;
+      clipChain = resolveClipChain(el, documentRef, windowRef);
+    }
+    for (const node of clipChain) {
+      if (node.isConnected === false) {
+        clipFor = null;
+        return false;
+      }
+      const b = node.getBoundingClientRect();
+      if (rect.x < b.left - 1 || rect.x > b.right + 1 || rect.y < b.top - 1 || rect.y + rect.height > b.bottom + 1) {
+        return true;
+      }
+    }
+    return false;
+  };
+  let composing = false;
+  let composeEl = null;
+  let composePrev = null;
+  const restoreComposeCaret = () => {
+    const el = composeEl;
+    if (!el) return;
+    const prev = composePrev;
+    composeEl = null;
+    composePrev = null;
+    try {
+      if (prev) el.style.setProperty("caret-color", prev.value, prev.priority);
+      else el.style.removeProperty("caret-color");
+    } catch {
+    }
+  };
+  const showComposeCaret = (el) => {
+    const color = caretColor();
+    if (!color || el === composeEl) return;
+    restoreComposeCaret();
+    try {
+      const st = el.style;
+      const value = st.getPropertyValue("caret-color");
+      composePrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
+      st.setProperty("caret-color", selectionColor(color), "important");
+      composeEl = el;
+    } catch {
+      composePrev = null;
+    }
+  };
+  let followed = null;
+  let followedBox = null;
+  let followedFlow = null;
+  let resizeObserver = null;
+  const follow = (el) => {
+    if (el === followed) return;
+    const flow = el && resizeObserver ? flowRootOf(el, documentRef, windowRef) : null;
+    try {
+      if (followed) resizeObserver?.unobserve(followed);
+      if (followedFlow && followedFlow !== flow) resizeObserver?.unobserve(followedFlow);
+      if (el) resizeObserver?.observe(el, { box: "border-box" });
+      if (flow && flow !== followedFlow) resizeObserver?.observe(flow, { box: "border-box" });
+    } catch {
+    }
+    followed = el;
+    followedFlow = flow;
+    followedBox = null;
+  };
+  const resetHostCaches = () => {
+    contextFor = null;
+    layerInPalette = false;
+    layerTop = null;
+    layerFor = null;
+    clipFor = null;
+    clipChain = [];
+  };
+  const release = () => {
+    active = null;
+    lastEl = null;
+    lastSig = "";
+    focusPulse = false;
+    resetHostCaches();
+    follow(null);
+    stopSettle();
+    hide();
+    restoreComposeCaret();
+    selection.clear();
+  };
+  const measureAndApply = (el, ping) => {
+    if (disposed) return;
+    const t0 = recordTiming && now ? now() : null;
+    readSettings();
+    if (active && active.isConnected === false) release();
+    const target = el || documentRef.activeElement;
+    if (!target || target.isConnected === false || !isCaretHost(target)) {
+      follow(null);
+      stopSettle();
+      hide();
+      selection.clear();
+      rememberTarget(target);
+      return;
+    }
+    resolveHostContext(target);
+    if (coveredByPanel(target, documentRef, layerTop)) {
+      follow(null);
+      stopSettle();
+      hide();
+      rememberTarget(target);
+      return;
+    }
+    const color = caretColor();
+    if (hasRangeSelection(target)) {
+      stopSettle();
+      if (!settings.selectionColorEnabled) {
+        hide();
+        const last = measurer.latest?.();
+        selection.paint(target, selectionColor(color), last?.el === target ? last.color || "" : "");
+        rememberTarget(target);
+        return;
+      }
+    }
+    if (paletteOpen && !layerInPalette) {
+      stopSettle();
+      hide();
+      rememberTarget(target);
+      return;
+    }
+    active = target;
+    follow(target);
+    const rect = measurer.measure(target);
+    followedBox = rect?.box || null;
+    const box = rect?.box;
+    if (!rect || !rect.visible || box && !(box.width > 0 && box.height > 0) || caretOutsideTextarea(rect, isDemo(target)) || outsideClip(target, rect)) {
+      hide();
+    } else {
+      const layer = resolveLayer(target);
+      if (painter.show(rect, target, color, layer, settings, { ping, focusPulse })) {
+        focusPulse = false;
+        hideNativeCaret(target);
+      } else {
+        hide();
+      }
+    }
+    selection.paint(target, selectionColor(color), rect?.color || "");
+    rememberTarget(target);
+    if (t0 != null) recordTiming(now() - t0);
+  };
+  const flush = () => {
+    frame = 0;
+    const ping = framePing;
+    const wasDirty = dirty;
+    framePing = false;
+    dirty = false;
+    if (disposed || composing) return;
+    if (wasDirty) measureAndApply(documentRef.activeElement, ping);
+    else settleCheck();
+    continueSettle();
+  };
+  function requestFrame() {
+    frame = windowRef.requestAnimationFrame(flush);
+  }
+  const schedule = (ping) => {
+    if (disposed) return;
+    if (ping) framePing = true;
+    dirty = true;
+    if (frame) return;
+    if (typeof windowRef.requestAnimationFrame !== "function") {
+      flush();
+      return;
+    }
+    requestFrame();
+  };
+  const cancelFrame = () => {
+    if (!frame) return;
+    try {
+      windowRef.cancelAnimationFrame?.(frame);
+    } catch {
+    }
+    frame = 0;
+    framePing = false;
+    dirty = false;
+  };
+  const onFocusIn = (event) => {
+    const target = event?.target;
+    composing = false;
+    restoreComposeCaret();
+    resetHostCaches();
+    paletteOpen = readPaletteOpen();
+    if (!target || !isCaretHost(target)) {
+      release();
+      return;
+    }
+    focusPulse = true;
+    schedule(true);
+    settle();
+  };
+  const onFocusOut = (event) => {
+    const target = event?.target;
+    composing = false;
+    restoreComposeCaret();
+    if (target && target === nativeHiddenEl) restoreNativeCaret();
+    const next = event?.relatedTarget ?? (documentRef.activeElement !== target ? documentRef.activeElement : null);
+    if (target && target === selection.host && next !== target) selection.clear();
+    if (next && next.isConnected !== false && isCaretHost(next)) return;
+    paletteOpen = readPaletteOpen();
+    release();
+  };
+  const onHostResize = (entries) => {
+    if (disposed || composing || !followed) return;
+    if (followed.isConnected === false) {
+      release();
+      return;
+    }
+    let entry = null;
+    let flowMoved = false;
+    for (const item of entries || []) {
+      if (item?.target === followed) entry = item;
+      else if (item?.target && item.target === followedFlow) flowMoved = true;
+    }
+    if (!entry) {
+      if (!flowMoved || documentRef.activeElement !== followed) return;
+      if (sameBox(followed.getBoundingClientRect(), followedBox)) return;
+      measureAndApply(followed, false);
+      return;
+    }
+    const size = entry.borderBoxSize?.[0] || entry.borderBoxSize;
+    const box = followedBox;
+    const widthSame = !!(size && box) && sameSize(size.inlineSize, box.width);
+    if (widthSame && sameSize(size.blockSize, box.height)) return;
+    if (!widthSame) measurer.invalidate?.();
+    if (documentRef.activeElement !== followed) return;
+    measureAndApply(followed, false);
+  };
+  const clock = () => typeof perf?.now === "function" ? perf.now() : Date.now();
+  let settleUntil = 0;
+  let settleStable = 0;
+  const sameBox = (a, b) => !!(a && b) && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+  const stopSettle = () => {
+    settleUntil = 0;
+    settleStable = 0;
+  };
+  const settleCheck = () => {
+    if (!followed || documentRef.activeElement !== followed) {
+      stopSettle();
+      return;
+    }
+    if (followed.isConnected === false) {
+      release();
+      return;
+    }
+    if (sameBox(followed.getBoundingClientRect(), followedBox)) {
+      settleStable += 1;
+      return;
+    }
+    settleStable = 0;
+    measureAndApply(followed, false);
+  };
+  const continueSettle = () => {
+    if (!settleUntil || disposed) return;
+    if (!followed || settleStable >= SETTLE_STABLE_FRAMES || clock() > settleUntil) {
+      stopSettle();
+      return;
+    }
+    requestFrame();
+  };
+  const settle = () => {
+    if (disposed || typeof windowRef.requestAnimationFrame !== "function") return;
+    settleUntil = clock() + SETTLE_MAX_MS;
+    settleStable = 0;
+    if (!frame) requestFrame();
+  };
+  const RO = resizeObserverClass(windowRef);
+  if (RO) {
+    try {
+      resizeObserver = new RO(onHostResize);
+    } catch {
+      resizeObserver = null;
+    }
+  }
+  const onInput = () => {
+    if (composing) return;
+    schedule(true);
+  };
+  const onCompositionStart = (event) => {
+    const target = event?.target || documentRef.activeElement;
+    if (!target || !isCaretHost(target) && target !== active) return;
+    composing = true;
+    hide();
+    showComposeCaret(target);
+  };
+  const onCompositionEnd = () => {
+    if (!composing) return;
+    composing = false;
+    restoreComposeCaret();
+    schedule(true);
+  };
+  const onRefreshEvent = (event) => {
+    if (composing) return;
+    if (event?.type === "keyup" && (event.altKey || event.ctrlKey || event.metaKey || MOVING_KEYS.has(event.key))) {
+      settle();
+    }
+    if (frame && dirty) {
+      framePing = true;
+      return;
+    }
+    const target = documentRef.activeElement;
+    if (target === lastEl && computeSig(target) === lastSig) {
+      if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
+      return;
+    }
+    schedule(true);
+  };
+  const SCROLL_OPTS = { capture: true, passive: true };
+  const PASSIVE_OPTS = { passive: true };
+  const onScrollOrResize = (event) => {
+    if (disposed) return;
+    const target = documentRef.activeElement || active;
+    if (!target || !isCaretHost(target)) return;
+    if (paletteOpen && !(target === contextFor && layerInPalette)) return;
+    const source = event?.target;
+    if (source && typeof source === "object" && typeof source.nodeType === "number" && source !== documentRef) {
+      const contains = typeof source.contains === "function" ? source.contains(target) : source === target;
+      if (!contains) return;
+    }
+    schedule(false);
+  };
+  const onMotionStart = (event) => {
+    const source = event?.target;
+    if (!followed || !source || typeof source.contains !== "function") return;
+    if (source.contains(followed)) settle();
+  };
+  const onPointerMove = (event) => {
+    if (followed && event?.buttons) settle();
+  };
+  const onPointerUp = () => {
+    if (followed) settle();
+  };
+  const onWindowBlur = () => {
+    readSettings();
+    if (settings.hideOnWindowBlur === false) return;
+    hide();
+  };
+  const onWindowFocus = () => {
+    schedule(true);
+  };
+  const onMotionChange = () => {
+    painter.onMotionChange?.(!!motionQuery?.matches, readSettings());
+  };
+  const refresh = () => {
+    cancelFrame();
+    resetHostCaches();
+    measureAndApply(documentRef.activeElement, true);
+  };
+  let portalObserver = null;
+  const MO = observerClass(windowRef);
+  if (MO && documentRef.body) {
+    portalObserver = new MO((records) => {
+      if (disposed) return;
+      let changed = false;
+      for (const record of records) {
+        for (const node of record.removedNodes || []) {
+          if (containsPalette(node)) {
+            paletteOpen = false;
+            changed = true;
+          }
+        }
+        for (const node of record.addedNodes || []) {
+          if (containsPalette(node)) {
+            paletteOpen = true;
+            changed = true;
+          }
+        }
+      }
+      if (active && active.isConnected === false) {
+        release();
+        return;
+      }
+      if (followed && coveredByPanel(followed, documentRef, layerTop)) {
+        measureAndApply(followed, false);
+        return;
+      }
+      if (followed) settle();
+      if (!changed) return;
+      const target = documentRef.activeElement;
+      if (!composing && target && isCaretHost(target)) schedule(true);
+      else hide();
+    });
+    portalObserver.observe(documentRef.body, { childList: true });
+  }
+  const docListeners = [
+    ["focusin", onFocusIn, false],
+    ["focusout", onFocusOut, false],
+    ["input", onInput, true],
+    ["compositionstart", onCompositionStart, true],
+    ["compositionend", onCompositionEnd, true],
+    ["selectionchange", onRefreshEvent, false],
+    ["keyup", onRefreshEvent, true],
+    ["mouseup", onRefreshEvent, true],
+    ["transitionrun", onMotionStart, true],
+    ["animationstart", onMotionStart, true],
+    ["pointermove", onPointerMove, true],
+    ["pointerup", onPointerUp, true]
+  ];
+  for (const [type, fn, capture] of docListeners) {
+    documentRef.addEventListener(type, fn, capture);
+  }
+  const onCamera = () => {
+    if (disposed) return;
+    const target = documentRef.activeElement || active;
+    if (!target || !isCaretHost(target) || !target.closest?.(".pxd-root")) return;
+    measurer.invalidate?.();
+    hide();
+    schedule(false);
+    settle();
+  };
+  windowRef.addEventListener("scroll", onScrollOrResize, SCROLL_OPTS);
+  windowRef.addEventListener("resize", onScrollOrResize, PASSIVE_OPTS);
+  windowRef.addEventListener(CAMERA_EVENT, onCamera);
+  windowRef.addEventListener("blur", onWindowBlur, PASSIVE_OPTS);
+  windowRef.addEventListener("focus", onWindowFocus, PASSIVE_OPTS);
+  const visualViewport = windowRef.visualViewport;
+  visualViewport?.addEventListener?.("scroll", onScrollOrResize, PASSIVE_OPTS);
+  visualViewport?.addEventListener?.("resize", onScrollOrResize, PASSIVE_OPTS);
+  motionQuery?.addEventListener?.("change", onMotionChange);
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    composing = false;
+    cancelFrame();
+    stopSettle();
+    try {
+      resizeObserver?.disconnect();
+    } catch {
+    }
+    resizeObserver = null;
+    followed = null;
+    followedFlow = null;
+    followedBox = null;
+    try {
+      portalObserver?.disconnect();
+    } catch {
+    }
+    portalObserver = null;
+    for (const [type, fn, capture] of docListeners) {
+      documentRef.removeEventListener(type, fn, capture);
+    }
+    windowRef.removeEventListener("scroll", onScrollOrResize, SCROLL_OPTS);
+    windowRef.removeEventListener("resize", onScrollOrResize, PASSIVE_OPTS);
+    windowRef.removeEventListener(CAMERA_EVENT, onCamera);
+    windowRef.removeEventListener("blur", onWindowBlur, PASSIVE_OPTS);
+    windowRef.removeEventListener("focus", onWindowFocus, PASSIVE_OPTS);
+    visualViewport?.removeEventListener?.("scroll", onScrollOrResize, PASSIVE_OPTS);
+    visualViewport?.removeEventListener?.("resize", onScrollOrResize, PASSIVE_OPTS);
+    motionQuery?.removeEventListener?.("change", onMotionChange);
+    restoreNativeCaret();
+    restoreComposeCaret();
+    selection.clear();
+    painter.dispose();
+    active = null;
+    resetHostCaches();
+  };
+  return {
+    refresh,
+    dispose,
+    get active() {
+      return active;
+    }
+  };
+}
+function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTiming } = {}) {
+  const documentRef = doc || globalThis.document;
+  const windowRef = win || documentRef?.defaultView || globalThis;
+  const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
+  const painter = createLitePainter({
+    doc: documentRef,
+    win: windowRef,
+    lifecycle,
+    reducedMotion: !!motionQuery?.matches
+  });
+  const follower = installCaretFollower({
+    doc: documentRef,
+    win: windowRef,
+    measurer,
+    getSettings,
+    recordTiming,
+    painter
+  });
+  return {
+    refresh: follower.refresh,
+    dispose: follower.dispose,
+    get overlay() {
+      return painter.overlay;
+    },
+    get active() {
+      return follower.active;
+    }
+  };
+}
+function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, getEngine } = {}) {
+  const painter = createCanvasPainter({ measurer, getEngine });
+  return installCaretFollower({
+    doc,
+    win,
+    measurer,
+    getSettings,
+    recordTiming,
+    painter
+  });
+}
+var COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR;
+var init_caret_lite = __esm({
+  "src/caret-lite.js"() {
+    init_caret_measure();
+    init_cursor_smith();
+    init_settings();
+    init_theme();
+    COMMAND_PALETTE_CLASS = "rm-command-palette";
+    COMMAND_PALETTE_SELECTOR = `.${COMMAND_PALETTE_CLASS}`;
+    PALETTE_PORTAL_CLASS = "rm-modal-portal--command-palette";
+    IN_PALETTE_SELECTOR = `${COMMAND_PALETTE_SELECTOR}, .${PALETTE_PORTAL_CLASS}`;
+    CARET_BOX_MARGIN_PX = 8;
+    SETTLE_STABLE_FRAMES = 4;
+    SETTLE_MAX_MS = 1e3;
+    MOVING_KEYS = /* @__PURE__ */ new Set(["Alt", "Control", "Meta", "Enter", "Escape"]);
+    BASE_Z_INDEX = 40;
+    TOP_LAYER_SELECTORS = ["dialog:modal", ":popover-open", ":fullscreen"];
+    CAMERA_EVENT = "plexus-diagram:camera";
+    DEMO_CLASS = "cs-lite-demo";
+    SELECTION_CLASS = "cs-sel";
+    SELECTION_BG = "--cs-selection";
+    SELECTION_TEXT = "--cs-selection-text";
+    STUDIO_SELECTOR = ".cs-studio";
+    STUDIO_OPEN_CLASS = "cs-studio-open";
+    MODAL_OPEN_CLASS = "bp3-overlay-open";
+    IN_MODAL_SELECTOR = `.bp3-overlay-content, .bp3-dialog, ${IN_PALETTE_SELECTOR}`;
+  }
+});
+
 // src/cursor-engine.js
 var cursor_engine_exports = {};
 __export(cursor_engine_exports, {
@@ -1251,19 +3338,11 @@ __export(cursor_engine_exports, {
   drawBeamCaret: () => drawBeamCaret,
   getCaretClipRect: () => getCaretClipRect,
   hexToRgba: () => hexToRgba2,
-  isTextCaretHost: () => isTextCaretHost,
+  isTextCaretHost: () => isTextTarget,
   nextSchedule: () => nextSchedule
 });
-function isTextCaretHost(el2) {
-  if (!el2) return false;
-  if (el2.isContentEditable) return true;
-  const tag = el2.tagName;
-  if (tag === "TEXTAREA") return true;
-  if (tag === "INPUT") {
-    const type = (el2.type || "text").toLowerCase();
-    return type === "text" || type === "search" || type === "url" || type === "tel" || type === "email" || type === "number";
-  }
-  return false;
+function isDemoElement(el2) {
+  return !!el2?.classList?.contains?.("cs-demo") || String(el2?.className || "").split(/\s+/).includes("cs-demo");
 }
 function isDesktopAppDoc(doc) {
   try {
@@ -1302,46 +3381,6 @@ function caretCoords(e) {
     fontFamily: rect.fontFamily || "inherit",
     focused: true
   };
-}
-function releaseHostCaret(e) {
-  const el2 = e._hostCaretEl;
-  if (!el2) return;
-  e._hostCaretEl = null;
-  try {
-    if (el2.style.getPropertyValue("caret-color") !== "transparent") return;
-    const prev = e._hostCaretPrev;
-    if (prev) el2.style.setProperty("caret-color", prev.value, prev.priority);
-    else el2.style.removeProperty("caret-color");
-  } catch {
-  }
-  e._hostCaretPrev = null;
-}
-function syncHostCaret(e, host) {
-  let target = null;
-  if (host && e.settings.hideNativeCaret !== false && e.lastActive && isTextCaretHost(host)) {
-    const type = host.tagName === "INPUT" ? String(host.type || "").toLowerCase() : "";
-    const isCmdpal = !!host.closest?.(".cmdpal--dialog, .rm-command-palette, .bp3-dialog, .rm-find-or-create-wrapper");
-    if (type !== "password" && !isCmdpal && !isSkippedHost(host)) target = host;
-  }
-  if (target === e._hostCaretEl) return;
-  releaseHostCaret(e);
-  if (!target) return;
-  try {
-    const st = target.style;
-    const value = st.getPropertyValue("caret-color");
-    e._hostCaretPrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
-    st.setProperty("caret-color", "transparent");
-    e._hostCaretEl = target;
-  } catch {
-    e._hostCaretEl = null;
-    e._hostCaretPrev = null;
-  }
-}
-function syncDemoLayer(e, host) {
-  const demo = !!host?.classList?.contains("cs-demo");
-  if (!e.canvasWrapper || demo === !!e._demoLayer) return;
-  e._demoLayer = demo;
-  e.canvasWrapper.style.zIndex = String(demo ? DEMO_Z_INDEX : e.zIndex || 40);
 }
 function hexToRgba2(hex, alpha) {
   let h2 = (hex || "#39ff14").replace("#", "");
@@ -2507,25 +4546,49 @@ function chromeInsets(e, doc) {
   if (c && c.doc === doc && now - c.t < 500) return c;
   const win = doc.defaultView || window;
   let top = 0;
-  let bottom = win.innerHeight;
-  const tb = doc.querySelector(".rm-topbar");
+  let topbarZ = 0;
+  const vh = Number(win?.innerHeight);
+  const bottom = Number.isFinite(vh) && vh > 0 ? vh : 0;
+  const tb = doc.querySelector?.(".rm-topbar");
   if (tb) {
     const b = tb.getBoundingClientRect();
     if (b.height > 0 && b.top <= b.height) top = Math.max(top, b.bottom);
+    try {
+      const st = win?.getComputedStyle?.(tb);
+      if (st?.position && st.position !== "static") {
+        const z = Number.parseInt(st.zIndex, 10);
+        if (z > 0) topbarZ = z;
+      }
+    } catch {
+    }
   }
-  e._chromeCache = { doc, t: now, top, bottom };
+  e._chromeCache = { doc, t: now, top, bottom, topbarZ };
   return e._chromeCache;
 }
 function getFullViewportRect(e, doc) {
   const win = doc.defaultView || window;
+  const vw = Number(win?.innerWidth);
   const { top, bottom } = chromeInsets(e, doc);
+  if (!(vw > 0) || !(bottom > 0)) return null;
   if (bottom <= top) return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
-  return { top, bottom, left: 0, right: win.innerWidth, width: win.innerWidth, height: bottom - top };
+  return { top, bottom, left: 0, right: vw, width: vw, height: bottom - top };
 }
-function resolveClipChain2(el2) {
+function shouldIgnoreTopbar(active, doc, topbarZ) {
+  if (!active) return false;
+  if (active.closest?.(".rm-topbar")) return true;
+  if (topLayerAncestor(active)) return true;
+  if (isDemoElement(active)) return true;
+  if (active.closest?.(ABOVE_TOPBAR_SELECTOR)) return true;
+  if (topbarZ > 0) {
+    const win = doc?.defaultView || globalThis;
+    if (stackingZIndex(active, doc, win) > topbarZ) return true;
+  }
+  return false;
+}
+function resolveClipChain2(el2, fallbackDoc) {
   const chain = [];
   try {
-    const doc = el2.ownerDocument;
+    const doc = el2.ownerDocument || fallbackDoc;
     const win = doc.defaultView || window;
     let curPos = win.getComputedStyle(el2).position;
     if (curPos === "fixed") return chain;
@@ -2547,24 +4610,28 @@ function resolveClipChain2(el2) {
   }
   return chain;
 }
-function getCaretClipRect(e, doc) {
-  const active = doc && doc.activeElement;
-  if (!active || active === doc.body) return null;
+function getCaretClipRect(e, doc, targetEl) {
+  const active = targetEl || doc && doc.activeElement;
+  if (!active || active === doc?.body) return null;
+  const win = doc.defaultView || window;
+  const vw = Number(win?.innerWidth);
+  const { top: chromeTop, bottom: chromeBottom, topbarZ } = chromeInsets(e, doc);
+  if (!(vw > 0) || !(chromeBottom > 0)) return null;
   if (e._clipChainFor !== active) {
     e._clipChainFor = active;
-    e._clipChain = resolveClipChain2(active);
+    e._clipChain = resolveClipChain2(active, doc);
+    e._clipIgnoreTopbar = shouldIgnoreTopbar(active, doc, topbarZ);
   }
   const chain = e._clipChain;
-  const demo = !!active.classList?.contains("cs-demo");
-  if (!demo && (!chain || !chain.length)) return null;
-  const win = doc.defaultView || window;
-  const { top: chromeTop, bottom: chromeBottom } = chromeInsets(e, doc);
-  let top = chromeTop;
+  const ignoreTopbar = !!e._clipIgnoreTopbar;
+  const demo = isDemoElement(active);
+  if (!demo && !ignoreTopbar && (!chain || !chain.length)) return null;
+  let top = ignoreTopbar ? 0 : chromeTop;
   let left = 0;
   let bottom = chromeBottom;
-  let right = win.innerWidth;
-  for (const el2 of demo ? [...chain || [], active] : chain) {
-    if (!el2.isConnected) {
+  let right = vw;
+  for (const el2 of demo ? [...chain || [], active] : chain || []) {
+    if (el2.isConnected === false) {
       e._clipChainFor = null;
       return null;
     }
@@ -2577,9 +4644,9 @@ function getCaretClipRect(e, doc) {
   if (bottom <= top || right <= left) return null;
   return { top, bottom, left, right, width: right - left, height: bottom - top };
 }
-function currentClipRect(e) {
+function currentClipRect(e, targetEl) {
   const doc = e._doc || document;
-  return getCaretClipRect(e, doc) || getFullViewportRect(e, doc);
+  return getCaretClipRect(e, doc, targetEl) || getFullViewportRect(e, doc);
 }
 function installWakeListeners(e) {
   const doc = e._doc || document;
@@ -2598,7 +4665,7 @@ function installWakeListeners(e) {
       e.kickShake();
     }
     if (ev.key === "Enter") e._enterPending = performance.now();
-    const isPasswordField2 = String(document.activeElement?.type || "").toLowerCase() === "password";
+    const isPasswordField2 = String(doc.activeElement?.type || "").toLowerCase() === "password";
     if (typeof ev.key === "string" && ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !isPasswordField2) {
       e._lastPrintableKey = ev.key;
     }
@@ -2877,20 +4944,19 @@ function nextSchedule(gear = "hot") {
       return { type: "raf" };
   }
 }
-var __defProp3, __name2, THUNDER_LIFE_MS, THUNDER_MAX_ANGLE, THUNDER_MIN_REACH, THUNDER_PASSES, THUNDER_MAX_LIVE, THUNDER_PALETTE, THUNDER_BANDS, DIRTY_RECT_CLEAR, BEAM_RADIUS, TORCH_PULSE_FRAME_MS, SMEAR_LEAD_BOOST_CAP, TAPER_FULL_LAG, ENERGY_FRAME_MS, ROW_TYPE_STEP, COMBO_IDLE_MS, _a, CursorEngine;
+var __defProp3, __name2, ABOVE_TOPBAR_SELECTOR, THUNDER_LIFE_MS, THUNDER_MAX_ANGLE, THUNDER_MIN_REACH, THUNDER_PASSES, THUNDER_MAX_LIVE, THUNDER_PALETTE, THUNDER_BANDS, DIRTY_RECT_CLEAR, BEAM_RADIUS, TORCH_PULSE_FRAME_MS, SMEAR_LEAD_BOOST_CAP, TAPER_FULL_LAG, ENERGY_FRAME_MS, ROW_TYPE_STEP, COMBO_IDLE_MS, _a, CursorEngine;
 var init_cursor_engine = __esm({
   "src/cursor-engine.js"() {
     init_cursor_smith();
     init_caret_measure();
+    init_caret_lite();
     init_theme();
     __defProp3 = Object.defineProperty;
     __name2 = (target, value) => __defProp3(target, "name", { value, configurable: true });
-    __name2(isTextCaretHost, "isTextCaretHost");
+    ABOVE_TOPBAR_SELECTOR = ".cs-studio, .bp3-dialog, .bp3-overlay-content, .rm-command-palette, .rm-modal-portal--command-palette";
+    __name2(isDemoElement, "isDemoElement");
     __name2(isDesktopAppDoc, "isDesktopAppDoc");
     __name2(caretCoords, "caretCoords");
-    __name2(releaseHostCaret, "releaseHostCaret");
-    __name2(syncHostCaret, "syncHostCaret");
-    __name2(syncDemoLayer, "syncDemoLayer");
     __name2(hexToRgba2, "hexToRgba");
     __name2(hexToRgb2, "hexToRgb");
     __name2(hexToRgbTuple, "hexToRgbTuple");
@@ -2965,6 +5031,7 @@ var init_cursor_engine = __esm({
     __name2(isVisiblyRendered, "isVisiblyRendered");
     __name2(chromeInsets, "chromeInsets");
     __name2(getFullViewportRect, "getFullViewportRect");
+    __name2(shouldIgnoreTopbar, "shouldIgnoreTopbar");
     __name2(resolveClipChain2, "resolveClipChain");
     __name2(getCaretClipRect, "getCaretClipRect");
     __name2(currentClipRect, "currentClipRect");
@@ -3801,7 +5868,6 @@ var init_cursor_engine = __esm({
       frame() {
         const focused = this.windowFocused();
         if (!focused) {
-          releaseHostCaret(this);
           if (this.ctx && this.canvas && !this._suspendCleared) {
             const win = this.canvas.ownerDocument.defaultView || window;
             this.ctx.clearRect(0, 0, win.innerWidth, win.innerHeight);
@@ -3823,9 +5889,6 @@ var init_cursor_engine = __esm({
         }
         this.refreshSelectionState();
         this.updateActivePoint();
-        const host = (this.canvas && this.canvas.ownerDocument || this._doc || document).activeElement;
-        syncHostCaret(this, host);
-        syncDemoLayer(this, host);
         this._rowType = this.lastActive && this.lastActive.rowType || "text";
         this.updateSmoothCursor();
         this.updateGhost();
@@ -3946,8 +6009,11 @@ var init_cursor_engine = __esm({
         }
         this._detach = [];
         closeAudio(this);
-        releaseHostCaret(this);
         destroyCanvas(this);
+      }
+      /** Clip rect the canvas wrapper paints inside for the focused field. */
+      getClipRect(targetEl) {
+        return currentClipRect(this, targetEl);
       }
       /** Re-measure after a viewport change. */
       resize() {
@@ -4089,1836 +6155,12 @@ async function openRoamCaretSettings({
   return false;
 }
 
-// src/settings.js
-init_cursor_smith();
-
-// src/studio.js
-init_cursor_smith();
-var STUDIO_CSS = `.cs-studio-overlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:flex-start;justify-content:center;padding:24px 16px;overflow:auto;background:rgba(16,22,26,.55);color-scheme:light}
-.bp3-dark .cs-studio-overlay,.rm-dark-theme .cs-studio-overlay,.bt-theme-dark .cs-studio-overlay,.roam-body.dark .cs-studio-overlay{color-scheme:dark}
-.cs-studio{position:relative;z-index:10001;width:min(560px,100%);max-height:calc(100vh - 48px);overflow:auto;box-sizing:border-box;padding:12px 14px 20px;border:1px solid rgba(127,127,127,.22);border-radius:8px;background:Canvas;color:CanvasText;box-shadow:0 12px 40px rgba(0,0,0,.18)}
-.cs-studio-preview{position:sticky;top:0;z-index:1;background:Canvas;padding-bottom:8px}
-.cs-demo{display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:68px;padding:8px 10px;border-radius:6px;border:1px solid rgba(127,127,127,.12);background:rgba(127,127,127,.06);color:inherit;font:inherit;line-height:1.5}
-.cs-toast{font-size:12px;color:rgba(127,127,127,.8)}
-.cs-studio-overlay>.cs-toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:10002;padding:6px 10px;border-radius:6px;background:Canvas;border:1px solid rgba(127,127,127,.22)}
-.cs-studio-row{margin:6px 0}
-.cs-studio-group{margin:10px 0;padding:10px 12px}
-.cs-studio-group h4{margin:0 0 8px;font-size:13px}
-.cs-studio-row p{margin:4px 0;font-size:11px;opacity:.65}`;
-var RERENDER_KEYS = /* @__PURE__ */ new Set([
-  "cursorStyle",
-  "gradientEnabled",
-  "blinkingEnabled",
-  "blinkBreathing",
-  "smoothEnabled",
-  "smoothAdaptive",
-  "smear",
-  "smearTaper",
-  "popLetters",
-  "flameTrail",
-  "thunderstrike",
-  "stardustEnabled",
-  "stardustAlwaysOn",
-  "stardustOrbit",
-  "speedDemon",
-  "speedDemonSparks",
-  "energyEffect",
-  "crtEffect",
-  "selectionColorEnabled",
-  "rowTypeTint",
-  "idleFadeEnabled",
-  "ghostEnabled",
-  "comboEnabled",
-  "shakeEnabled",
-  "soundEnabled",
-  "torchEffect",
-  "overlayBlinkSync",
-  "boxHollow"
-]);
-var PROP_ATTRS = /* @__PURE__ */ new Set(["value", "checked", "selected"]);
-var HEX6 = /^#[0-9a-fA-F]{6}$/;
-var SHIELDED_EVENTS = ["keydown", "keypress", "keyup", "beforeinput", "input"];
-function editForKey(ev) {
-  if (ev.metaKey || ev.ctrlKey && !ev.altKey) return null;
-  const key = ev.key;
-  if (key === "Enter") return { text: "\n", inputType: "insertLineBreak" };
-  if (key === "Backspace") return { dir: -1, inputType: "deleteContentBackward" };
-  if (key === "Delete") return { dir: 1, inputType: "deleteContentForward" };
-  if (typeof key === "string" && [...key].length === 1) return { text: key, inputType: "insertText" };
-  return null;
-}
-function editForInput(ev) {
-  const type = ev.inputType;
-  if (type === "insertText" && ev.data) return { text: ev.data, inputType: type };
-  if (type === "insertLineBreak" || type === "insertParagraph") return { text: "\n", inputType: type };
-  if (type === "deleteContentBackward") return { dir: -1, inputType: type };
-  if (type === "deleteContentForward") return { dir: 1, inputType: type };
-  return null;
-}
-function charSize(value, index, dir) {
-  const code = value.charCodeAt(dir < 0 ? index - 1 : index);
-  const paired = dir < 0 ? code >= 56320 && code <= 57343 : code >= 55296 && code <= 56319;
-  return paired ? 2 : 1;
-}
-function applyEdit(field, edit) {
-  const value = String(field.value ?? "");
-  let start = Math.min(field.selectionStart ?? value.length, value.length);
-  let end = Math.min(field.selectionEnd ?? start, value.length);
-  if (start > end) [start, end] = [end, start];
-  const text = edit.text || "";
-  if (!text && start === end) {
-    if (edit.dir < 0) start = Math.max(0, start - charSize(value, start, -1));
-    else end = Math.min(value.length, end + charSize(value, end, 1));
-  }
-  field.value = value.slice(0, start) + text + value.slice(end);
-  const caret = start + text.length;
-  field.setSelectionRange?.(caret, caret);
-  const win = field.ownerDocument?.defaultView || globalThis;
-  const Ctor = win.InputEvent || win.Event;
-  if (typeof Ctor !== "function" || typeof field.dispatchEvent !== "function") return;
-  try {
-    field.dispatchEvent(new Ctor("input", { bubbles: true, inputType: edit.inputType, data: text || null }));
-  } catch {
-  }
-}
-function onPreviewEvent(ev) {
-  if (ev.key === "Escape") return;
-  ev.stopPropagation();
-  if (!ev.defaultPrevented || ev.isComposing) return;
-  const edit = ev.type === "keydown" ? editForKey(ev) : ev.type === "beforeinput" ? editForInput(ev) : null;
-  if (edit) applyEdit(ev.currentTarget || ev.target, edit);
-}
-function shieldPreviewField(el) {
-  if (!el?.addEventListener) return () => {
-  };
-  for (const type of SHIELDED_EVENTS) el.addEventListener(type, onPreviewEvent);
-  return () => {
-    for (const type of SHIELDED_EVENTS) el.removeEventListener(type, onPreviewEvent);
-  };
-}
-function h(tag, attrs, ...children) {
-  const el = document.createElement(tag);
-  if (attrs) {
-    for (const [k, v] of Object.entries(attrs)) {
-      if (k === "class") el.className = v;
-      else if (k === "style") el.style.cssText = v;
-      else if (k === "onClick" || k === "onChange" || k === "onInput") el.addEventListener(k.slice(2).toLowerCase(), v);
-      else if (PROP_ATTRS.has(k)) el[k] = v;
-      else if (typeof v === "boolean") {
-        if (v) el.setAttribute(k, "");
-      } else if (v != null) el.setAttribute(k, String(v));
-    }
-  }
-  for (const child of children.flat().filter((c) => c != null)) {
-    if (typeof child === "string" || typeof child === "number") el.appendChild(document.createTextNode(String(child)));
-    else el.appendChild(child);
-  }
-  return el;
-}
-function sub(children) {
-  return h("div", { class: "cs-studio-sub", style: "margin-left:18px;margin-top:2px" }, children);
-}
-function note(text) {
-  return h("p", null, text);
-}
-function row(...kids) {
-  return h("div", { class: "cs-studio-row" }, kids);
-}
-function pct(v) {
-  return Math.round(v * 100) + "%";
-}
-function fmtMul(v) {
-  return v.toFixed(1) + "×";
-}
-function gradientColors(s, hexFn) {
-  const n = Math.max(2, Math.min(4, Math.round(s.gradientCount || 2)));
-  const out = [];
-  for (let i = 1; i <= n; i++) out.push(hexFn("gradientDark" + i, `Dark ${i}`));
-  for (let i = 1; i <= n; i++) out.push(hexFn("gradientLight" + i, `Light ${i}`));
-  return out;
-}
-function renderStudio(root, ctl) {
-  const s = ctl.settings;
-  const check = (key, label, desc) => {
-    const input = h("input", {
-      type: "checkbox",
-      class: "bp3-control-input",
-      checked: !!s[key],
-      onChange: (e) => {
-        ctl.set({ [key]: e.target.checked });
-        if (RERENDER_KEYS.has(key)) ctl.rerender();
-      }
-    });
-    const labelEl = h("label", { class: "bp3-control bp3-switch" }, input, h("span", { class: "bp3-control-indicator" }), label);
-    if (desc) return row(labelEl, note(desc));
-    return row(labelEl);
-  };
-  const num = (key, label, { min, max, step, unit }) => {
-    const input = h("input", {
-      type: "number",
-      class: "bp3-input",
-      value: Number(s[key]),
-      min,
-      max,
-      step,
-      onInput: (e) => {
-        const v = Number(e.target.value);
-        if (Number.isFinite(v)) ctl.setLive({ [key]: v });
-      },
-      onChange: (e) => ctl.set({ [key]: Number(e.target.value) })
-    });
-    const bits = [label, input];
-    if (unit) bits.push(" " + unit);
-    return row(...bits);
-  };
-  const range = (key, label, { min, max, step, format }) => {
-    const input = h("input", {
-      type: "range",
-      class: "bp3-input",
-      value: Number(s[key]),
-      min,
-      max,
-      step,
-      onInput: (e) => ctl.setLive({ [key]: Number(e.target.value) }),
-      onChange: (e) => ctl.set({ [key]: Number(e.target.value) })
-    });
-    const val = format ? format(Number(s[key])) : String(s[key]);
-    return row(label, " ", val, input);
-  };
-  const hex = (key, label) => {
-    const text = h("input", {
-      type: "text",
-      class: "bp3-input",
-      value: s[key] || "",
-      onChange: (e) => {
-        const value = String(e.target.value || "").trim();
-        if (HEX6.test(value)) ctl.set({ [key]: value });
-      }
-    });
-    const picker = h("input", {
-      type: "color",
-      value: s[key] || "#000000",
-      onChange: (e) => {
-        text.value = e.target.value;
-        ctl.set({ [key]: e.target.value });
-      }
-    });
-    return row(label, picker, text);
-  };
-  const select = (key, items) => {
-    const sel = h("select", {
-      onChange: (e) => {
-        ctl.set({ [key]: e.target.value });
-        if (RERENDER_KEYS.has(key)) ctl.rerender();
-      }
-    }, items.map((item) => h("option", { value: item.value, selected: s[key] === item.value }, item.label)));
-    return row(h("div", { class: "bp3-html-select" }, sel));
-  };
-  const group = (title, children) => h("div", { class: "bp3-card cs-studio-group" }, h("h4", { class: "bp3-heading" }, title), ...children.filter(Boolean));
-  const button = (label, onClick) => h("button", { type: "button", class: "bp3-button bp3-minimal bp3-small", onClick }, label);
-  const prev = root.querySelector(".cs-demo");
-  const prevValue = prev ? prev.value : "";
-  const prevFocused = !!prev && root.ownerDocument.activeElement === prev;
-  const prevStart = prev ? prev.selectionStart : 0;
-  const prevEnd = prev ? prev.selectionEnd : 0;
-  const demo = h("textarea", {
-    class: "cs-demo",
-    rows: "3",
-    spellcheck: "false",
-    "aria-label": "Cursor preview",
-    placeholder: "Type here to see your cursor…\nPress Enter for Thunderstrike."
-  });
-  if (prevValue) demo.value = prevValue;
-  shieldPreviewField(demo);
-  const shapeItems = (ENUMS.cursorStyle.includes("Beam") ? ["Beam", "Line", "Box", "Underline"] : ["Line", "Box", "Underline"]).map((v) => ({ value: v, label: v }));
-  const caretBody = [
-    select("cursorStyle", shapeItems),
-    num("caretWidthPx", "Thickness", { min: 1, max: 12, step: 0.5, unit: "px" }),
-    range("cursorOpacity", "Opacity", { min: 0.1, max: 1, step: 0.01, format: (v) => pct(v) }),
-    check("glow", "Glow", "Soft halo around the caret."),
-    s.cursorStyle === "Box" ? check("boxHollow", "Hollow", "Outline only, no fill.") : null,
-    s.cursorStyle === "Box" && s.boxHollow ? sub([num("boxHollowWidth", "Outline width", { min: 1, max: 8, step: 0.5, unit: "px" })]) : null,
-    s.cursorStyle === "Box" && !s.boxHollow ? check("showChar", "Show the letter inside", "Draws the character under the cursor in inverted colour.") : null,
-    s.cursorStyle === "Line" ? check("lineSerifs", "Serifs", "Caps on the stem — the classic I-beam.") : null,
-    s.cursorStyle === "Underline" ? num("underlineWidthPx", "Bar thickness", { min: 0, max: 12, step: 0.5, unit: "px" }) : null,
-    s.cursorStyle === "Underline" ? note("0 scales the bar with the line height.") : null
-  ];
-  const colorBody = [
-    check("gradientEnabled", "Gradient", "Paint the cursor with a colour ramp instead of one flat colour."),
-    ...s.gradientEnabled ? [
-      num("gradientCount", "Number of stops", { min: 2, max: 4, step: 1 }),
-      note("Set gradient stops by hand below."),
-      ...gradientColors(s, hex)
-    ] : [
-      hex("colorDark", "Dark theme"),
-      hex("colorLight", "Light theme")
-    ]
-  ];
-  const blinkBody = [
-    check("blinkingEnabled", "Blinking"),
-    ...s.blinkingEnabled ? [sub([
-      range("blinkSpeed", "Speed", { min: 0.1, max: 5, step: 0.1, format: fmtMul }),
-      range("blinkOnOffBalance", "Balance", { min: 0.1, max: 0.9, step: 0.01, format: (v) => pct(v) + " lit" }),
-      num("blinkDelayMs", "Delay after typing", { min: 0, max: 5e3, step: 50, unit: "ms" }),
-      note("How long the cursor stays fully lit after any move or keystroke before blinking resumes."),
-      check("blinkBreathing", "Breathing", "Shrink and swell instead of fading out, so the cursor never disappears."),
-      s.blinkBreathing ? sub([range("blinkBreathDepth", "Breath depth", { min: 0.05, max: 0.5, step: 0.01, format: pct })]) : null
-    ])] : [],
-    check("hideNativeCaret", "Hide Roam's native caret", "Turn this off to see both at once — useful when diagnosing alignment."),
-    check("hideOnWindowBlur", "Hide when the window loses focus", "What every other writing app does.")
-  ];
-  const smoothBody = [
-    check("smoothEnabled", "Smooth movement", "The cursor glides between positions instead of jumping."),
-    ...s.smoothEnabled ? [sub([
-      range("smoothness", "Glide", { min: 0.05, max: 0.3, step: 0.01, format: pct }),
-      range("catchUpSpeed", "Catch-up speed", { min: 0.3, max: 0.8, step: 0.01, format: pct }),
-      check("smoothAdaptive", "Speed up when typing fast"),
-      s.smoothAdaptive ? sub([range("maxCatchUpSpeed", "Max catch-up", { min: 0.5, max: 1, step: 0.01, format: pct })]) : null,
-      check("smoothStopBlinking", "Don't blink while typing")
-    ])] : [],
-    check("snapOnNewline", "Snap across line breaks", "Jump to the new line instead of sweeping diagonally through the text between."),
-    num("moveDelayMs", "Movement delay", { min: 0, max: 400, step: 10, unit: "ms" })
-  ];
-  const smearBody = [
-    check("smear", "Motion smear", "The cursor stretches along its line of travel."),
-    ...s.smear ? [sub([
-      range("smearStiffness", "Stiffness", { min: 0.05, max: 1, step: 0.01, format: pct }),
-      range("smearTrailingStiffness", "Trailing stiffness", { min: 0.05, max: 1, step: 0.01, format: pct }),
-      range("smearDamping", "Damping", { min: 0.1, max: 1, step: 0.01, format: pct }),
-      check("smearTaper", "Tapered trail", "Narrow the trailing end to a point, like a comet tail."),
-      s.smearTaper ? sub([range("smearTaperAmount", "Taper amount", { min: 0, max: 1, step: 0.01, format: pct })]) : null
-    ])] : []
-  ];
-  const effectsBody = [
-    check("popLetters", "Popping letters", "Typed characters fly off the cursor."),
-    s.popLetters ? sub([check("popRainbow", "Rainbow", "Step each letter through the colour wheel.")]) : null,
-    check("flameTrail", "Pixel trail", "A burst of fading pixels every time the cursor moves."),
-    ...s.flameTrail ? [sub([
-      check("backspaceDisintegrate", "Backspace disintegration", "Deleting throws the pixels outward in inverted colours."),
-      check("thunderstrike", "Thunderstrike", "Enter calls down a bolt of pixelated lightning onto the new line."),
-      ...s.thunderstrike ? [sub([
-        num("thunderstrikeSize", "Bolt size", { min: 1, max: 8, step: 1, unit: "px" }),
-        range("thunderstrikeStrength", "Strength", { min: 0.1, max: 1, step: 0.01, format: pct })
-      ])] : []
-    ])] : [],
-    check("stardustEnabled", "Stardust", "A slow stream of drifting, fading motes."),
-    ...s.stardustEnabled ? [sub([
-      check("stardustAlwaysOn", "Always on", "Stream continuously instead of only while idle."),
-      s.stardustAlwaysOn ? null : num("stardustDelayMs", "Idle delay", { min: 0, max: 1e4, step: 100, unit: "ms" }),
-      range("stardustRate", "Density", { min: 0.2, max: 3, step: 0.1, format: fmtMul }),
-      check("stardustOrbit", "Orbit", "Motes circle the cursor like fireflies instead of drifting up."),
-      s.stardustOrbit ? sub([num("stardustOrbitRadius", "Orbit radius", { min: 6, max: 80, step: 1, unit: "px" })]) : null
-    ])] : [],
-    check("speedDemon", "Speed demon", "The cursor heats toward white-hot as you type faster."),
-    ...s.speedDemon ? [sub([
-      range("speedDemonSensitivity", "Sensitivity", { min: 0.5, max: 2, step: 0.1, format: fmtMul }),
-      check("speedDemonSparks", "Fire sparks", "Throw embers off the cursor at high heat."),
-      ...s.speedDemonSparks ? [sub([
-        range("speedDemonSparkQuantity", "Spark quantity", { min: 0, max: 3, step: 0.1, format: fmtMul }),
-        num("speedDemonSparkTrail", "Spark trail", { min: 0, max: 30, step: 1, unit: "px" })
-      ])] : []
-    ])] : [],
-    check("energyEffect", "Energy beam", "A brightness wave travelling along the cursor."),
-    ...s.energyEffect ? [sub([
-      range("energySpeed", "Beam speed", { min: 0.2, max: 3, step: 0.1, format: fmtMul }),
-      s.gradientEnabled ? check("energyAurora", "Aurora", "Warp and cross-mix the gradient instead of scrolling it rigidly.") : note("Turn Gradient on for the Aurora variant.")
-    ])] : [],
-    check("crtEffect", "CRT effect", "A phosphor trail behind the cursor, and the glow halo."),
-    ...s.crtEffect ? [sub([
-      num("trailLength", "Trail length", { min: 1, max: 40, step: 1 }),
-      num("trailFadeMs", "Trail fade", { min: 80, max: 2e3, step: 10, unit: "ms" })
-    ])] : []
-  ];
-  const contextBody = [
-    check("selectionColorEnabled", "Selection colour", "Switch colour while text is selected."),
-    ...s.selectionColorEnabled ? [sub([
-      hex("selectionColorDark", "Dark theme"),
-      hex("selectionColorLight", "Light theme")
-    ])] : [],
-    check("rowTypeTint", "Tint by row type", "Headings, tasks, code and quotes each shift the cursor's hue."),
-    ...s.rowTypeTint ? [sub([
-      range("rowTypeTintAmount", "Shift", { min: 0, max: 180, step: 5, format: (v) => v + "°" }),
-      note("Plain text keeps your colour; every other row type moves away from it.")
-    ])] : []
-  ];
-  const idleBody = [
-    check("idleFadeEnabled", "Fade when idle", "Dim the cursor after you stop typing."),
-    ...s.idleFadeEnabled ? [sub([
-      num("idleFadeDelayMs", "After", { min: 500, max: 3e4, step: 250, unit: "ms" }),
-      range("idleFadeTo", "Fade to", { min: 0, max: 0.9, step: 0.01, format: pct })
-    ])] : [],
-    check("ghostEnabled", "Ghost cursor", "A second, fainter cursor trailing behind the real one."),
-    ...s.ghostEnabled ? [sub([
-      range("ghostOpacity", "Ghost opacity", { min: 0.05, max: 0.8, step: 0.01, format: pct }),
-      range("ghostLag", "Catch-up", { min: 0.01, max: 0.3, step: 0.01, format: pct })
-    ])] : []
-  ];
-  const feedbackBody = [
-    check("comboEnabled", "Combo", "Sustained typing streaks escalate the cursor."),
-    ...s.comboEnabled ? [sub([
-      num("comboThreshold", "Full combo at", { min: 5, max: 100, step: 1, unit: " keys" }),
-      check("comboGlow", "Glow with the streak"),
-      check("comboShower", "Throw sparks at high streak"),
-      note("A streak resets after about a second without typing.")
-    ])] : [],
-    check("shakeEnabled", "Shake on delete", "A short kick when you press Backspace or Delete."),
-    ...s.shakeEnabled ? [sub([
-      range("shakeStrength", "Strength", { min: 0.5, max: 12, step: 0.5, format: (v) => v + "px" }),
-      num("shakeDurationMs", "Duration", { min: 60, max: 600, step: 10, unit: "ms" })
-    ])] : [],
-    check("soundEnabled", "Typewriter sound", "A synthesised click on every keystroke."),
-    ...s.soundEnabled ? [sub([
-      range("soundVolume", "Volume", { min: 0.01, max: 1, step: 0.01, format: pct }),
-      range("soundPitch", "Pitch", { min: 0.4, max: 2.5, step: 0.05, format: (v) => v.toFixed(2) + "×" }),
-      range("soundVariation", "Variation", { min: 0, max: 1, step: 0.01, format: pct }),
-      note("Never included when you roll a random look — a surprise noise is not consent.")
-    ])] : []
-  ];
-  const torchBody = [
-    check("torchEffect", "Torch spotlight", "Darken the panel except for a pool of light around the cursor."),
-    ...s.torchEffect ? [sub([
-      select("overlayFollowMode", [
-        { value: "caret", label: "Follow cursor" },
-        { value: "mouse", label: "Follow pointer" },
-        { value: "auto", label: "Auto" }
-      ]),
-      num("overlayRadius", "Light size", { min: 60, max: 900, step: 10, unit: "px" }),
-      range("overlayDarkness", "Darkness", { min: 0, max: 1, step: 0.01, format: pct }),
-      range("overlayIntensity", "Warmth", { min: 0, max: 1, step: 0.01, format: pct }),
-      hex("overlayColor", "Light colour"),
-      range("overlaySpeed", "Follow speed", { min: 0.02, max: 1, step: 0.01, format: pct }),
-      check("overlayBlinkSync", "Blink sync", "The light breathes with the cursor's blink."),
-      s.overlayBlinkSync ? sub([range("overlayBlinkDepth", "Blink depth", { min: 0.05, max: 0.6, step: 0.01, format: pct })]) : null
-    ])] : []
-  ];
-  const resetBody = [
-    row(button("Random look", () => ctl.randomize()), button("Reset to defaults", () => ctl.resetLook()))
-  ];
-  const built = [
-    group("Preview", [h("div", { class: "cs-studio-preview" }, demo, note("Nothing typed here is saved."))]),
-    group("Caret", caretBody),
-    group("Colour", colorBody),
-    group("Blinking", blinkBody),
-    group("Smooth movement", smoothBody),
-    group("Motion smear", smearBody),
-    group("After effects", effectsBody),
-    group("Context", contextBody),
-    group("Idle & ghost", idleBody),
-    group("Feedback", feedbackBody),
-    group("Torch", torchBody),
-    group("Reset", resetBody)
-  ];
-  if (typeof root.replaceChildren === "function") root.replaceChildren(...built);
-  else {
-    while (root.firstChild) root.removeChild(root.firstChild);
-    for (const child of built) root.appendChild(child);
-  }
-  if (prevFocused) {
-    try {
-      demo.focus({ preventScroll: true });
-      demo.setSelectionRange(prevStart, prevEnd);
-    } catch {
-    }
-  }
-}
-
-// src/settings.js
-function hexToRgba(hex, alpha) {
-  let h2 = (hex || "#39ff14").replace("#", "");
-  if (h2.length === 3) h2 = h2.split("").map((c) => c + c).join("");
-  const int = Number.parseInt(h2, 16) || 0;
-  return `rgba(${int >> 16 & 255}, ${int >> 8 & 255}, ${int & 255}, ${alpha})`;
-}
-var OPTIONS_KEY = "options";
-var STYLE_NAME_ID = "cs-style-name";
-var SAVED_STYLES_ID = "cs-saved-styles";
-var SAVED_STYLES_PROMPT = "Pick a style";
-var MIRROR = Object.freeze({
-  "cs-enabled": "enabled",
-  "cs-preset": "activePreset",
-  [SAVED_STYLES_ID]: "activePreset",
-  "cs-shape": "cursorStyle",
-  "cs-color-light": "colorLight",
-  "cs-color-dark": "colorDark",
-  "cs-width": "caretWidthPx",
-  "cs-glow": "glow",
-  "cs-blink": "blinkingEnabled",
-  "cs-show-char": "showChar",
-  "cs-hide-native": "hideNativeCaret",
-  "cs-hide-blur": "hideOnWindowBlur"
-});
-function loadOptions(extensionAPI) {
-  const raw = extensionAPI.settings.get(OPTIONS_KEY);
-  return raw == null ? null : raw;
-}
-async function persistOptions(extensionAPI, value) {
-  await extensionAPI.settings.set(OPTIONS_KEY, value);
-}
-function projectToDepot(settings) {
-  const out = {};
-  for (const [depotId, blobKey] of Object.entries(MIRROR)) {
-    const value = settings[blobKey];
-    if (depotId === "cs-preset") {
-      out[depotId] = settings.activePreset || "Custom";
-    } else if (depotId === SAVED_STYLES_ID) {
-      const name = settings.activePreset;
-      const saved = !!name && !!settings.presets && Object.prototype.hasOwnProperty.call(settings.presets, name);
-      out[depotId] = saved ? name : SAVED_STYLES_PROMPT;
-    } else if (depotId === "cs-width") {
-      out[depotId] = String(value);
-    } else if (depotId === "cs-color-light" || depotId === "cs-color-dark") {
-      out[depotId] = value;
-    } else {
-      out[depotId] = value;
-    }
-  }
-  return out;
-}
-async function mirrorToDepot(extensionAPI, settings, keys) {
-  const projected = projectToDepot(settings);
-  const ids = keys ?? Object.keys(MIRROR);
-  let writes = 0;
-  for (const id of ids) {
-    if (!(id in MIRROR)) continue;
-    const value = projected[id];
-    if (extensionAPI.settings.get(id) !== value) {
-      await extensionAPI.settings.set(id, value);
-      writes += 1;
-    }
-  }
-  return writes;
-}
-function createPreviewComponent(React = globalThis.window?.React) {
-  if (typeof React?.createElement !== "function") return null;
-  const h2 = React.createElement;
-  return function RoamCaretPreview() {
-    let unshield = null;
-    const ref = (el) => {
-      unshield?.();
-      unshield = el ? shieldPreviewField(el) : null;
-    };
-    return h2(
-      "div",
-      { className: "cs-demo-wrap" },
-      h2("textarea", {
-        ref,
-        className: "cs-demo",
-        rows: 4,
-        spellCheck: false,
-        autoCorrect: "off",
-        autoCapitalize: "off",
-        placeholder: "Type here"
-      })
-    );
-  };
-}
-function createSaveStyleComponent(React = globalThis.window?.React, { name = "", placeholder = "", onName, onSave } = {}) {
-  if (typeof React?.createElement !== "function") return null;
-  const h2 = React.createElement;
-  return function RoamCaretSaveStyle() {
-    let field = null;
-    return h2(
-      "div",
-      { className: "cs-save-style" },
-      h2("input", {
-        ref: (el) => {
-          field = el;
-        },
-        className: "bp3-input cs-save-name",
-        type: "text",
-        defaultValue: name,
-        placeholder,
-        spellCheck: false,
-        "aria-label": "Style name",
-        onChange: (event) => onName?.(event.target?.value ?? "")
-      }),
-      h2("button", {
-        type: "button",
-        className: "bp3-button",
-        onClick: () => onSave?.(field ? field.value : name)
-      }, "Save")
-    );
-  };
-}
-function buildDepotPanel({
-  settings = {},
-  builtinNames,
-  userNames,
-  styleName = "",
-  handlers = {},
-  React = globalThis.window?.React
-} = {}) {
-  const savedNames = userNames || Object.keys(settings.presets || {});
-  const presetItems = [
-    "Custom",
-    ...builtinNames || Object.keys(BUILTIN_PRESETS),
-    ...savedNames
-  ];
-  const onChange = handlers.onChange ?? (() => {
-  });
-  const shape = settings.cursorStyle || "Box";
-  const saveStyle = createSaveStyleComponent(React, {
-    name: styleName,
-    placeholder: shape,
-    onName: (value) => onChange(STYLE_NAME_ID, value),
-    onSave: (name) => handlers.onSaveStyle?.(name)
-  });
-  const saveRows = saveStyle ? [{
-    id: "cs-save-style",
-    name: "Save as",
-    description: "Type a name and press Save. It joins Styles and becomes the look. Empty uses the shape.",
-    action: {
-      type: "reactComponent",
-      component: saveStyle
-    }
-  }] : [
-    {
-      id: STYLE_NAME_ID,
-      name: "Style name",
-      description: "Type a name, then press Save. Empty uses the shape.",
-      action: {
-        type: "input",
-        placeholder: shape,
-        onChange: (event) => onChange(STYLE_NAME_ID, event.target?.value ?? event)
-      }
-    },
-    {
-      id: "cs-save-style",
-      name: "Save style",
-      description: "Adds the look to Styles under that name and makes it the look.",
-      action: {
-        type: "button",
-        content: "Save",
-        onClick: handlers.onSaveStyle
-      }
-    }
-  ];
-  const rows = [
-    {
-      id: "cs-enabled",
-      name: "Enabled",
-      action: {
-        type: "switch",
-        onChange: (event) => onChange("cs-enabled", event.target.checked)
-      }
-    },
-    {
-      id: "cs-preset",
-      name: "Look",
-      action: {
-        type: "select",
-        items: presetItems,
-        onChange: (event) => onChange("cs-preset", event.target?.value ?? event)
-      }
-    },
-    {
-      id: SAVED_STYLES_ID,
-      name: "Styles",
-      description: savedNames.length ? "Your saved and imported styles. Pick one to use it." : "Save or import a style to list it here.",
-      action: {
-        type: "select",
-        items: [SAVED_STYLES_PROMPT, ...savedNames],
-        onChange: (event) => onChange(SAVED_STYLES_ID, event.target?.value ?? event)
-      }
-    },
-    ...saveRows,
-    {
-      id: "cs-shape",
-      name: "Shape",
-      action: {
-        type: "select",
-        items: ["Beam", "Line", "Box", "Underline"],
-        onChange: (event) => onChange("cs-shape", event.target?.value ?? event)
-      }
-    },
-    {
-      id: "cs-color-light",
-      name: "Color (light)",
-      action: {
-        type: "input",
-        placeholder: "#00695e",
-        onChange: (event) => onChange("cs-color-light", event.target?.value ?? event)
-      }
-    },
-    {
-      id: "cs-color-dark",
-      name: "Color (dark)",
-      action: {
-        type: "input",
-        placeholder: "#48d0c0",
-        onChange: (event) => onChange("cs-color-dark", event.target?.value ?? event)
-      }
-    },
-    {
-      id: "cs-width",
-      name: "Width (px)",
-      description: "Line and Beam. A Line with Glow and Show letter off uses the browser's own 1px caret.",
-      action: {
-        type: "input",
-        placeholder: "3",
-        onChange: (event) => onChange("cs-width", event.target?.value ?? event)
-      }
-    },
-    {
-      id: "cs-glow",
-      name: "Glow",
-      description: "Soft halo around the caret.",
-      action: {
-        type: "switch",
-        onChange: (event) => onChange("cs-glow", event.target.checked)
-      }
-    },
-    {
-      id: "cs-blink",
-      name: "Blink",
-      action: {
-        type: "switch",
-        onChange: (event) => onChange("cs-blink", event.target.checked)
-      }
-    },
-    {
-      id: "cs-show-char",
-      name: "Show letter in Box",
-      action: {
-        type: "switch",
-        onChange: (event) => onChange("cs-show-char", event.target.checked)
-      }
-    },
-    {
-      id: "cs-hide-native",
-      name: "Hide Roam's caret",
-      action: {
-        type: "switch",
-        onChange: (event) => onChange("cs-hide-native", event.target.checked)
-      }
-    },
-    {
-      id: "cs-hide-blur",
-      name: "Hide when window unfocused",
-      action: {
-        type: "switch",
-        onChange: (event) => onChange("cs-hide-blur", event.target.checked)
-      }
-    },
-    {
-      id: "cs-copy-code",
-      name: "Copy share code",
-      action: {
-        type: "button",
-        content: "Copy",
-        onClick: handlers.onCopyCode
-      }
-    },
-    {
-      id: "cs-import-code",
-      name: "Share code to import",
-      action: {
-        type: "input",
-        onChange: (event) => onChange("cs-import-code", event.target?.value ?? event)
-      }
-    },
-    {
-      id: "cs-import",
-      name: "Import share code",
-      action: {
-        type: "button",
-        content: "Import",
-        onClick: handlers.onImport
-      }
-    },
-    {
-      id: "cs-studio",
-      name: "Open Studio",
-      description: "Every effect, live preview.",
-      action: {
-        type: "button",
-        content: "Open",
-        onClick: handlers.onStudio
-      }
-    }
-  ];
-  const preview = createPreviewComponent(React);
-  if (preview) {
-    rows.push({
-      id: "cs-preview",
-      name: "Preview",
-      action: {
-        type: "reactComponent",
-        component: preview
-      }
-    });
-  }
-  return { tabTitle: "Roam Caret", settings: rows };
-}
-
 // src/extension.js
+init_settings();
 init_caret_measure();
-
-// src/caret-lite.js
-init_caret_measure();
+init_caret_lite();
 init_cursor_smith();
-init_theme();
-function isPasswordField(el) {
-  if (!el) return false;
-  const type = String(el.type || el.getAttribute?.("type") || "").toLowerCase();
-  return type === "password";
-}
-var COMMAND_PALETTE_CLASS = "rm-command-palette";
-var COMMAND_PALETTE_SELECTOR = `.${COMMAND_PALETTE_CLASS}`;
-var PALETTE_PORTAL_CLASS = "rm-modal-portal--command-palette";
-var IN_PALETTE_SELECTOR = `${COMMAND_PALETTE_SELECTOR}, .${PALETTE_PORTAL_CLASS}`;
-var CARET_BOX_MARGIN_PX = 8;
-var SETTLE_STABLE_FRAMES = 4;
-var SETTLE_MAX_MS = 1e3;
-var MOVING_KEYS = /* @__PURE__ */ new Set(["Alt", "Control", "Meta", "Enter", "Escape"]);
-var BASE_Z_INDEX = 40;
-var CAMERA_EVENT = "plexus-diagram:camera";
-var DEMO_CLASS = "cs-lite-demo";
-var SELECTION_CLASS = "cs-sel";
-var SELECTION_BG = "--cs-selection";
-var SELECTION_TEXT = "--cs-selection-text";
-var STUDIO_SELECTOR = ".cs-studio";
-var STUDIO_OPEN_CLASS = "cs-studio-open";
-var PANEL_SELECTOR = `${STUDIO_SELECTOR}, .rm-settings, .rm-modal-dialog--settings`;
-var MODAL_OPEN_CLASS = "bp3-overlay-open";
-var IN_MODAL_SELECTOR = `.bp3-overlay-content, .bp3-dialog, ${IN_PALETTE_SELECTOR}`;
-function isDemo(el) {
-  return String(el?.className || "").split(/\s+/).includes("cs-demo");
-}
-function isCaretHost(el) {
-  if (!isTextTarget(el) || isPasswordField(el)) return false;
-  if (isSkippedHost(el)) return false;
-  if (typeof el.closest === "function" && el.closest(PANEL_SELECTOR) && !isDemo(el)) return false;
-  return true;
-}
-function coveredByPanel(el, doc) {
-  const classes = doc?.body?.classList;
-  if (!classes) return false;
-  if (classes.contains(STUDIO_OPEN_CLASS)) return !el.closest?.(STUDIO_SELECTOR);
-  if (classes.contains(MODAL_OPEN_CLASS)) return !el.closest?.(IN_MODAL_SELECTOR);
-  return false;
-}
-function stackingZIndex(el, doc, win) {
-  if (typeof win?.getComputedStyle !== "function") return 0;
-  let top = 0;
-  try {
-    let node = el;
-    let guard = 0;
-    while (node && node !== doc?.body && node !== doc?.documentElement && guard++ < 256) {
-      const st = win.getComputedStyle(node);
-      if (st.position && st.position !== "static") {
-        const z = Number.parseInt(st.zIndex, 10);
-        if (z > top) top = z;
-      }
-      node = node.parentElement;
-    }
-  } catch {
-    return 0;
-  }
-  return top;
-}
-function isPlainLine(settings) {
-  return !!settings && settings.cursorStyle === "Line" && !settings.glow && !settings.showChar && !settings.gradientEnabled && !needsCanvas(settings);
-}
-function axisScale(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : 1;
-}
-function opacityOf(settings) {
-  const value = Number(settings?.cursorOpacity);
-  return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
-}
-function containsPalette(node) {
-  if (!node || node.nodeType !== 1) return false;
-  const classes = node.classList;
-  if (classes?.contains(COMMAND_PALETTE_CLASS) || classes?.contains(PALETTE_PORTAL_CLASS)) return true;
-  return !!(node.firstElementChild && node.querySelector?.(COMMAND_PALETTE_SELECTOR));
-}
-function caretOutsideTextarea(rect, strict) {
-  const box = rect.box;
-  if (!box) return false;
-  const right = box.right ?? box.left + box.width;
-  const bottom = box.bottom ?? box.top + box.height;
-  const margin = strict ? 0 : CARET_BOX_MARGIN_PX;
-  const low = strict ? rect.y + (rect.height || 0) : rect.y;
-  return rect.x < box.left - margin || rect.x > right + margin || rect.y < box.top - margin || low > bottom + margin;
-}
-function resolveClipChain(el, doc, win) {
-  const chain = [];
-  if (typeof win?.getComputedStyle !== "function") return chain;
-  try {
-    let curPos = win.getComputedStyle(el).position;
-    if (curPos === "fixed") return chain;
-    let node = el.parentElement;
-    let guard = 0;
-    while (node && node !== doc?.body && node !== doc?.documentElement && guard++ < 24) {
-      const st = win.getComputedStyle(node);
-      const positioned = st.position !== "static";
-      const clips = st.overflowX !== "visible" || st.overflowY !== "visible";
-      if (clips && (curPos !== "absolute" || positioned)) chain.push(node);
-      if (positioned) {
-        if (st.position === "fixed") break;
-        curPos = st.position;
-      }
-      node = node.parentElement;
-    }
-  } catch {
-    return [];
-  }
-  return chain;
-}
-function parseRgb(value) {
-  const text = String(value || "").trim();
-  const hex = /^#([0-9a-f]{6})$/i.exec(text);
-  if (hex) {
-    const int = Number.parseInt(hex[1], 16);
-    return [int >> 16 & 255, int >> 8 & 255, int & 255];
-  }
-  const nums = text.match(/[\d.]+/g);
-  if (!/^rgba?\(/i.test(text) || !nums || nums.length < 3) return null;
-  return nums.slice(0, 3).map(Number);
-}
-function luminance([r, g, b]) {
-  const lin = (c) => {
-    const v = c / 255;
-    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
-}
-function contrast(a, b) {
-  const la = luminance(a);
-  const lb = luminance(b);
-  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
-}
-function glyphColorOn(boxColor, textColor) {
-  const box = parseRgb(boxColor);
-  const text = parseRgb(textColor);
-  if (!box) return textColor || "";
-  if (!text) return luminance(box) > 0.179 ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)";
-  const inverted = text.map((c) => 255 - c);
-  const pick = contrast(text, box) >= contrast(inverted, box) ? text : inverted;
-  return `rgb(${pick.map((c) => Math.round(c)).join(", ")})`;
-}
-function hasRangeSelection(el) {
-  if (el?.selectionStart == null || el?.selectionEnd == null) return false;
-  return el.selectionStart !== el.selectionEnd;
-}
-function observerClass(win) {
-  const MO = win?.MutationObserver || globalThis.MutationObserver;
-  return typeof MO === "function" ? MO : null;
-}
-function resizeObserverClass(win) {
-  const RO = win?.ResizeObserver || globalThis.ResizeObserver;
-  return typeof RO === "function" ? RO : null;
-}
-function flowRootOf(el, doc, win) {
-  if (typeof win?.getComputedStyle !== "function") return null;
-  try {
-    let child = el;
-    let node = el?.parentElement;
-    let guard = 0;
-    while (node && node !== doc?.body && node !== doc?.documentElement && guard++ < 256) {
-      const oy = win.getComputedStyle(node).overflowY;
-      if (oy === "auto" || oy === "scroll") return child === el ? null : child;
-      child = node;
-      node = node.parentElement;
-    }
-  } catch {
-  }
-  return null;
-}
-function sameSize(a, b) {
-  return Math.abs(a - b) < 0.5;
-}
-function createSelectionPainter() {
-  let host = null;
-  let key = "";
-  const clear = () => {
-    const el = host;
-    if (!el) return;
-    host = null;
-    key = "";
-    try {
-      el.classList?.remove(SELECTION_CLASS);
-      el.style.removeProperty(SELECTION_BG);
-      el.style.removeProperty(SELECTION_TEXT);
-    } catch {
-    }
-  };
-  const paint = (el, color, textColor = "") => {
-    if (!el || !color) {
-      clear();
-      return;
-    }
-    const next = `${color}|${textColor}`;
-    if (el === host && next === key) return;
-    if (host && host !== el) clear();
-    try {
-      el.style.setProperty(SELECTION_BG, color);
-      el.style.setProperty(SELECTION_TEXT, glyphColorOn(color, textColor));
-      el.classList?.add(SELECTION_CLASS);
-      host = el;
-      key = next;
-    } catch {
-    }
-  };
-  return {
-    paint,
-    clear,
-    get host() {
-      return host;
-    }
-  };
-}
-function installNativeCaret({ doc, win, getSettings } = {}) {
-  const documentRef = doc || globalThis.document;
-  const windowRef = win || documentRef?.defaultView || globalThis;
-  const painted = /* @__PURE__ */ new Set();
-  const selection = createSelectionPainter();
-  let disposed = false;
-  const colorFor = () => {
-    const settings = typeof getSettings === "function" && getSettings() || {};
-    const hex = isRoamDark(documentRef) ? settings.colorDark : settings.colorLight;
-    if (!hex) return "";
-    const opacity = opacityOf(settings);
-    return opacity < 1 ? hexToRgba(hex, opacity) : hex;
-  };
-  const clear = (el) => {
-    painted.delete(el);
-    if (el === selection.host) selection.clear();
-    try {
-      el.style.removeProperty("caret-color");
-    } catch {
-    }
-  };
-  const paint = (el) => {
-    const color = colorFor();
-    if (!color) {
-      clear(el);
-      return;
-    }
-    try {
-      el.style.setProperty("caret-color", color, "important");
-      painted.add(el);
-    } catch {
-    }
-    selection.paint(el, color);
-  };
-  const refresh = () => {
-    if (disposed) return;
-    const target = documentRef.activeElement;
-    for (const el of [...painted]) if (el !== target) clear(el);
-    if (target && isCaretHost(target)) paint(target);
-  };
-  const onFocusIn = (event) => {
-    const target = event?.target;
-    if (target && isCaretHost(target)) paint(target);
-  };
-  const onFocusOut = (event) => {
-    const target = event?.target;
-    if (target && painted.has(target)) clear(target);
-  };
-  documentRef.addEventListener("focusin", onFocusIn, false);
-  documentRef.addEventListener("focusout", onFocusOut, false);
-  let themeObserver = null;
-  const MO = observerClass(windowRef);
-  if (MO) {
-    themeObserver = new MO(() => refresh());
-    for (const node of [documentRef.documentElement, documentRef.body]) {
-      if (node) themeObserver.observe(node, { attributes: true, attributeFilter: ["class"] });
-    }
-  }
-  refresh();
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    documentRef.removeEventListener("focusin", onFocusIn, false);
-    documentRef.removeEventListener("focusout", onFocusOut, false);
-    try {
-      themeObserver?.disconnect();
-    } catch {
-    }
-    themeObserver = null;
-    for (const el of [...painted]) clear(el);
-    selection.clear();
-  };
-  return { refresh, dispose };
-}
-function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTiming } = {}) {
-  const documentRef = doc || globalThis.document;
-  const windowRef = win || documentRef?.defaultView || globalThis;
-  let settings = typeof getSettings === "function" ? getSettings() || {} : {};
-  let active = null;
-  let disposed = false;
-  let lastEl = null;
-  let lastSig = "";
-  let frame = 0;
-  let framePing = false;
-  let dirty = false;
-  const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
-  let paletteOpen = readPaletteOpen();
-  const perf = windowRef?.performance || globalThis.performance;
-  const now = typeof perf?.now === "function" ? () => perf.now() : null;
-  const overlay = documentRef.createElement("div");
-  overlay.className = "cs-lite-caret";
-  const style = overlay.style;
-  style.pointerEvents = "none";
-  style.position = "fixed";
-  style.top = "0";
-  style.left = "0";
-  style.zIndex = String(BASE_Z_INDEX);
-  style.willChange = "transform";
-  style.transformOrigin = "0 0";
-  style.display = "none";
-  const glyph = documentRef.createElement("span");
-  glyph.className = "cs-lite-glyph";
-  glyph.style.display = "none";
-  glyph.style.textAlign = "center";
-  glyph.style.whiteSpace = "pre";
-  overlay.appendChild(glyph);
-  const parent = documentRef.body || documentRef.documentElement;
-  if (lifecycle?.node) lifecycle.node(overlay, parent);
-  else parent.append(overlay);
-  const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
-  let reducedMotion = !!motionQuery?.matches;
-  const computeSig = (el) => {
-    if (!el) return "";
-    return [el.value?.length, el.selectionStart, el.selectionEnd].join("\0");
-  };
-  const rememberTarget = (el) => {
-    lastEl = el;
-    lastSig = computeSig(el);
-  };
-  const readSettings = () => {
-    if (typeof getSettings === "function") settings = getSettings() || {};
-    return settings;
-  };
-  const styleCache = {
-    display: "none",
-    transform: "",
-    width: "",
-    height: "",
-    background: "",
-    border: "",
-    borderRadius: "",
-    boxShadow: "",
-    opacity: "",
-    zIndex: String(BASE_Z_INDEX)
-  };
-  const writeStyle = (prop, value) => {
-    if (styleCache[prop] === value) return;
-    styleCache[prop] = value;
-    style[prop] = value;
-  };
-  const glyphCache = {
-    display: "none",
-    color: "",
-    fontFamily: "",
-    fontSize: "",
-    fontWeight: "",
-    fontStyle: "",
-    lineHeight: ""
-  };
-  const writeGlyph = (prop, value) => {
-    if (glyphCache[prop] === value) return;
-    glyphCache[prop] = value;
-    glyph.style[prop] = value;
-  };
-  let glyphText = "";
-  let glyphColorKey = "";
-  let glyphColor = "";
-  let nativeHiddenEl = null;
-  let nativePrev = null;
-  const restoreNativeCaret = () => {
-    const el = nativeHiddenEl;
-    if (!el) return;
-    const prev = nativePrev;
-    nativeHiddenEl = null;
-    nativePrev = null;
-    try {
-      if (prev) el.style.setProperty("caret-color", prev.value, prev.priority);
-      else el.style.removeProperty("caret-color");
-    } catch {
-    }
-  };
-  const hideNativeCaret = (el) => {
-    const want = settings.hideNativeCaret !== false;
-    if (want && el === nativeHiddenEl) return;
-    restoreNativeCaret();
-    if (!want) return;
-    try {
-      const st = el.style;
-      const value = st.getPropertyValue("caret-color");
-      nativePrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
-      st.setProperty("caret-color", "transparent", "important");
-      nativeHiddenEl = el;
-    } catch {
-      nativePrev = null;
-    }
-  };
-  const selection = createSelectionPainter();
-  const hide = () => {
-    writeStyle("display", "none");
-    stopBlink();
-    restoreNativeCaret();
-  };
-  const caretColor = () => isRoamDark(documentRef) ? settings.colorDark || "" : settings.colorLight || "";
-  const selectionColor = (color) => {
-    const opacity = opacityOf(settings);
-    return color && opacity < 1 ? hexToRgba(color, opacity) : color;
-  };
-  let paletteFor = null;
-  let layerInPalette = false;
-  const resolvePalette = (el) => {
-    if (el === paletteFor) return;
-    paletteFor = el;
-    layerInPalette = !!el.closest?.(IN_PALETTE_SELECTOR);
-  };
-  let layerFor = null;
-  let layerZ = String(BASE_Z_INDEX);
-  const resolveLayer = (el) => {
-    if (el === layerFor) return;
-    layerFor = el;
-    const top = stackingZIndex(el, documentRef, windowRef);
-    let z = top >= BASE_Z_INDEX ? top + 1 : BASE_Z_INDEX;
-    if (isDemo(el)) z = Math.max(z, DEMO_Z_INDEX);
-    layerZ = String(z);
-  };
-  let demoLayer = false;
-  const setLayer = (el) => {
-    const demo = isDemo(el);
-    if (demo !== demoLayer) {
-      demoLayer = demo;
-      overlay.classList.toggle(DEMO_CLASS, demo);
-    }
-    writeStyle("zIndex", layerZ);
-  };
-  const canAnimate = typeof overlay.animate === "function";
-  let blinkAnim = null;
-  let blinkOn = false;
-  let blinkKey = "";
-  let blinkSettings = null;
-  const stopBlink = () => {
-    if (!blinkOn) return;
-    blinkOn = false;
-    try {
-      blinkAnim?.cancel();
-    } catch {
-    }
-  };
-  const syncBlink = (ping) => {
-    if (!canAnimate || !settings.blinkingEnabled || reducedMotion) {
-      stopBlink();
-      return;
-    }
-    if (settings !== blinkSettings || !blinkAnim) {
-      blinkSettings = settings;
-      const speed = Math.max(0.1, Number(settings.blinkSpeed) || 1.2);
-      const duration = Math.round(2500 / speed);
-      const lit = Math.min(0.9, Math.max(0.1, Number(settings.blinkOnOffBalance) || 0.5));
-      const delay = Math.max(0, Number(settings.blinkDelayMs) || 0);
-      const opacity = opacityOf(settings);
-      const key = `${duration}|${lit}|${delay}|${opacity}`;
-      if (key !== blinkKey || !blinkAnim) {
-        try {
-          blinkAnim?.cancel();
-        } catch {
-        }
-        blinkKey = key;
-        blinkAnim = overlay.animate(
-          [
-            { opacity },
-            { opacity, offset: lit },
-            { opacity: 0, offset: lit },
-            { opacity: 0 }
-          ],
-          { duration, delay, iterations: Infinity }
-        );
-        blinkOn = true;
-        return;
-      }
-    }
-    if (!blinkOn) {
-      blinkOn = true;
-      blinkAnim.play();
-      return;
-    }
-    if (ping) blinkAnim.currentTime = 0;
-  };
-  const restartBlink = () => {
-    if (blinkOn && blinkAnim) blinkAnim.currentTime = 0;
-  };
-  let clipFor = null;
-  let clipChain = [];
-  const outsideClip = (el, rect) => {
-    if (el !== clipFor) {
-      clipFor = el;
-      clipChain = resolveClipChain(el, documentRef, windowRef);
-    }
-    for (const node of clipChain) {
-      if (node.isConnected === false) {
-        clipFor = null;
-        return false;
-      }
-      const b = node.getBoundingClientRect();
-      if (rect.x < b.left - 1 || rect.x > b.right + 1 || rect.y < b.top - 1 || rect.y + rect.height > b.bottom + 1) {
-        return true;
-      }
-    }
-    return false;
-  };
-  const paintGlyph = (rect, cursorStyle, color, height) => {
-    const show = cursorStyle === "Box" && !settings.boxHollow && !!settings.showChar && !!rect.glyph;
-    if (!show) {
-      writeGlyph("display", "none");
-      if (glyphText) {
-        glyphText = "";
-        glyph.textContent = "";
-      }
-      return;
-    }
-    if (rect.glyph !== glyphText) {
-      glyphText = rect.glyph;
-      glyph.textContent = rect.glyph;
-    }
-    const colorKey = `${color}|${rect.color || ""}`;
-    if (colorKey !== glyphColorKey) {
-      glyphColorKey = colorKey;
-      glyphColor = glyphColorOn(color, rect.color);
-    }
-    writeGlyph("display", "block");
-    writeGlyph("color", glyphColor);
-    writeGlyph("fontFamily", rect.fontFamily || "");
-    writeGlyph("fontSize", scaleCssLength(rect.fontSize, axisScale(rect.scaleY)));
-    writeGlyph("fontWeight", rect.fontWeight || "");
-    writeGlyph("fontStyle", rect.fontStyle || "");
-    writeGlyph(
-      "lineHeight",
-      rect.lineHeight && rect.lineHeight !== "normal" ? scaleCssLength(rect.lineHeight, axisScale(rect.scaleY)) : `${height}px`
-    );
-  };
-  const scaleCssLength = (value, scale) => {
-    const text = value == null ? "" : String(value);
-    if (!(scale > 0) || scale === 1 || !text.endsWith("px")) return text;
-    const n = Number.parseFloat(text);
-    return Number.isFinite(n) ? `${n * scale}px` : text;
-  };
-  let glowColor = "";
-  let glowShadow = "";
-  const glowFor = (color) => {
-    if (color !== glowColor) {
-      glowColor = color;
-      glowShadow = `0 0 0 1px ${hexToRgba(color, 0.18)}, 0 0 8px ${hexToRgba(color, 0.3)}`;
-    }
-    return glowShadow;
-  };
-  const paint = (rect, el, color) => {
-    const box = rect?.box;
-    if (!rect || !rect.visible || box && !(box.width > 0 && box.height > 0) || caretOutsideTextarea(rect, isDemo(el)) || outsideClip(el, rect)) {
-      hide();
-      return false;
-    }
-    resolveLayer(el);
-    const cursorStyle = settings.cursorStyle || "Box";
-    let x = rect.x;
-    let y = rect.y;
-    let width = rect.width;
-    let height = rect.height;
-    const dpr = windowRef.devicePixelRatio;
-    const stroke = (cssPx) => scaledCaretWidth(cssPx, axisScale(rect.scaleX), dpr);
-    if (cursorStyle === "Line") {
-      width = stroke(settings.caretWidthPx ?? 2);
-      height = rect.height;
-      writeStyle("borderRadius", "");
-      writeStyle("border", "");
-      writeStyle("background", color);
-    } else if (cursorStyle === "Underline") {
-      const bar = stroke(settings.underlineWidthPx || 2);
-      width = rect.width;
-      height = bar;
-      y = rect.y + rect.height - bar;
-      writeStyle("borderRadius", "");
-      writeStyle("border", "");
-      writeStyle("background", color);
-    } else if (cursorStyle === "Beam") {
-      width = stroke(settings.caretWidthPx ?? 3);
-      height = Math.max(deviceMinPx(dpr), rect.height * 0.82);
-      y = rect.y + (rect.height - height) / 2;
-      x = rect.x - width / 2;
-      writeStyle("borderRadius", "3px");
-      writeStyle("border", "");
-      writeStyle("background", color);
-    } else {
-      writeStyle("borderRadius", "1px");
-      if (settings.boxHollow) {
-        writeStyle("background", "transparent");
-        writeStyle("border", `${stroke(settings.boxHollowWidth || 2)}px solid ${color}`);
-      } else {
-        writeStyle("border", "");
-        writeStyle("background", color);
-      }
-    }
-    const opacity = opacityOf(settings);
-    writeStyle("display", "");
-    writeStyle("transform", `translate(${x}px, ${y}px)`);
-    writeStyle("width", `${width}px`);
-    writeStyle("height", `${height}px`);
-    writeStyle("opacity", opacity < 1 ? String(opacity) : "");
-    writeStyle("boxShadow", settings.glow ? glowFor(color) : "");
-    setLayer(el);
-    paintGlyph(rect, cursorStyle, color, height);
-    return true;
-  };
-  let composing = false;
-  let composeEl = null;
-  let composePrev = null;
-  const restoreComposeCaret = () => {
-    const el = composeEl;
-    if (!el) return;
-    const prev = composePrev;
-    composeEl = null;
-    composePrev = null;
-    try {
-      if (prev) el.style.setProperty("caret-color", prev.value, prev.priority);
-      else el.style.removeProperty("caret-color");
-    } catch {
-    }
-  };
-  const showComposeCaret = (el) => {
-    const color = caretColor();
-    if (!color || el === composeEl) return;
-    restoreComposeCaret();
-    try {
-      const st = el.style;
-      const value = st.getPropertyValue("caret-color");
-      composePrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
-      st.setProperty("caret-color", selectionColor(color), "important");
-      composeEl = el;
-    } catch {
-      composePrev = null;
-    }
-  };
-  let followed = null;
-  let followedBox = null;
-  let followedFlow = null;
-  let resizeObserver = null;
-  const follow = (el) => {
-    if (el === followed) return;
-    const flow = el && resizeObserver ? flowRootOf(el, documentRef, windowRef) : null;
-    try {
-      if (followed) resizeObserver?.unobserve(followed);
-      if (followedFlow && followedFlow !== flow) resizeObserver?.unobserve(followedFlow);
-      if (el) resizeObserver?.observe(el, { box: "border-box" });
-      if (flow && flow !== followedFlow) resizeObserver?.observe(flow, { box: "border-box" });
-    } catch {
-    }
-    followed = el;
-    followedFlow = flow;
-    followedBox = null;
-  };
-  const release = () => {
-    active = null;
-    lastEl = null;
-    lastSig = "";
-    focusPulse = false;
-    follow(null);
-    stopSettle();
-    hide();
-    restoreComposeCaret();
-    selection.clear();
-  };
-  const measureAndApply = (el, ping) => {
-    if (disposed) return;
-    const t0 = recordTiming && now ? now() : null;
-    readSettings();
-    if (active && active.isConnected === false) release();
-    const target = el || documentRef.activeElement;
-    if (!target || target.isConnected === false || !isCaretHost(target)) {
-      follow(null);
-      stopSettle();
-      hide();
-      selection.clear();
-      rememberTarget(target);
-      return;
-    }
-    if (coveredByPanel(target, documentRef)) {
-      follow(null);
-      stopSettle();
-      hide();
-      rememberTarget(target);
-      return;
-    }
-    const color = caretColor();
-    if (hasRangeSelection(target)) {
-      stopSettle();
-      hide();
-      const last = measurer.latest?.();
-      selection.paint(target, selectionColor(color), last?.el === target ? last.color || "" : "");
-      rememberTarget(target);
-      return;
-    }
-    resolvePalette(target);
-    if (paletteOpen && !layerInPalette) {
-      hide();
-      rememberTarget(target);
-      return;
-    }
-    active = target;
-    follow(target);
-    const rect = measurer.measure(target);
-    followedBox = rect?.box || null;
-    if (paint(rect, target, color)) {
-      syncBlink(ping);
-      pulseCard(target);
-      hideNativeCaret(target);
-    }
-    selection.paint(target, selectionColor(color), rect?.color || "");
-    rememberTarget(target);
-    if (t0 != null) recordTiming(now() - t0);
-  };
-  let focusPulse = false;
-  const pulseCard = (el) => {
-    if (!focusPulse) return;
-    focusPulse = false;
-    if (reducedMotion || !canAnimate || !el?.closest?.(".pxd-root")) return;
-    try {
-      overlay.animate(
-        [{ filter: "brightness(1.8)" }, { filter: "brightness(1)" }],
-        { duration: 420, easing: "ease-out" }
-      );
-    } catch {
-    }
-  };
-  const flush = () => {
-    frame = 0;
-    const ping = framePing;
-    const wasDirty = dirty;
-    framePing = false;
-    dirty = false;
-    if (disposed || composing) return;
-    if (wasDirty) measureAndApply(documentRef.activeElement, ping);
-    else settleCheck();
-    continueSettle();
-  };
-  function requestFrame() {
-    frame = windowRef.requestAnimationFrame(flush);
-  }
-  const schedule = (ping) => {
-    if (disposed) return;
-    if (ping) framePing = true;
-    dirty = true;
-    if (frame) return;
-    if (typeof windowRef.requestAnimationFrame !== "function") {
-      flush();
-      return;
-    }
-    requestFrame();
-  };
-  const cancelFrame = () => {
-    if (!frame) return;
-    try {
-      windowRef.cancelAnimationFrame?.(frame);
-    } catch {
-    }
-    frame = 0;
-    framePing = false;
-    dirty = false;
-  };
-  const onFocusIn = (event) => {
-    const target = event?.target;
-    composing = false;
-    restoreComposeCaret();
-    layerFor = null;
-    paletteFor = null;
-    paletteOpen = readPaletteOpen();
-    if (!target || !isCaretHost(target)) {
-      release();
-      return;
-    }
-    focusPulse = true;
-    schedule(true);
-    settle();
-  };
-  const onFocusOut = (event) => {
-    const target = event?.target;
-    composing = false;
-    restoreComposeCaret();
-    if (target && target === nativeHiddenEl) restoreNativeCaret();
-    const next = event?.relatedTarget || documentRef.activeElement;
-    if (target && target === selection.host && next !== target) selection.clear();
-    if (next && next.isConnected !== false && isCaretHost(next)) return;
-    paletteOpen = readPaletteOpen();
-    release();
-  };
-  const onHostResize = (entries) => {
-    if (disposed || composing || !followed) return;
-    if (followed.isConnected === false) {
-      release();
-      return;
-    }
-    let entry = null;
-    let flowMoved = false;
-    for (const item of entries || []) {
-      if (item?.target === followed) entry = item;
-      else if (item?.target && item.target === followedFlow) flowMoved = true;
-    }
-    if (!entry) {
-      if (!flowMoved || documentRef.activeElement !== followed) return;
-      if (sameBox(followed.getBoundingClientRect(), followedBox)) return;
-      measureAndApply(followed, false);
-      return;
-    }
-    const size = entry.borderBoxSize?.[0] || entry.borderBoxSize;
-    const box = followedBox;
-    const widthSame = !!(size && box) && sameSize(size.inlineSize, box.width);
-    if (widthSame && sameSize(size.blockSize, box.height)) return;
-    if (!widthSame) measurer.invalidate?.();
-    if (documentRef.activeElement !== followed) return;
-    measureAndApply(followed, false);
-  };
-  const clock = () => typeof perf?.now === "function" ? perf.now() : Date.now();
-  let settleUntil = 0;
-  let settleStable = 0;
-  const sameBox = (a, b) => !!(a && b) && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
-  const stopSettle = () => {
-    settleUntil = 0;
-    settleStable = 0;
-  };
-  const settleCheck = () => {
-    if (!followed || documentRef.activeElement !== followed) {
-      stopSettle();
-      return;
-    }
-    if (followed.isConnected === false) {
-      release();
-      return;
-    }
-    if (sameBox(followed.getBoundingClientRect(), followedBox)) {
-      settleStable += 1;
-      return;
-    }
-    settleStable = 0;
-    measureAndApply(followed, false);
-  };
-  const continueSettle = () => {
-    if (!settleUntil || disposed) return;
-    if (!followed || settleStable >= SETTLE_STABLE_FRAMES || clock() > settleUntil) {
-      stopSettle();
-      return;
-    }
-    requestFrame();
-  };
-  const settle = () => {
-    if (disposed || typeof windowRef.requestAnimationFrame !== "function") return;
-    settleUntil = clock() + SETTLE_MAX_MS;
-    settleStable = 0;
-    if (!frame) requestFrame();
-  };
-  const RO = resizeObserverClass(windowRef);
-  if (RO) {
-    try {
-      resizeObserver = new RO(onHostResize);
-    } catch {
-      resizeObserver = null;
-    }
-  }
-  const onInput = () => {
-    if (composing) return;
-    schedule(true);
-  };
-  const onCompositionStart = (event) => {
-    const target = event?.target || documentRef.activeElement;
-    if (!target || !isCaretHost(target) && target !== active) return;
-    composing = true;
-    hide();
-    showComposeCaret(target);
-  };
-  const onCompositionEnd = () => {
-    if (!composing) return;
-    composing = false;
-    restoreComposeCaret();
-    schedule(true);
-  };
-  const onRefreshEvent = (event) => {
-    if (composing) return;
-    if (event?.type === "keyup" && (event.altKey || event.ctrlKey || event.metaKey || MOVING_KEYS.has(event.key))) {
-      settle();
-    }
-    if (frame && dirty) {
-      framePing = true;
-      return;
-    }
-    const target = documentRef.activeElement;
-    if (target === lastEl && computeSig(target) === lastSig) {
-      if (event?.type === "mouseup" && target === active) restartBlink();
-      return;
-    }
-    schedule(true);
-  };
-  const SCROLL_OPTS = { capture: true, passive: true };
-  const PASSIVE_OPTS = { passive: true };
-  const onScrollOrResize = (event) => {
-    if (disposed) return;
-    const target = documentRef.activeElement || active;
-    if (!target || !isCaretHost(target)) return;
-    if (paletteOpen && !(target === paletteFor && layerInPalette)) return;
-    const source = event?.target;
-    if (source && typeof source === "object" && typeof source.nodeType === "number" && source !== documentRef) {
-      const contains = typeof source.contains === "function" ? source.contains(target) : source === target;
-      if (!contains) return;
-    }
-    schedule(false);
-  };
-  const onMotionStart = (event) => {
-    const source = event?.target;
-    if (!followed || !source || typeof source.contains !== "function") return;
-    if (source.contains(followed)) settle();
-  };
-  const onPointerMove = (event) => {
-    if (followed && event?.buttons) settle();
-  };
-  const onPointerUp = () => {
-    if (followed) settle();
-  };
-  const onWindowBlur = () => {
-    readSettings();
-    if (settings.hideOnWindowBlur === false) return;
-    hide();
-  };
-  const onWindowFocus = () => {
-    schedule(true);
-  };
-  const onMotionChange = () => {
-    reducedMotion = !!motionQuery?.matches;
-    syncBlink(true);
-  };
-  const refresh = () => {
-    cancelFrame();
-    measureAndApply(documentRef.activeElement, true);
-  };
-  let portalObserver = null;
-  const MO = observerClass(windowRef);
-  if (MO && documentRef.body) {
-    portalObserver = new MO((records) => {
-      if (disposed) return;
-      let changed = false;
-      for (const record of records) {
-        for (const node of record.removedNodes || []) {
-          if (containsPalette(node)) {
-            paletteOpen = false;
-            changed = true;
-          }
-        }
-        for (const node of record.addedNodes || []) {
-          if (containsPalette(node)) {
-            paletteOpen = true;
-            changed = true;
-          }
-        }
-      }
-      if (active && active.isConnected === false) {
-        release();
-        return;
-      }
-      if (followed) settle();
-      if (!changed) return;
-      const target = documentRef.activeElement;
-      if (!composing && target && isCaretHost(target)) schedule(true);
-      else hide();
-    });
-    portalObserver.observe(documentRef.body, { childList: true });
-  }
-  const docListeners = [
-    ["focusin", onFocusIn, false],
-    ["focusout", onFocusOut, false],
-    ["input", onInput, true],
-    ["compositionstart", onCompositionStart, true],
-    ["compositionend", onCompositionEnd, true],
-    ["selectionchange", onRefreshEvent, false],
-    ["keyup", onRefreshEvent, true],
-    ["mouseup", onRefreshEvent, true],
-    ["transitionrun", onMotionStart, true],
-    ["animationstart", onMotionStart, true],
-    ["pointermove", onPointerMove, true],
-    ["pointerup", onPointerUp, true]
-  ];
-  for (const [type, fn, capture] of docListeners) {
-    documentRef.addEventListener(type, fn, capture);
-  }
-  const onCamera = () => {
-    if (disposed) return;
-    const target = documentRef.activeElement || active;
-    if (!target || !isCaretHost(target) || !target.closest?.(".pxd-root")) return;
-    measurer.invalidate?.();
-    hide();
-    schedule(false);
-    settle();
-  };
-  windowRef.addEventListener("scroll", onScrollOrResize, SCROLL_OPTS);
-  windowRef.addEventListener("resize", onScrollOrResize, PASSIVE_OPTS);
-  windowRef.addEventListener(CAMERA_EVENT, onCamera);
-  windowRef.addEventListener("blur", onWindowBlur, PASSIVE_OPTS);
-  windowRef.addEventListener("focus", onWindowFocus, PASSIVE_OPTS);
-  const visualViewport = windowRef.visualViewport;
-  visualViewport?.addEventListener?.("scroll", onScrollOrResize, PASSIVE_OPTS);
-  visualViewport?.addEventListener?.("resize", onScrollOrResize, PASSIVE_OPTS);
-  motionQuery?.addEventListener?.("change", onMotionChange);
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    composing = false;
-    cancelFrame();
-    stopSettle();
-    try {
-      resizeObserver?.disconnect();
-    } catch {
-    }
-    resizeObserver = null;
-    followed = null;
-    followedBox = null;
-    try {
-      portalObserver?.disconnect();
-    } catch {
-    }
-    portalObserver = null;
-    try {
-      blinkAnim?.cancel();
-    } catch {
-    }
-    blinkAnim = null;
-    for (const [type, fn, capture] of docListeners) {
-      documentRef.removeEventListener(type, fn, capture);
-    }
-    windowRef.removeEventListener("scroll", onScrollOrResize, SCROLL_OPTS);
-    windowRef.removeEventListener("resize", onScrollOrResize, PASSIVE_OPTS);
-    windowRef.removeEventListener(CAMERA_EVENT, onCamera);
-    windowRef.removeEventListener("blur", onWindowBlur, PASSIVE_OPTS);
-    windowRef.removeEventListener("focus", onWindowFocus, PASSIVE_OPTS);
-    visualViewport?.removeEventListener?.("scroll", onScrollOrResize, PASSIVE_OPTS);
-    visualViewport?.removeEventListener?.("resize", onScrollOrResize, PASSIVE_OPTS);
-    motionQuery?.removeEventListener?.("change", onMotionChange);
-    restoreNativeCaret();
-    restoreComposeCaret();
-    selection.clear();
-    overlay.remove();
-    active = null;
-    layerFor = null;
-    paletteFor = null;
-  };
-  return {
-    refresh,
-    dispose,
-    get overlay() {
-      return overlay;
-    },
-    get active() {
-      return active;
-    }
-  };
-}
-
-// src/extension.js
-init_cursor_smith();
+init_studio();
 
 // src/ai-tools.js
 init_cursor_smith();
@@ -6347,7 +6589,7 @@ function installCaretExtensionTools(win, registration) {
 }
 
 // src/extension.js
-var VERSION = "0.7.1";
+var VERSION = "0.8.0";
 var CANVAS_Z_INDEX = 40;
 var VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
 var DIAG_FLAG = "__ROAM_CARET_DIAG";
@@ -6440,13 +6682,11 @@ var CursorSmithRuntime = class {
     this._settings = normalizeSettings(loadOptions(extensionAPI) ?? {});
     this._engine = null;
     this._lite = null;
+    this._canvasFollower = null;
     this._native = null;
     this._measurer = null;
     this._diag = null;
     this._mode = null;
-    this._pumpInstalled = false;
-    this._pumpListeners = [];
-    this._pump = null;
     this._measureCount = 0;
     this._overlay = null;
     this._panelEl = null;
@@ -6559,70 +6799,32 @@ var CursorSmithRuntime = class {
     }
     this._measurer = null;
   }
-  _bindPumpListener(target, type, fn, capture) {
-    target.addEventListener(type, fn, capture);
-    this._pumpListeners.push({ target, type, fn, capture: !!capture });
-  }
-  ensurePump() {
-    if (this._pumpInstalled || typeof document === "undefined") return;
-    const now = globalThis.performance?.now?.bind(globalThis.performance);
-    const pump = (event) => {
-      try {
-        const el = document.activeElement;
-        if (!this._measurer) return;
-        if (!el || !isCaretHost(el) || coveredByPanel(el, document)) {
-          this._measurer.clear();
-          return;
-        }
-        if (event?.type === CAMERA_EVENT) this._measurer.invalidate?.();
-        const start = now ? now() : null;
-        this._measurer.measure(el);
-        if (start != null) this.recordTiming(now() - start);
-      } catch {
-      }
-    };
-    const win = document.defaultView || globalThis;
-    const schedule = () => {
-      if (this._pumpFrame != null) return;
-      if (typeof win.requestAnimationFrame !== "function") {
-        pump();
-        return;
-      }
-      this._pumpFrame = win.requestAnimationFrame(() => {
-        this._pumpFrame = null;
-        pump();
+  startCanvasFollower() {
+    if (this.lifecycle.disposed || this._suspended || this.mobile || !this._settings.enabled || this._canvasFollower || !canStartLite()) return;
+    this.ensureMeasurer();
+    if (!this._measurer) return;
+    try {
+      this._canvasFollower = installCanvasCaret({
+        doc: document,
+        win: document.defaultView || globalThis,
+        measurer: this._measurer,
+        getSettings: () => this._settings,
+        recordTiming: (ms) => this.recordTiming(ms),
+        getEngine: () => this._engine
       });
-    };
-    this._pumpInstalled = true;
-    this._pump = pump;
-    this._bindPumpListener(document, "focusin", pump, true);
-    this._bindPumpListener(document, "input", schedule, true);
-    this._bindPumpListener(document, "selectionchange", schedule, false);
-    this._bindPumpListener(document, "keyup", schedule, true);
-    if (typeof win?.addEventListener === "function") {
-      this._bindPumpListener(win, "scroll", pump, true);
-      this._bindPumpListener(win, "resize", pump, false);
-      this._bindPumpListener(win, CAMERA_EVENT, pump, false);
+      this._canvasFollower.refresh();
+    } catch (err) {
+      console.error("[roam-caret] canvas follower failed to start:", err);
+      this.stopCanvasFollower();
     }
   }
-  stopPump() {
-    if (!this._pumpInstalled) return;
-    for (const { target, type, fn, capture } of this._pumpListeners) {
-      try {
-        target.removeEventListener(type, fn, capture);
-      } catch {
-      }
+  stopCanvasFollower() {
+    if (!this._canvasFollower) return;
+    try {
+      this._canvasFollower.dispose();
+    } catch {
     }
-    this._pumpListeners = [];
-    if (this._pumpFrame != null) {
-      try {
-        (document.defaultView || globalThis).cancelAnimationFrame?.(this._pumpFrame);
-      } catch {
-      }
-      this._pumpFrame = null;
-    }
-    this._pumpInstalled = false;
-    this._pump = null;
+    this._canvasFollower = null;
   }
   startLite() {
     if (this.lifecycle.disposed || this._suspended || this.mobile || !this._settings.enabled || this._lite || !canStartLite()) return;
@@ -6681,15 +6883,21 @@ var CursorSmithRuntime = class {
     this.applyBodyClasses();
   }
   async startEngine() {
-    if (this.mobile || !this._settings.enabled || this._engine || !canStartEngine()) return !!this._engine;
+    if (this.lifecycle.disposed || this._suspended || this.mobile || !this._settings.enabled || this._engine || !canStartEngine()) return !!this._engine;
     if (!needsCanvas(this._settings)) return false;
     const ticket = this._engineTicket = (this._engineTicket || 0) + 1;
     this.ensureMeasurer();
-    this.ensurePump();
+    this.startCanvasFollower();
     try {
       const mod = await loadCursorEngine();
-      if (ticket !== this._engineTicket || !needsCanvas(this._settings) || this._engine) return false;
-      if (!mod?.CursorEngine) return false;
+      if (ticket !== this._engineTicket || this.lifecycle.disposed || this._suspended || !needsCanvas(this._settings) || this._engine) {
+        if (!this._engine) this.stopCanvasFollower();
+        return false;
+      }
+      if (!mod?.CursorEngine) {
+        this.stopCanvasFollower();
+        return false;
+      }
       this._engine = new mod.CursorEngine({
         settings: this._settings,
         doc: document,
@@ -6698,6 +6906,7 @@ var CursorSmithRuntime = class {
         onFatal: (err) => this.engineFailed(err)
       });
       this._engine.start();
+      this._canvasFollower?.refresh();
       this.applyBodyClasses();
       return true;
     } catch (err) {
@@ -6708,6 +6917,7 @@ var CursorSmithRuntime = class {
   }
   stopEngine() {
     this._engineTicket = (this._engineTicket || 0) + 1;
+    this.stopCanvasFollower();
     if (this._engine) {
       try {
         this._engine.stop();
@@ -6715,7 +6925,6 @@ var CursorSmithRuntime = class {
       }
       this._engine = null;
     }
-    this.stopPump();
     this.applyBodyClasses();
   }
   engineFailed(err) {
@@ -6783,6 +6992,7 @@ var CursorSmithRuntime = class {
         });
       } else {
         this._engine.setSettings(this._settings);
+        this._canvasFollower?.refresh();
       }
     } else if (nextMode === "native") {
       this.stopEngine();
@@ -7010,7 +7220,7 @@ var CursorSmithRuntime = class {
     if (!this._suspended) this._bindStudioKeys();
     this.renderPanel();
     this._lite?.refresh();
-    this._pump?.();
+    this._canvasFollower?.refresh();
   }
   // Escape and the focus guard are bound only while the Studio is open: no
   // keydown listener on the typing path.
@@ -7061,7 +7271,7 @@ var CursorSmithRuntime = class {
     } catch {
     }
     this._lite?.refresh();
-    this._pump?.();
+    this._canvasFollower?.refresh();
   }
   onEscape(ev) {
     if (ev.key === "Escape" && this._overlay?.isConnected) {
