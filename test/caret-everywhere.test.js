@@ -3543,7 +3543,8 @@ test("D10: canvas mode draws a keystroke in the same frame as the measure with 1
   };
 
   try {
-    engine.start();
+    // Register follower before engine.start(), matching CursorSmithRuntime.startEngine(),
+    // so selectionchange wakes run follower.flush ahead of engine.tick.
     const follower = installCanvasCaret({
       doc: env.doc,
       win: env.win,
@@ -3551,6 +3552,7 @@ test("D10: canvas mode draws a keystroke in the same frame as the measure with 1
       getSettings: () => engine.settings,
       getEngine: () => engine,
     });
+    engine.start();
 
     // Focus and let settle finish so no follower frame is queued ahead of the keystroke.
     env.doc.activeElement = block;
@@ -3596,8 +3598,10 @@ test("D10: canvas mode draws a keystroke in the same frame as the measure with 1
     assert.equal(drawnX[0], 136, "parked wake: drawn x matches measured x in the same frame");
     assert.equal(scrollerReads, 1, "parked wake: 1 scroller clip read");
 
-    // F8 (120 Hz): a keystroke arriving 8.33ms after the previous hot frame still draws
-    // on Vsync 1 with 1 measure and 1 scroller clip read (no double clip read on Vsync 2).
+    // F8 (120 Hz): warm one hot frame so _lastHotFrameT is set at `nowMs`, then
+    // send a keystroke 8.33ms later (< 14ms throttle). It must still draw on
+    // Vsync 1 with 1 measure and 1 scroller clip read (no double clip read on Vsync 2).
+    runOneFrame(16);
     measureCount = 0;
     scrollerReads = 0;
     drawnX.length = 0;
