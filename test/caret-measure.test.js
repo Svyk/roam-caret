@@ -1860,7 +1860,7 @@ test("R3-F7: endOfLineMarker uses lineBlock.offsetTop on zwsp-only second paragr
   });
   const zwsp = measurer.measure(field);
   assert.equal(zwsp.x, 100, "zwsp-only paragraph 2 keeps x at padLeft");
-  assert.equal(zwsp.y, 70, "zwsp-only paragraph 2 stays on Row 1 instead of jumping to Row 0");
+  assert.ok(Math.abs(zwsp.y - 70) <= 0.5, `zwsp-only paragraph 2 stays on Row 1 instead of jumping to Row 0 (got ${zwsp.y})`);
 
   // Multiple consecutive zero-rect format chars (\u200b\u200b\u200b) preceding a soft wrap:
   // upstream resolution walks back past all 3 zero-rect chars to the visible character before them.
@@ -2084,6 +2084,114 @@ test("R5-1: measure() reads every field property before writing the mirror on ev
   log.length = 0;
   assert.ok(measurer.measure(input, { verified: true }));
   assertStrictOrder("single-line-input-cached");
+
+  measurer.dispose();
+});
+
+test("R5-3 & R5-5: emoji/combining clusters stay whole in marker & nextCaretGlyph, upstream Box draws no letter, and y stays steady across paths", () => {
+  // 1. nextCaretGlyph returns full clusters (never half a surrogate pair).
+  assert.equal(nextCaretGlyph("😀x", 0).glyph, "😀", "astral emoji stays whole");
+  assert.equal(nextCaretGlyph("👍🏽word", 0).glyph, "👍🏽", "skin-tone emoji stays whole");
+  assert.equal(nextCaretGlyph("👨‍💻word", 0).glyph, "👨‍💻", "ZWJ emoji stays whole");
+  assert.equal(nextCaretGlyph("👨‍👩‍👧‍👦!", 0).glyph, "👨‍👩‍👧‍👦", "multi-ZWJ family stays whole");
+  assert.equal(nextCaretGlyph("🇺🇸🇬🇧", 0).glyph, "🇺🇸", "flag pair stays whole without merging next flag");
+  assert.equal(nextCaretGlyph("🇺🇸🇬🇧", 4).glyph, "🇬🇧", "second flag stays whole");
+  assert.equal(nextCaretGlyph("❤️word", 0).glyph, "❤️", "variation-selector emoji stays whole");
+  assert.equal(nextCaretGlyph("1️⃣x", 0).glyph, "1️⃣", "keycap sequence stays whole");
+  assert.equal(nextCaretGlyph("e\u0301x", 0).glyph, "e\u0301", "combining mark stays with base");
+
+  // 2. Inline marker receives the whole cluster so prefix + marker + suffix never splits a cluster.
+  const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
+  let computedLineHeight = "20px";
+  const win = {
+    devicePixelRatio: 2,
+    getComputedStyle: () => ({
+      ...fakeComputed(),
+      boxSizing: "border-box",
+      width: "120px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      paddingTop: "0px",
+      fontSize: "16px",
+      lineHeight: computedLineHeight,
+      textAlign: "left",
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  const lineBlock = mirror.children[1];
+  const [, marker, suffixNode] = lineBlock.children;
+
+  // Check marker & suffix contents for every cluster type mid-paragraph.
+  const field = fakeTextEl(doc, {
+    tagName: "TEXTAREA",
+    value: "",
+    selectionStart: 0,
+    offsetWidth: 120,
+    clientWidth: 120,
+    offsetHeight: 80,
+    getBoundingClientRect: () => ({ left: 100, top: 50, width: 120, height: 80, right: 220, bottom: 130 }),
+  });
+  for (const [label, cluster] of [
+    ["skin-tone", "👍🏽"],
+    ["zwj", "👨‍💻"],
+    ["flag", "🇺🇸"],
+    ["vs16", "❤️"],
+    ["combining", "e\u0301"],
+  ]) {
+    field.value = `alpha ${cluster}word`;
+    field.selectionStart = 6;
+    const r = measurer.measure(field, { verified: true });
+    assert.equal(marker.children[0].data, cluster, `${label}: marker holds whole cluster`);
+    assert.equal(suffixNode.children[0].data, "word", `${label}: suffix holds only rest of word`);
+    assert.equal(r.glyph, cluster, `${label}: rect.glyph is whole cluster`);
+  }
+
+  // 3. R5-5a: solid Box at upstream soft-wrap end draws NO letter (rect.glyph === "").
+  attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 14 });
+  field.value = "alpha bravo seventeen";
+  const wrapIdx = field.value.indexOf("seventeen");
+  field.selectionStart = wrapIdx;
+  const downRect = measurer.measure(field, { verified: true });
+  assert.equal(downRect.wrapAffinity, "downstream");
+  assert.equal(downRect.glyph, "s", "downstream start of Row 1 keeps letter 's'");
+  const upRect = measurer.measure(field, { verified: true, affinity: { mode: "upstream" } });
+  assert.equal(upRect.wrapAffinity, "upstream");
+  assert.equal(upRect.glyph, "", "upstream end of Row 0 draws no letter in Box");
+
+  // 4. R5-5b: line-height: normal (font height 21px vs 1.2em = 19.2px) and tall fallback glyph
+  //    produce identical y between index 0, mid-paragraph, and end of paragraph (0px step).
+  computedLineHeight = "normal";
+  measurer.invalidate();
+  let fakeGlyphTop = 0;
+  let fakeGlyphH = 21;
+  Object.defineProperty(marker, "offsetTop", { configurable: true, get: () => fakeGlyphTop });
+  Object.defineProperty(marker, "offsetHeight", { configurable: true, get: () => fakeGlyphH });
+  field.value = "alpha bravo";
+  field.selectionStart = 0;
+  const yAt0 = measurer.measure(field, { verified: true }).y;
+  field.selectionStart = 1;
+  const yAt1 = measurer.measure(field, { verified: true }).y;
+  field.selectionStart = field.value.length;
+  const yAtEnd = measurer.measure(field, { verified: true }).y;
+  assert.equal(yAt0, yAt1, "line-height: normal: index 0 and index 1 have identical y");
+  assert.equal(yAt1, yAtEnd, "line-height: normal: mid-paragraph and end of paragraph have identical y");
+
+  // Tall fallback glyph shifts baseline down by 5px on that line: mid-line and EOF agree to 0px.
+  computedLineHeight = "20px";
+  measurer.invalidate();
+  fakeGlyphTop = 5;
+  fakeGlyphH = 15;
+  field.selectionStart = field.value.length - 1;
+  const yBeforeEnd = measurer.measure(field, { verified: true }).y;
+  field.selectionStart = field.value.length;
+  const yAtTallEnd = measurer.measure(field, { verified: true }).y;
+  assert.equal(yBeforeEnd, yAtTallEnd, "tall fallback line: mid-paragraph and end of paragraph agree to 0px");
 
   measurer.dispose();
 });

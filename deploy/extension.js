@@ -1591,7 +1591,8 @@ function nextCaretGlyph(value, index) {
   if (i >= text.length) return { glyph: "", hasGlyph: false, atEndOfLine: true };
   const ch = text[i];
   if (ch === "\n" || ch === "\r") return { glyph: "", hasGlyph: false, atEndOfLine: true };
-  return { glyph: ch, hasGlyph: true, atEndOfLine: false };
+  const span = charSpanAt(text, i);
+  return { glyph: text.slice(span.start, span.end), hasGlyph: true, atEndOfLine: false };
 }
 function endOfLineMarker({
   markerLeft,
@@ -1779,15 +1780,99 @@ function rangeRectFor(range, pickLast) {
   }
   return null;
 }
+function cpEnd(text, i) {
+  const c = text.charCodeAt(i);
+  if (c >= 55296 && c <= 56319 && i + 1 < text.length) {
+    const lo = text.charCodeAt(i + 1);
+    if (lo >= 56320 && lo <= 57343) return i + 2;
+  }
+  return i + 1;
+}
+function cpStartBefore(text, i) {
+  if (i >= 2) {
+    const lo = text.charCodeAt(i - 1);
+    if (lo >= 56320 && lo <= 57343) {
+      const hi = text.charCodeAt(i - 2);
+      if (hi >= 55296 && hi <= 56319) return i - 2;
+    }
+  }
+  return i - 1;
+}
+function isRegionalIndicator(cp) {
+  return cp >= 127462 && cp <= 127487;
+}
+function isClusterExtend(cp) {
+  return cp >= 768 && cp <= 879 || cp >= 1155 && cp <= 1161 || cp >= 1425 && cp <= 1469 || cp === 1471 || cp === 1473 || cp === 1474 || cp === 1476 || cp === 1477 || cp === 1479 || cp >= 1552 && cp <= 1562 || cp >= 1611 && cp <= 1631 || cp === 1648 || cp >= 6832 && cp <= 6911 || cp >= 7616 && cp <= 7679 || cp >= 8400 && cp <= 8447 || cp >= 65024 && cp <= 65039 || cp >= 65056 && cp <= 65071 || cp >= 127995 && cp <= 127999 || cp >= 917536 && cp <= 917631 || cp >= 917760 && cp <= 917999;
+}
 function charSpanAt(text, index) {
   const len = text.length;
-  const code = text.charCodeAt(index);
-  const end = code >= 55296 && code <= 56319 && index + 1 < len ? index + 2 : index + 1;
+  if (index >= len) return { start: index, end: index };
+  const c0 = text.charCodeAt(index);
+  if (c0 < 55296 && (index + 1 >= len || text.charCodeAt(index + 1) < 768)) {
+    return { start: index, end: index + 1 };
+  }
+  let end = cpEnd(text, index);
+  const firstCp = text.codePointAt(index);
+  if (isRegionalIndicator(firstCp) && end < len && isRegionalIndicator(text.codePointAt(end))) {
+    end = cpEnd(text, end);
+  }
+  while (end < len) {
+    const nextCode = text.charCodeAt(end);
+    if (nextCode < 768) break;
+    if (nextCode === 8205) {
+      end += 1;
+      if (end < len) {
+        const afterZwj = text.charCodeAt(end);
+        if (afterZwj !== 10 && afterZwj !== 13) end = cpEnd(text, end);
+      }
+      continue;
+    }
+    const nextCp = text.codePointAt(end);
+    if (isClusterExtend(nextCp)) {
+      end = cpEnd(text, end);
+      continue;
+    }
+    break;
+  }
   return { start: index, end };
 }
 function charSpanBefore(text, index) {
-  const code = text.charCodeAt(index - 1);
-  const start = code >= 56320 && code <= 57343 && index >= 2 ? index - 2 : index - 1;
+  if (index <= 0) return { start: 0, end: 0 };
+  const c = text.charCodeAt(index - 1);
+  if (c < 768) return { start: index - 1, end: index };
+  let start = cpStartBefore(text, index);
+  let cp = text.codePointAt(start);
+  while (start > 0 && isClusterExtend(cp)) {
+    start = cpStartBefore(text, start);
+    cp = text.codePointAt(start);
+  }
+  while (start > 0 && text.charCodeAt(start - 1) === 8205) {
+    start -= 1;
+    if (start === 0) break;
+    start = cpStartBefore(text, start);
+    cp = text.codePointAt(start);
+    while (start > 0 && isClusterExtend(cp)) {
+      start = cpStartBefore(text, start);
+      cp = text.codePointAt(start);
+    }
+  }
+  if (isRegionalIndicator(cp) && start >= 2) {
+    const prevStart = cpStartBefore(text, start);
+    if (isRegionalIndicator(text.codePointAt(prevStart))) {
+      let count = 2;
+      let scan = prevStart;
+      while (scan >= 2) {
+        const s2 = cpStartBefore(text, scan);
+        if (isRegionalIndicator(text.codePointAt(s2))) {
+          count += 1;
+          scan = s2;
+        } else {
+          break;
+        }
+      }
+      if (count % 2 === 0) start = prevStart;
+    }
+  }
   return { start, end: index };
 }
 function measureCharRect(range, textNode, start, end, pickLast) {
@@ -2010,8 +2095,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   let cachedEditor = null;
   let metrics = null;
   let latestRect = null;
-  let markerHeight = "";
-  let markerMode = "block";
+  let markerMode = "inline";
   let caretRange = null;
   let disposed = false;
   const mirror = documentRef.createElement("div");
@@ -2033,9 +2117,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   const prefixNode = documentRef.createElement("span");
   const marker = documentRef.createElement("span");
   const suffixNode = documentRef.createElement("span");
-  marker.style.display = "inline-block";
-  marker.style.width = "0";
-  marker.style.verticalAlign = "top";
+  marker.style.display = "inline";
   marker.style.padding = "0";
   marker.style.border = "0";
   marker.style.margin = "0";
@@ -2145,27 +2227,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   const setMarkerMode = (nextMode) => {
     if (nextMode === markerMode) return;
     markerMode = nextMode;
-    if (nextMode === "block") {
-      marker.style.display = "inline-block";
-      marker.style.width = "0";
-      marker.style.verticalAlign = "top";
-      markerHeight = "";
-    } else if (nextMode === "inline") {
-      marker.style.display = "inline";
-      marker.style.width = "";
-      marker.style.height = "";
-      marker.style.verticalAlign = "";
-      markerHeight = "";
-    } else {
-      marker.style.display = "none";
-    }
-  };
-  const syncMarkerHeight = () => {
-    if (markerMode !== "block") return;
-    const nextMarkerHeight = `${metrics.lineHeightPx}px`;
-    if (nextMarkerHeight === markerHeight) return;
-    markerHeight = nextMarkerHeight;
-    marker.style.height = nextMarkerHeight;
+    marker.style.display = nextMode === "none" ? "none" : "inline";
   };
   const measure = (el, opts) => {
     if (disposed || mirror.isConnected === false) return null;
@@ -2232,7 +2294,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         setLine(linePrefix);
         setMarker(MARKER_CHAR);
         setSuffix(nextNl < 0 ? value.slice(start) : value.slice(start, nextNl));
-        setMarkerMode("block");
+        setMarkerMode("inline");
       }
     } else if (!metrics.singleLine && localPos > 0 && !atParagraphEnd) {
       linePrefix = value.slice(lineStart, start);
@@ -2261,14 +2323,13 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       setLine(linePrefix);
       setMarker(MARKER_CHAR);
       setSuffix("");
-      setMarkerMode("block");
+      setMarkerMode("inline");
     }
     const indent = split < 0 ? "" : "0px";
     if (indent !== lineIndent) {
       lineIndent = indent;
       lineBlock.style.textIndent = indent;
     }
-    syncMarkerHeight();
     if (!useInlineMarker) {
       setGlyph(glyphInfo.hasGlyph ? glyphInfo.glyph : "0");
     }
@@ -2307,16 +2368,12 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       rawLeft = rangeGeom.downstream.rawLeft;
       rawTop = rangeGeom.downstream.rawTop;
       glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
-    } else if (useInlineMarker) {
+    } else {
       rawLeft = marker.offsetLeft || 0;
       const markerH = Number(marker.offsetHeight) || 0;
       const halfLead = markerH > 0 ? (markerH - metrics.lineHeightPx) / 2 : 0;
       rawTop = (marker.offsetTop || 0) + halfLead;
-      glyphWidth = marker.offsetWidth || metrics.fontSizePx * 0.6 || 8;
-    } else {
-      rawLeft = marker.offsetLeft || 0;
-      rawTop = marker.offsetTop || 0;
-      glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
+      glyphWidth = useInlineMarker ? marker.offsetWidth || metrics.fontSizePx * 0.6 || 8 : glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
     }
     const lineTopRaw = split < 0 ? metrics.padTop : lineBlock.offsetTop;
     const geom = {
@@ -2429,7 +2486,11 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         textAlign: metrics.textAlign,
         direction: metrics.direction
       });
+      if (!metrics.singleLine && Number.isFinite(contentRight)) {
+        placed = { left: Math.min(placed.left, contentRight), top: placed.top };
+      }
     }
+    const showGlyph = glyphInfo.hasGlyph && wrapAffinity !== "upstream";
     const rect = {
       ...projectCaretRect({
         box: geom.box,
@@ -2449,8 +2510,8 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         padBottom: metrics.padBottom,
         glyphWidth: geom.glyphWidth,
         lineHeightPx: line.height,
-        hasGlyph: glyphInfo.hasGlyph,
-        glyph: glyphInfo.glyph,
+        hasGlyph: showGlyph,
+        glyph: showGlyph ? glyphInfo.glyph : "",
         devicePixelRatio,
         ancestorScaleX: ancestor.sx,
         ancestorScaleY: ancestor.sy,
