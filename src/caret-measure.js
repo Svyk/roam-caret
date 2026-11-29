@@ -145,8 +145,23 @@ export const MIRROR_PROPERTIES = Object.freeze([
   "direction",
 ]);
 
+function isNonEditableControl(element) {
+  if (element.readOnly === true || element.disabled === true) return true;
+  if (typeof element.hasAttribute === "function") {
+    if (element.hasAttribute("readonly") || element.hasAttribute("disabled")) return true;
+  }
+  if (typeof element.matches === "function") {
+    try {
+      if (element.matches(":disabled")) return true;
+    } catch {
+    }
+  }
+  return false;
+}
+
 export function isTextTarget(element) {
   if (!element || !element.tagName) return false;
+  if (isNonEditableControl(element)) return false;
   if (element.tagName === "TEXTAREA") return true;
   if (element.tagName !== "INPUT") return false;
   const raw = element.getAttribute?.("type") ?? element.type ?? "text";

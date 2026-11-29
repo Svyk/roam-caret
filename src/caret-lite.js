@@ -528,8 +528,9 @@ export function installNativeCaret({ doc, win, getSettings } = {}) {
   const refresh = () => {
     if (disposed) return;
     const target = documentRef.activeElement;
-    for (const el of [...painted]) if (el !== target) clear(el);
-    if (target && isCaretHost(target)) paint(target);
+    const valid = target && isCaretHost(target) ? target : null;
+    for (const el of [...painted]) if (el !== valid) clear(el);
+    if (valid) paint(valid);
   };
 
   const onFocusIn = (event) => {
@@ -1607,7 +1608,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       return;
     }
     const target = documentRef.activeElement;
-    if (target === lastEl && computeSig(target) === lastSig && !blockedTarget) {
+    if (target === lastEl && isCaretHost(target) && computeSig(target) === lastSig && !blockedTarget) {
       if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }

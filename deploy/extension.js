@@ -1576,8 +1576,22 @@ function endOfLineMarker({
   }
   return { left, top };
 }
+function isNonEditableControl(element) {
+  if (element.readOnly === true || element.disabled === true) return true;
+  if (typeof element.hasAttribute === "function") {
+    if (element.hasAttribute("readonly") || element.hasAttribute("disabled")) return true;
+  }
+  if (typeof element.matches === "function") {
+    try {
+      if (element.matches(":disabled")) return true;
+    } catch {
+    }
+  }
+  return false;
+}
 function isTextTarget(element) {
   if (!element || !element.tagName) return false;
+  if (isNonEditableControl(element)) return false;
   if (element.tagName === "TEXTAREA") return true;
   if (element.tagName !== "INPUT") return false;
   const raw = element.getAttribute?.("type") ?? element.type ?? "text";
@@ -2432,8 +2446,9 @@ function installNativeCaret({ doc, win, getSettings } = {}) {
   const refresh = () => {
     if (disposed) return;
     const target = documentRef.activeElement;
-    for (const el of [...painted]) if (el !== target) clear(el);
-    if (target && isCaretHost(target)) paint(target);
+    const valid = target && isCaretHost(target) ? target : null;
+    for (const el of [...painted]) if (el !== valid) clear(el);
+    if (valid) paint(valid);
   };
   const onFocusIn = (event) => {
     const target = event?.target;
@@ -3349,7 +3364,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     const target = documentRef.activeElement;
-    if (target === lastEl && computeSig(target) === lastSig && !blockedTarget) {
+    if (target === lastEl && isCaretHost(target) && computeSig(target) === lastSig && !blockedTarget) {
       if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }

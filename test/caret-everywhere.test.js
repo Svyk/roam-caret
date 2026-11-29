@@ -3241,3 +3241,56 @@ test("D2: stackingZIndex counts static flex/grid items with z-index in lite, can
   assert.equal(lite.overlay.style.zIndex, "40", "static non-flex/grid z-index is ignored");
   lite.dispose();
 });
+
+test("D4: readonly and disabled fields are not caret hosts, and a field becoming readonly while focused stops painting and restores caret-color and selection", () => {
+  assert.equal(isTextTarget({ tagName: "INPUT", type: "text", readOnly: true }), false);
+  assert.equal(isTextTarget({ tagName: "INPUT", type: "text", disabled: true }), false);
+  assert.equal(isTextTarget({ tagName: "TEXTAREA", hasAttribute: (a) => a === "readonly" }), false);
+  assert.equal(isTextTarget({ tagName: "TEXTAREA", hasAttribute: (a) => a === "disabled" }), false);
+  assert.equal(isTextTarget({ tagName: "INPUT", type: "text", matches: (s) => s === ":disabled" }), false);
+
+  for (const mode of ["native", "lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    const settings = { ...DEFAULTS, cursorStyle: mode === "native" ? "Line" : "Box", glow: mode !== "native", smoothEnabled: mode === "canvas" };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "native"
+      ? installNativeCaret({ doc: env.doc, win: env.win, getSettings: () => settings })
+      : mode === "lite"
+        ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+        : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+
+    // Focusing an already-readonly input does not paint, hide caret-color, or tint selection.
+    const ro = makeField({ tagName: "INPUT", parent: env.body, doc: env.doc });
+    ro.readOnly = true;
+    env.doc.activeElement = ro;
+    env.fireDoc("focusin", { target: ro });
+    raf.flush();
+    assert.equal(ro.style.getPropertyValue("caret-color"), "", `${mode}: readonly caret-color untouched`);
+    assert.equal(ro.style.getPropertyValue("--cs-selection"), "", `${mode}: readonly selection untouched`);
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none");
+    if (mode === "canvas") assert.equal(measurer.latest(), null);
+
+    // Focus an editable input, then mark it readonly while focused -> next update stops painting and clears styles.
+    const field = makeField({ tagName: "INPUT", parent: env.body, doc: env.doc });
+    env.doc.activeElement = field;
+    env.fireDoc("focusin", { target: field });
+    raf.flush();
+    assert.ok(field.style.getPropertyValue("--cs-selection"), `${mode}: editable field gets selection tint`);
+
+    field.readOnly = true;
+    if (mode === "native") {
+      ctrl.refresh();
+    } else {
+      env.fireDoc("keyup", { key: "ArrowRight", target: field });
+      raf.flush();
+    }
+    assert.equal(field.style.getPropertyValue("caret-color"), "", `${mode}: becoming readonly clears caret-color`);
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "", `${mode}: becoming readonly clears selection tint`);
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none", `${mode}: becoming readonly hides lite overlay`);
+    if (mode === "canvas") assert.equal(measurer.latest(), null, `${mode}: becoming readonly clears canvas measurer`);
+
+    ctrl.dispose();
+  }
+});
