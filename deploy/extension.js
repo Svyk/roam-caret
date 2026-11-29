@@ -2842,7 +2842,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       fallbackCaretPrev = null;
     }
   };
-  const shouldShowFallbackCaret = (el) => hasStylesheetHiddenCaret(el) && settings.hideNativeCaret !== false && !windowBlurred && !painter.isWindowUnfocused?.();
+  const shouldShowFallbackCaret = (el) => hasStylesheetHiddenCaret(el) && settings.hideNativeCaret !== false && !(windowBlurred && settings.hideOnWindowBlur !== false) && !painter.isWindowUnfocused?.();
   const selection = createSelectionPainter();
   const hide = ({ keepFallbackFor = null } = {}) => {
     painter.hide();
@@ -2998,11 +2998,21 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (hasRangeSelection(target)) {
       active = target;
       blockedTarget = null;
+      follow(null);
       stopSettle();
       const last = measurer.latest?.();
       const textColor = (last?.el === target ? last.color || "" : "") || (measuredColorEl === target ? measuredColor : "");
       hide();
       selection.paint(target, selectionColor(color), textColor);
+      clearRemembered();
+      return;
+    }
+    if (windowBlurred && settings.hideOnWindowBlur !== false) {
+      active = target;
+      blockedTarget = null;
+      follow(null);
+      stopSettle();
+      hide();
       clearRemembered();
       return;
     }
@@ -3300,6 +3310,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     readSettings();
     if (settings.hideOnWindowBlur === false) return;
     windowBlurred = true;
+    clearRemembered();
     hide();
   };
   const onWindowFocus = () => {
@@ -3396,10 +3407,14 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       if (blockedTarget && blockedTarget.isConnected === false) {
         blockedTarget = null;
       }
-      if (followed && coveredByPanel(followed, documentRef, layerTop)) {
-        measureAndApply(followed, false);
-        settle();
-        return;
+      const followedFocused = !!followed && followed === documentRef.activeElement;
+      if (followedFocused) {
+        resolveHostContext(followed);
+        if (coveredByPanel(followed, documentRef, layerTop)) {
+          measureAndApply(followed, false);
+          settle();
+          return;
+        }
       }
       if (blockedTarget) {
         const target = documentRef.activeElement;
@@ -3407,24 +3422,32 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
           if (target?.isConnected === false) release();
           return;
         }
-        if (paletteChanged || childRemoved || bodyClassChanged && !coveredByPanel(target, documentRef, layerTop)) {
+        let unblockedByBodyClass = false;
+        if (bodyClassChanged && !paletteChanged && !childRemoved) {
+          resolveHostContext(target);
+          unblockedByBodyClass = !coveredByPanel(target, documentRef, layerTop);
+        }
+        if (paletteChanged || childRemoved || unblockedByBodyClass) {
           schedule(true);
           settle();
         }
         return;
       }
-      if (followed && (childAdded || childRemoved)) settle();
+      if (followedFocused && (childAdded || childRemoved)) settle();
       if (paletteChanged) {
         const target = documentRef.activeElement;
         if (!composing && target && isCaretHost(target)) schedule(true);
         else hide();
         return;
       }
-      if (bodyClassChanged && !followed && !composing) {
+      if (bodyClassChanged && !followedFocused && !composing) {
         const target = documentRef.activeElement;
-        if (target && target.isConnected !== false && isCaretHost(target) && !coveredByPanel(target, documentRef)) {
-          schedule(true);
-          settle();
+        if (target && target.isConnected !== false && isCaretHost(target)) {
+          resolveHostContext(target);
+          if (!coveredByPanel(target, documentRef, layerTop)) {
+            schedule(true);
+            settle();
+          }
         }
       }
     });
