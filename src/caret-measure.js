@@ -1342,6 +1342,12 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       latestRect = null;
       notify(null);
     },
+    // Re-publish a previously measured rect after a clip-only hide without re-measuring.
+    restore(rect) {
+      if (disposed || !rect || latestRect === rect) return;
+      latestRect = rect;
+      notify(rect);
+    },
     subscribe(fn) {
       subscribers.add(fn);
       return () => subscribers.delete(fn);

@@ -5922,3 +5922,198 @@ test("R6-2: pointer hint belongs to the press field, clamps release y into the b
     lite.dispose();
   }
 });
+
+test("R6-4: clip-chain resize drops kept clip and re-applies clip without measuring or hit-testing unless the field moves, shared with settle loop", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const origNow = performance.now;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    let fakeNow = 1000;
+    let nextId = 1;
+    const queue = new Map();
+    performance.now = () => fakeNow;
+    env.win.performance = { now: () => fakeNow };
+    env.win.requestAnimationFrame = (cb) => { const id = nextId++; queue.set(id, cb); return id; };
+    env.win.cancelAnimationFrame = (id) => { queue.delete(id); };
+    globalThis.requestAnimationFrame = env.win.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = env.win.cancelAnimationFrame;
+
+    const runOneFrame = () => {
+      fakeNow += 16.67;
+      const batch = [...queue.entries()];
+      queue.clear();
+      for (const [, cb] of batch) cb(fakeNow);
+    };
+
+    try {
+      let scrollerBox = { left: 0, top: 50, right: 800, bottom: 500, width: 800, height: 450 };
+      let clipReads = 0;
+      const scroller = makeChainNode({ tagName: "DIV", className: "rm-article-wrapper", parent: env.body });
+      scroller.getBoundingClientRect = () => {
+        clipReads += 1;
+        return { ...scrollerBox };
+      };
+      const flow = makeChainNode({ tagName: "DIV", className: "rm-block-children", parent: scroller });
+      const origComputed = env.win.getComputedStyle;
+      env.win.getComputedStyle = (el) => {
+        if (el === scroller) return { overflowX: "visible", overflowY: "auto", position: "static", zIndex: "auto", display: "block" };
+        return origComputed ? origComputed(el) : { overflowX: "visible", overflowY: "visible", position: "static", zIndex: "auto", display: "block" };
+      };
+      let fieldBox = { left: 100, top: 200, width: 300, height: 40, right: 400, bottom: 240 };
+      const block = makeField({
+        tagName: "TEXTAREA",
+        className: "rm-block__input",
+        parent: flow,
+        doc: env.doc,
+        box: fieldBox,
+      });
+      block.getBoundingClientRect = () => ({ ...fieldBox });
+      block.value = "hello";
+      block.selectionStart = 5;
+      block.selectionEnd = 5;
+
+      let hitTests = 0;
+      env.doc.elementFromPoint = () => {
+        hitTests += 1;
+        return block;
+      };
+
+      const subs = new Set();
+      let latestRect = null;
+      let measureCalls = 0;
+      const measurer = {
+        measure(el) {
+          measureCalls += 1;
+          const b = el.getBoundingClientRect();
+          const rect = {
+            x: b.left + (el.selectionStart || 0) * 8,
+            y: b.top + 4,
+            width: 8,
+            height: 19,
+            visible: true,
+            glyph: "",
+            color: "rgb(20, 20, 20)",
+            fontSize: "14px",
+            fontFamily: "Inter",
+            box: b,
+            el,
+            pos: el.selectionStart ?? 0,
+            markerLeft: (el.selectionStart || 0) * 8,
+            markerTop: 4,
+          };
+          latestRect = rect;
+          for (const fn of subs) fn(rect);
+          return rect;
+        },
+        latest() { return latestRect; },
+        clear() { latestRect = null; for (const fn of subs) fn(null); },
+        restore(r) { latestRect = r; for (const fn of subs) fn(r); },
+        subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+        invalidate() {},
+      };
+
+      const settings = {
+        ...DEFAULTS,
+        cursorStyle: "Box",
+        smoothEnabled: mode === "canvas",
+        energyEffect: mode === "canvas",
+        hideNativeCaret: true,
+      };
+      const engine = mode === "canvas" ? new CursorEngine({ settings, doc: env.doc, measurer }) : null;
+      const follower = mode === "canvas"
+        ? installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine })
+        : installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+      if (engine) engine.start();
+
+      const ro = env.resizeObservers[0];
+      env.doc.activeElement = block;
+      env.fireDoc("focusin", { target: block });
+      if (engine) env.fireWin("focusin", { target: block });
+      for (let i = 0; i < 6; i += 1) runOneFrame();
+
+      // 1. 18 frames of scroller shrinking (500 -> 320) next to a non-moving field (with transitionrun active):
+      //    0 measures, 0 hit tests, at most 18 clip reads!
+      measureCalls = 0;
+      hitTests = 0;
+      clipReads = 0;
+      env.fireDoc("transitionrun", { target: scroller });
+      for (let f = 1; f <= 18; f += 1) {
+        const bottom = 500 - f * 10;
+        scrollerBox = { left: 0, top: 50, right: 800, bottom, width: 800, height: bottom - 50 };
+        runOneFrame();
+        ro.fire(scroller, 800, bottom - 50);
+      }
+      if (engine) runOneFrame();
+      assert.equal(measureCalls, 0, `${mode}: 18 frames of non-moving field + scroller resize run 0 measures`);
+      assert.equal(hitTests, 0, `${mode}: 18 frames of scroller resize run 0 hit tests`);
+      assert.ok(clipReads <= 18, `${mode}: clip reads (${clipReads}) <= 18 across 18 frames`);
+      if (engine) assert.equal(engine.canvasWrapper.style.height, "270px", "canvas wrapper reflects final scroller height");
+
+      // 2. Scroller shrinks past caret (bottom=180 < caret y=204) then grows back (bottom=500):
+      //    hides and restores with 0 measures and 0 hit tests!
+      measureCalls = 0;
+      hitTests = 0;
+      scrollerBox = { left: 0, top: 50, right: 800, bottom: 180, width: 800, height: 130 };
+      ro.fire(scroller, 800, 130);
+      runOneFrame();
+      if (mode === "canvas") {
+        assert.equal(measurer.latest(), null, "canvas hides caret when scroller shrinks past it");
+        assert.equal(engine.canvasWrapper.style.height, "130px");
+      } else {
+        assert.equal(follower.overlay.style.display, "none", "lite hides caret when scroller shrinks past it");
+      }
+      scrollerBox = { left: 0, top: 50, right: 800, bottom: 500, width: 800, height: 450 };
+      ro.fire(scroller, 800, 450);
+      runOneFrame();
+      if (mode === "canvas") {
+        assert.ok(measurer.latest(), "canvas restores caret when scroller grows back");
+        assert.equal(engine.canvasWrapper.style.height, "450px");
+      } else {
+        assert.equal(follower.overlay.style.display, "", "lite restores caret when scroller grows back");
+      }
+      assert.equal(measureCalls, 0, `${mode}: clip-hide and clip-restore run 0 measures`);
+      assert.equal(hitTests, 0, `${mode}: clip-hide and clip-restore run 0 hit tests`);
+
+      // 3. Field that DOES move with scroller during CSS transitionrun (18 frames):
+      //    followed every frame, shared with settle loop -> 18 measures (NOT 36!).
+      for (let i = 0; i < 6; i += 1) runOneFrame();
+      measureCalls = 0;
+      env.fireDoc("transitionrun", { target: scroller });
+      for (let f = 1; f <= 18; f += 1) {
+        const left = f * 10;
+        scrollerBox = { left, top: 50, right: 800, bottom: 500, width: 800 - left, height: 450 };
+        fieldBox = { left: 100 + left, top: 200, width: 300, height: 40, right: 400 + left, bottom: 240 };
+        runOneFrame();
+        ro.fire(scroller, 800 - left, 450);
+      }
+      assert.equal(measureCalls, 18, `${mode}: moving field during transitionrun shares update with settle (18, not 36)`);
+      assert.equal(measurer.latest().x, 100 + 180 + 40, `${mode}: moving field is followed to final position`);
+
+      // 4. Command-palette style shrink on a keystroke (10 keys, box shrinks 456 -> 240 on key 5):
+      //    exactly 10 measures, 0 extra measures from the clip-chain shrink!
+      for (let i = 0; i < 6; i += 1) runOneFrame();
+      measureCalls = 0;
+      for (let k = 1; k <= 10; k += 1) {
+        block.value += "a";
+        block.selectionStart = block.value.length;
+        block.selectionEnd = block.value.length;
+        env.fireDoc("input", { target: block, isTrusted: true });
+        env.fireDoc("selectionchange", {});
+        runOneFrame();
+        if (k === 5) {
+          scrollerBox = { left: 180, top: 50, right: 800, bottom: 290, width: 620, height: 240 };
+          ro.fire(scroller, 620, 240);
+        }
+      }
+      assert.equal(measureCalls, 10, `${mode}: 10 keys with palette clip shrink give exactly 10 measures`);
+
+      follower.dispose();
+      if (engine) engine.stop();
+    } finally {
+      performance.now = origNow;
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
+  }
+});

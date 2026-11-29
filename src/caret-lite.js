@@ -1205,9 +1205,9 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
     engine.markActivity?.();
   };
 
-  const hide = () => {
+  const hide = ({ keepClip = false } = {}) => {
     const engine = typeof getEngine === "function" ? getEngine() : null;
-    if (engine && "_frameClip" in engine) {
+    if (!keepClip && engine && "_frameClip" in engine) {
       engine._frameClip = undefined;
       engine._frameClipFor = null;
     }
@@ -1353,6 +1353,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   let hitTestDirty = true;
   let measuredColorEl = null;
   let measuredColor = "";
+  let lastMeasuredRect = null;
   const showOpts = { ping: false, focusPulse: false, clip: undefined };
 
   const invalidateHitTest = () => {
@@ -1507,8 +1508,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const selection = createSelectionPainter();
 
-  const hide = ({ keepFallbackFor = null } = {}) => {
-    painter.hide();
+  const hide = ({ keepFallbackFor = null, keepClip = false } = {}) => {
+    painter.hide(keepClip ? { keepClip: true } : undefined);
     restoreNativeCaret();
     if (!keepFallbackFor || fallbackCaretEl !== keepFallbackFor) restoreFallbackCaret();
   };
@@ -1695,6 +1696,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     clearWrapAffinity();
     measuredColorEl = null;
     measuredColor = "";
+    lastMeasuredRect = null;
     focusPulse = false;
     blockedTarget = null;
     occluded = false;
@@ -1719,6 +1721,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (!target || target.isConnected === false || target === skippedNonHost || !isCaretHost(target)) {
       active = null;
       blockedTarget = null;
+      lastMeasuredRect = null;
       follow(null);
       stopSettle();
       hide();
@@ -1757,6 +1760,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (hasRangeSelection(target)) {
       active = target;
       blockedTarget = null;
+      lastMeasuredRect = null;
       follow(null);
       stopSettle();
       const last = measurer.latest?.();
@@ -1773,6 +1777,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (windowBlurred && settings.hideOnWindowBlur !== false) {
       active = target;
       blockedTarget = null;
+      lastMeasuredRect = null;
       follow(null);
       stopSettle();
       hide();
@@ -1866,6 +1871,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       clearGoalColumn();
       if (savedUpstream.el !== null) clearSavedUpstream();
     }
+    lastMeasuredRect = rect || null;
     followedBox = rect?.box || null;
     if (rect?.color) {
       measuredColorEl = target;
@@ -1959,6 +1965,83 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (t0 != null) recordTiming(now() - t0);
   };
 
+  // Re-apply only clip and paint using the last known caret rect when a
+  // clip-chain scroller resizes without moving the field: 0 measures, 0 hit tests.
+  const reapplyClip = (target) => {
+    if (disposed || composing || !target || target !== followed || target.isConnected === false) return;
+    if (blockedTarget || hasRangeSelection(target)) return;
+    if (windowBlurred && settings.hideOnWindowBlur !== false) return;
+    const rect = lastMeasuredRect;
+    if (!rect || rect.el !== target) return;
+    readSettings();
+    painter.invalidateClip?.();
+    const clipRect = painter.readClip?.(target, layerTop);
+    const liteClip = clipRect === undefined ? readLiteClip(target) : null;
+    const box = rect.box;
+    const hidden =
+      !rect.visible ||
+      (box && !(box.width > 0 && box.height > 0)) ||
+      caretOutsideTextarea(rect, isDemo(target)) ||
+      (clipRect !== undefined
+        ? rectOutsideClipRect(rect, clipRect)
+        : rectOutsideLiteClip(rect, liteClip)) ||
+      occluded;
+    let painted = false;
+    let outcomeCaret = "roam-caret";
+    let outcomeReason = DIAG_REASONS.DRAWN;
+    if (hidden) {
+      outcomeCaret = "browser";
+      outcomeReason = occluded ? DIAG_REASONS.OCCLUDED : DIAG_REASONS.SCROLLED_OUT;
+      if (shouldShowFallbackCaret(target)) {
+        hide({ keepFallbackFor: target, keepClip: true });
+        showFallbackCaret(target);
+      } else {
+        hide({ keepClip: true });
+      }
+    } else {
+      if (clipRect !== undefined && measurer.latest?.() !== rect) {
+        if (typeof measurer.restore === "function") {
+          measurer.restore(rect);
+        } else {
+          measureAndApply(target, false);
+          return;
+        }
+      }
+      const dark = isRoamDark(documentRef);
+      lastDark = dark;
+      const color = caretHexForTheme(settings, dark);
+      const layer = resolveLayer(target);
+      showOpts.ping = false;
+      showOpts.focusPulse = false;
+      showOpts.clip = clipRect;
+      if (painter.show(rect, target, color, layer, settings, showOpts)) {
+        painted = true;
+        restoreFallbackCaret();
+        hideNativeCaret(target);
+      } else {
+        if (painter.isWindowUnfocused?.()) {
+          outcomeCaret = "none";
+          outcomeReason = DIAG_REASONS.WINDOW_BLUR;
+        } else if (layer?.topLayer) {
+          outcomeCaret = "browser";
+          outcomeReason = DIAG_REASONS.TOP_LAYER_FAIL;
+        } else {
+          outcomeCaret = "browser";
+          outcomeReason = DIAG_REASONS.SCROLLED_OUT;
+        }
+        if (shouldShowFallbackCaret(target)) {
+          hide({ keepFallbackFor: target, keepClip: true });
+          showFallbackCaret(target);
+        } else {
+          hide({ keepClip: true });
+        }
+      }
+    }
+    outcomes.record(target, outcomeCaret, outcomeReason, documentRef);
+    if (painted) rememberTarget(target);
+    else clearRemembered();
+  };
+
   // Caret events only mark the frame dirty. One rAF measures the focused host
   // after Roam's own handlers ran: N events in a frame give one measure, and
   // none of it runs inside the event dispatch.
@@ -1966,6 +2049,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const flush = () => {
     frame = 0;
+    clipUpdatedInSettle = false;
     const ping = framePing;
     const wasDirty = dirty;
     framePing = false;
@@ -1975,9 +2059,14 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       clearLastKeyKind();
       return;
     }
-    if (wasDirty) measureAndApply(documentRef.activeElement, ping);
-    else settleCheck();
+    let updatedClip = false;
+    if (wasDirty) {
+      measureAndApply(documentRef.activeElement, ping);
+    } else {
+      updatedClip = settleCheck();
+    }
     continueSettle();
+    if (!wasDirty && updatedClip && frame) clipUpdatedInSettle = true;
   };
 
   function requestFrame() {
@@ -2116,29 +2205,47 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       if (item?.target && item.target === followedFlow) flowMoved = true;
       if (item?.target && followedClips.has(item.target)) clipResized = true;
     }
-    if (clipResized) {
-      painter.invalidateClip?.();
-    }
     if (!entry) {
-      if (clipResized && documentRef.activeElement === followed) {
+      if (documentRef.activeElement !== followed) {
+        if (clipResized) painter.invalidateClip?.();
+        return;
+      }
+      if (!flowMoved && !clipResized) return;
+      // The content or clip around the field changed size: one box read, and
+      // a full measure only if the field's own box changed.
+      if (!sameBox(followed.getBoundingClientRect(), followedBox)) {
+        if (clipResized) painter.invalidateClip?.();
         invalidateHitTest();
         measureAndApply(followed, false);
         return;
       }
-      // The content around the field changed size: one box read, and a
-      // measure only if the field itself moved.
-      if (!flowMoved || documentRef.activeElement !== followed) return;
-      if (sameBox(followed.getBoundingClientRect(), followedBox)) return;
-      invalidateHitTest();
-      measureAndApply(followed, false);
+      if (clipResized) {
+        if (clipUpdatedInSettle) {
+          clipUpdatedInSettle = false;
+          return;
+        }
+        reapplyClip(followed);
+      }
       return;
     }
     const size = entry.borderBoxSize?.[0] || entry.borderBoxSize;
     const box = followedBox;
     const widthSame = !!(size && box) && sameSize(size.inlineSize, box.width);
-    if (!clipResized && widthSame && sameSize(size.blockSize, box.height)) return;
+    const heightSame = !!(size && box) && sameSize(size.blockSize, box.height);
+    if (widthSame && heightSame) {
+      if (clipResized) {
+        if (clipUpdatedInSettle) {
+          clipUpdatedInSettle = false;
+          return;
+        }
+        if (documentRef.activeElement === followed) reapplyClip(followed);
+        else painter.invalidateClip?.();
+      }
+      return;
+    }
     // A new width can rewrap the mirror, so copy the host's style again.
     if (!widthSame) measurer.invalidate?.();
+    if (clipResized) painter.invalidateClip?.();
     if (documentRef.activeElement !== followed) return;
     invalidateHitTest();
     measureAndApply(followed, false);
@@ -2151,6 +2258,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   const clock = () => (typeof perf?.now === "function" ? perf.now() : Date.now());
   let settleUntil = 0;
   let settleStable = 0;
+  let clipUpdatedInSettle = false;
 
   const sameBox = (a, b) =>
     !!(a && b) && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
@@ -2158,6 +2266,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   const stopSettle = () => {
     settleUntil = 0;
     settleStable = 0;
+    clipUpdatedInSettle = false;
   };
 
   const settleCheck = () => {
@@ -2167,41 +2276,42 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         blockedTarget = null;
         if (active && active.isConnected === false) release();
         else stopSettle();
-        return;
+        return false;
       }
       resolveHostContext(target);
-      if (isCoveredByPanelCached(documentRef, layerTop, layerInStudio, layerInModal)) return;
+      if (isCoveredByPanelCached(documentRef, layerTop, layerInStudio, layerInModal)) return false;
       if (!layerTop && paletteOpen && !layerInPalette) {
         if (paletteTrustQuery) paletteOpen = readPaletteOpen();
-        if (paletteOpen) return;
+        if (paletteOpen) return false;
       }
       blockedTarget = null;
       settleStable = 0;
       invalidateHitTest();
       measureAndApply(target, true);
-      return;
+      return true;
     }
     if (!followed || documentRef.activeElement !== followed) {
       stopSettle();
-      return;
+      return false;
     }
     if (followed.isConnected === false) {
       release();
-      return;
+      return false;
     }
     if (sameBox(followed.getBoundingClientRect(), followedBox)) {
       if (occluded && occludedPoint && !isOccludedAtPoint(followed, occludedPoint.x, occludedPoint.y, layerHitRoot || resolveHitRoot(followed, documentRef))) {
         settleStable = 0;
         invalidateHitTest();
         measureAndApply(followed, false);
-        return;
+        return true;
       }
       settleStable += 1;
-      return;
+      return false;
     }
     settleStable = 0;
     invalidateHitTest();
     measureAndApply(followed, false);
+    return true;
   };
 
   const continueSettle = () => {
@@ -2827,6 +2937,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     occludedPoint = null;
     measuredColorEl = null;
     measuredColor = "";
+    lastMeasuredRect = null;
     windowBlurred = false;
     for (const [type, fn, capture] of docListeners) {
       documentRef.removeEventListener(type, fn, capture);
