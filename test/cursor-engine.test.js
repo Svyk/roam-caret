@@ -196,3 +196,88 @@ test("D7: canvas painters draw glow whenever glow is on (without crtEffect), and
     assert.equal(drawn[0].shadowBlur, 0, `${variant.cursorStyle}: glow off sets no shadowBlur`);
   }
 });
+
+test("D8: idle Stardust and Idle fade arm one wake timer when blinking is off, pick earliest, clear on activity/stop, and park once done", () => {
+  const { engine, set } = makeEngine({
+    blinkingEnabled: false,
+    stardustEnabled: true,
+    stardustAlwaysOn: false,
+    stardustDelayMs: 2000,
+    idleFadeEnabled: true,
+    idleFadeDelayMs: 4000,
+    torchEffect: false,
+  });
+  const target = { addEventListener() {}, removeEventListener() {} };
+  engine._doc = { ...target, defaultView: { ...target, visualViewport: target } };
+  engine.canvasWrapper = { isConnected: true, style: {}, remove() {} };
+
+  let now = 1000;
+  const origNow = performance.now;
+  const timers = [];
+  const cleared = [];
+  const saved = {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  };
+  let rafFn = null;
+  performance.now = () => now;
+  globalThis.setTimeout = (fn, ms) => (timers.push({ fn, ms }), timers.length);
+  globalThis.clearTimeout = (id) => cleared.push(id);
+  globalThis.requestAnimationFrame = (fn) => ((rafFn = fn), 1);
+  globalThis.cancelAnimationFrame = () => {};
+
+  try {
+    engine.frame = () => {
+      engine._canvasGear = "idle";
+    };
+    engine.start();
+    set(5, 3);
+    engine.updateActivePoint();
+    engine._lastActivityT = 1000;
+
+    // At 1.2s after activity, both Stardust (2s) and Idle fade (4s) are pending: one timer for Stardust (~804ms).
+    now = 2200;
+    rafFn();
+    assert.equal(engine._parked, false);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 804, "picks earliest pending idle start (Stardust before Idle fade)");
+
+    // Activity clears the timer.
+    engine.markActivity();
+    assert.deepEqual(cleared, [1], "activity clears pending idle timer");
+    assert.equal(engine._canvasIdleT, 0);
+
+    // Only Idle fade enabled: schedules timer to fade ramp start (delay - 120 = 3880ms from activity).
+    timers.length = 0;
+    cleared.length = 0;
+    engine.settings = { ...engine.settings, stardustEnabled: false };
+    engine._lastActivityT = 1000;
+    now = 2200;
+    rafFn();
+    assert.equal(engine._parked, false);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 2684, "arms timer for Idle fade start");
+
+    // After Idle fade finishes (past delay + 1200ms), no more timers: parks cleanly.
+    timers.length = 0;
+    engine._canvasIdleT = 0;
+    now = 6500;
+    rafFn();
+    assert.equal(engine._parked, true, "parks permanently after idle fade completes");
+    assert.equal(timers.length, 0);
+
+    // Unfocused/no caret parks without arming a timer.
+    engine.lastActive = null;
+    now = 2200;
+    rafFn();
+    assert.equal(engine._parked, true);
+    assert.equal(timers.length, 0);
+
+    engine.stop();
+  } finally {
+    performance.now = origNow;
+    Object.assign(globalThis, saved);
+  }
+});

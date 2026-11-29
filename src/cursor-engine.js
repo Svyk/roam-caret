@@ -2429,6 +2429,28 @@ var CursorEngine = class {
     if (!this.settings.smear) return null;
     return this.smearShape || this.smearQuad;
   }
+  nextIdleWakeMs(now = performance.now()) {
+    if (!this.lastActive || this._suspendCleared) return 0;
+    const s = this.settings;
+    let earliest = 0;
+    const consider = (ms) => {
+      if (ms > 0 && (!earliest || ms < earliest)) earliest = ms;
+    };
+    if (s.blinkingEnabled) {
+      consider(blinkWakeMs(now, Math.max(0, s.blinkSpeed), s.blinkOnOffBalance ?? 0.5));
+    }
+    const idleFor = now - (this._lastActivityT || 0);
+    if (s.stardustEnabled && !s.stardustAlwaysOn) {
+      const delay = Math.max(0, s.stardustDelayMs ?? 2e3);
+      if (idleFor < delay) consider(Math.max(16, Math.ceil(delay - idleFor) + 4));
+    }
+    if (s.idleFadeEnabled) {
+      const delay = Math.max(0, s.idleFadeDelayMs ?? 4e3);
+      const startAt = Math.max(0, delay - 120);
+      if (idleFor <= startAt) consider(Math.max(16, Math.ceil(startAt - idleFor) + 4));
+    }
+    return earliest;
+  }
   /* ---- lifecycle ------------------------------------------------------- */
   start() {
     if (this.active) return;
@@ -2465,16 +2487,18 @@ var CursorEngine = class {
       if (!this.active) return;
       const plan = nextSchedule(this._canvasGear || "hot");
       if (plan.type === "park") {
-        if (this.settings.blinkingEnabled && this.lastActive && !this._suspendCleared) {
-          const ms = blinkWakeMs(performance.now(), Math.max(0, this.settings.blinkSpeed), this.settings.blinkOnOffBalance ?? 0.5);
-          if (ms > 0) {
-            this._parked = false;
-            this._canvasIdleT = setTimeout(() => {
-              this._canvasIdleT = 0;
-              if (this.active) this.canvasRaf = requestAnimationFrame(tick);
-            }, ms);
-            return;
-          }
+        if (this._canvasIdleT) {
+          clearTimeout(this._canvasIdleT);
+          this._canvasIdleT = 0;
+        }
+        const ms = this.nextIdleWakeMs(performance.now());
+        if (ms > 0) {
+          this._parked = false;
+          this._canvasIdleT = setTimeout(() => {
+            this._canvasIdleT = 0;
+            if (this.active) this.canvasRaf = requestAnimationFrame(tick);
+          }, ms);
+          return;
         }
         this._parked = true;
         return;
