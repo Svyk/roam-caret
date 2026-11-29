@@ -79,16 +79,45 @@ export function parseTransformScale(transform) {
   return saw ? { sx, sy } : null;
 }
 
+const CLUSTER_SLICE = 64;
+let defaultSegmenter = null;
+let defaultSegmenterCtor = null;
+
+function createGraphemeSegmenter(win) {
+  const Seg = win && "Intl" in win ? win.Intl?.Segmenter : globalThis.Intl?.Segmenter;
+  if (typeof Seg !== "function") return null;
+  try {
+    return new Seg(undefined, { granularity: "grapheme" });
+  } catch {
+    return null;
+  }
+}
+
+function getDefaultSegmenter() {
+  const Seg = globalThis.Intl?.Segmenter;
+  if (typeof Seg !== "function") return null;
+  if (!defaultSegmenter || defaultSegmenterCtor !== Seg) {
+    defaultSegmenterCtor = Seg;
+    try {
+      defaultSegmenter = new Seg(undefined, { granularity: "grapheme" });
+    } catch {
+      defaultSegmenter = null;
+    }
+  }
+  return defaultSegmenter;
+}
+
 // The letter in the box is the grapheme cluster after the caret. End of text
 // and end of line have none: a width probe must not be drawn as a letter.
-export function nextCaretGlyph(value, index) {
+export function nextCaretGlyph(value, index, segmenter) {
   const text = value == null ? "" : String(value);
   const at = Number(index);
   const i = Number.isFinite(at) ? Math.max(0, Math.min(at, text.length)) : text.length;
   if (i >= text.length) return { glyph: "", hasGlyph: false, atEndOfLine: true };
   const ch = text[i];
   if (ch === "\n" || ch === "\r") return { glyph: "", hasGlyph: false, atEndOfLine: true };
-  const span = charSpanAt(text, i);
+  const seg = segmenter === undefined ? getDefaultSegmenter() : segmenter;
+  const span = charSpanAt(text, i, seg);
   return { glyph: text.slice(span.start, span.end), hasGlyph: true, atEndOfLine: false };
 }
 
@@ -395,10 +424,8 @@ function isClusterExtend(cp) {
   );
 }
 
-// Span of one grapheme cluster at `index` (zero allocation, pure code-point scan).
-// Keeps skin-tone, ZWJ, flag, variation-selector, and combining-mark sequences
-// inside the marker span so Blink shapes and wraps them as one cluster.
-function charSpanAt(text, index) {
+// Fallback code-point scan when Intl.Segmenter is unavailable.
+function scanCharSpanAt(text, index) {
   const len = text.length;
   if (index >= len) return { start: index, end: index };
   const c0 = text.charCodeAt(index);
@@ -431,7 +458,7 @@ function charSpanAt(text, index) {
   return { start: index, end };
 }
 
-function charSpanBefore(text, index) {
+function scanCharSpanBefore(text, index) {
   if (index <= 0) return { start: 0, end: 0 };
   const c = text.charCodeAt(index - 1);
   if (c < 0x0300) return { start: index - 1, end: index };
@@ -471,6 +498,62 @@ function charSpanBefore(text, index) {
   return { start, end: index };
 }
 
+// Span of one grapheme cluster at `index`. ASCII keeps the zero-call fast path;
+// non-ASCII uses the platform's Intl.Segmenter on a short slice around the caret.
+function charSpanAt(text, index, segmenter) {
+  const len = text.length;
+  if (index >= len) return { start: index, end: index };
+  const c0 = text.charCodeAt(index);
+  if (c0 < 0x80 && (index + 1 >= len || text.charCodeAt(index + 1) < 0x80)) {
+    return { start: index, end: index + 1 };
+  }
+  if (segmenter) {
+    let sliceEnd = Math.min(len, index + CLUSTER_SLICE);
+    if (sliceEnd < len) {
+      const last = text.charCodeAt(sliceEnd - 1);
+      if (last >= 0xd800 && last <= 0xdbff) sliceEnd += 1;
+    }
+    const first = segmenter.segment(text.slice(index, sliceEnd)).containing(0);
+    if (first && first.segment.length > 0) {
+      return { start: index, end: index + first.segment.length };
+    }
+  }
+  return scanCharSpanAt(text, index);
+}
+
+function charSpanBefore(text, index, segmenter) {
+  if (index <= 0) return { start: 0, end: 0 };
+  const c = text.charCodeAt(index - 1);
+  if (c < 0x80) return { start: index - 1, end: index };
+  if (segmenter) {
+    let sliceStart = Math.max(0, index - CLUSTER_SLICE);
+    if (sliceStart > 0) {
+      const first = text.charCodeAt(sliceStart);
+      if (first >= 0xdc00 && first <= 0xdfff) sliceStart -= 1;
+    }
+    if (sliceStart > 0 && isRegionalIndicator(text.codePointAt(sliceStart))) {
+      let riBefore = 0;
+      let scan = sliceStart;
+      while (scan >= 2) {
+        const prev = cpStartBefore(text, scan);
+        if (isRegionalIndicator(text.codePointAt(prev))) {
+          riBefore += 1;
+          scan = prev;
+        } else {
+          break;
+        }
+      }
+      if (riBefore % 2 === 1) sliceStart = cpStartBefore(text, sliceStart);
+    }
+    const slice = text.slice(sliceStart, index);
+    const last = segmenter.segment(slice).containing(slice.length - 1);
+    if (last && last.segment.length > 0) {
+      return { start: sliceStart + last.index, end: index };
+    }
+  }
+  return scanCharSpanBefore(text, index);
+}
+
 function measureCharRect(range, textNode, start, end, pickLast) {
   range.setStart(textNode, start);
   range.setEnd(textNode, end);
@@ -481,7 +564,7 @@ function measureCharRect(range, textNode, start, end, pickLast) {
 // rects (no bidi table). Falls back to the element's direction when isolated.
 // When both neighbours exist on the same line and disagree (a bidi run
 // boundary), trust whichever neighbour is physically adjacent.
-function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightPx, fallbackRtl, knownPrev, knownNext) {
+function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightPx, fallbackRtl, knownPrev, knownNext, segmenter) {
   const len = text.length;
   const tol = (lineHeightPx || 19) * 0.5;
   const rectMid = (rect.left + rect.right) * 0.5;
@@ -491,7 +574,7 @@ function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightP
   if (end < len) {
     let rNext = knownNext;
     if (rNext === undefined) {
-      const next = charSpanAt(text, end);
+      const next = charSpanAt(text, end, segmenter);
       rNext = measureCharRect(range, textNode, next.start, next.end, false);
     }
     if (rNext && Math.abs(rNext.top - rect.top) < tol) {
@@ -507,7 +590,7 @@ function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightP
   if (start > 0) {
     let rPrev = knownPrev;
     if (rPrev === undefined) {
-      const prev = charSpanBefore(text, start);
+      const prev = charSpanBefore(text, start, segmenter);
       rPrev = measureCharRect(range, textNode, prev.start, prev.end, true);
     }
     if (rPrev && Math.abs(rPrev.top - rect.top) < tol) {
@@ -534,28 +617,28 @@ function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightP
 // phantom trailing row. When `checkUpstream` is true and 0 < localPos < len,
 // also measures the preceding character so a two-place soft-wrap boundary
 // (end of line N vs start of line N+1) exposes both placements.
-function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, checkUpstream, hasRtl) {
+function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, checkUpstream, hasRtl, segmenter) {
   const len = text.length;
   const tol = (lineHeightPx || 19) * 0.5;
   if (localPos < len) {
-    const nextSpan = charSpanAt(text, localPos);
+    const nextSpan = charSpanAt(text, localPos, segmenter);
     const rNext = measureCharRect(range, textNode, nextSpan.start, nextSpan.end, false);
     if (rNext) {
       let rPrev = null;
       let prevSpan = null;
       if (checkUpstream && localPos > 0) {
-        prevSpan = charSpanBefore(text, localPos);
+        prevSpan = charSpanBefore(text, localPos, segmenter);
         rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
         let steps = 0;
         while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
-          prevSpan = charSpanBefore(text, prevSpan.start);
+          prevSpan = charSpanBefore(text, prevSpan.start, segmenter);
           rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
         }
       }
       const nextRtl = hasRtl
         ? isCharRtlFromRange(
             range, textNode, text, nextSpan.start, nextSpan.end, rNext, lineHeightPx, isRtl,
-            checkUpstream ? rPrev : undefined, undefined,
+            checkUpstream ? rPrev : undefined, undefined, segmenter,
           )
         : false;
       const downstream = {
@@ -567,7 +650,7 @@ function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, c
         const prevRtl = hasRtl
           ? isCharRtlFromRange(
               range, textNode, text, prevSpan.start, prevSpan.end, rPrev, lineHeightPx, isRtl,
-              undefined, rNext,
+              undefined, rNext, segmenter,
             )
           : false;
         return {
@@ -584,18 +667,18 @@ function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, c
     }
   }
   if (localPos > 0) {
-    let prevSpan = charSpanBefore(text, localPos);
+    let prevSpan = charSpanBefore(text, localPos, segmenter);
     let rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
     let steps = 0;
     while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
-      prevSpan = charSpanBefore(text, prevSpan.start);
+      prevSpan = charSpanBefore(text, prevSpan.start, segmenter);
       rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
     }
     if (rPrev) {
       const prevRtl = hasRtl
         ? isCharRtlFromRange(
             range, textNode, text, prevSpan.start, prevSpan.end, rPrev, lineHeightPx, isRtl,
-            undefined, undefined,
+            undefined, undefined, segmenter,
           )
         : false;
       return {
@@ -704,6 +787,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   let latestRect = null;
   let markerMode = "inline";
   let caretRange = null;
+  let graphemeSegmenter = createGraphemeSegmenter(windowRef);
   let disposed = false;
 
   const mirror = documentRef.createElement("div");
@@ -922,7 +1006,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     // Phase 2: write the mirror (style copy if needed, text nodes, marker).
     if (stylePatch) writeHostStyle(stylePatch);
 
-    const glyphInfo = nextCaretGlyph(value, start);
+    const glyphInfo = nextCaretGlyph(value, start, graphemeSegmenter);
     const split = !metrics.singleLine && start > 0 ? value.lastIndexOf("\n", start - 1) : -1;
     const lineStart = split < 0 ? 0 : split + 1;
     const localPos = start - lineStart;
@@ -964,11 +1048,16 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       // Falls back to Range when RTL characters are present (inline offsetLeft
       // is always the left edge, whereas RTL carets sit on the right edge).
       linePrefix = value.slice(lineStart, start);
-      const span = charSpanAt(value, start);
-      const markerChar = value.slice(span.start, span.end);
-      let wordEnd = span.end;
+      const markerChar = glyphInfo.hasGlyph
+        ? glyphInfo.glyph
+        : (() => {
+            const span = charSpanAt(value, start, graphemeSegmenter);
+            return value.slice(span.start, span.end);
+          })();
+      const markerEnd = start + markerChar.length;
+      let wordEnd = markerEnd;
       while (wordEnd < value.length && !isBreakingSpace(value.charCodeAt(wordEnd))) wordEnd += 1;
-      const wordTail = value.slice(span.end, wordEnd);
+      const wordTail = value.slice(markerEnd, wordEnd);
       hasRtl = metrics.isRtl || HAS_RTL_RE.test(linePrefix) || HAS_RTL_RE.test(markerChar) || HAS_RTL_RE.test(wordTail);
       if (hasRtl && !!setLine.node && typeof documentRef.createRange === "function") {
         const nextNl = value.indexOf("\n", start);
@@ -1016,7 +1105,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       if (!caretRange) caretRange = documentRef.createRange();
       const mirrorRect = mirror.getBoundingClientRect?.();
       const pos = measureRangePos(
-        caretRange, setLine.node, lineText, localPos, metrics.isRtl, metrics.lineHeightPx, checkUpstream, hasRtl,
+        caretRange, setLine.node, lineText, localPos, metrics.isRtl, metrics.lineHeightPx, checkUpstream, hasRtl, graphemeSegmenter,
       );
       if (!mirrorRect || !pos) return null;
       const toLocal = (p) => ({
@@ -1123,11 +1212,11 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           if (!caretRange) caretRange = documentRef.createRange();
           const mirrorRect = mirror.getBoundingClientRect?.();
           if (!mirrorRect) return null;
-          let prevSpan = charSpanBefore(linePrefix, localPos);
+          let prevSpan = charSpanBefore(linePrefix, localPos, graphemeSegmenter);
           let rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
           let steps = 0;
           while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
-            prevSpan = charSpanBefore(linePrefix, prevSpan.start);
+            prevSpan = charSpanBefore(linePrefix, prevSpan.start, graphemeSegmenter);
             rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
           }
           if (!rPrev) return null;
@@ -1270,6 +1359,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       metrics = null;
       latestRect = null;
       caretRange = null;
+      graphemeSegmenter = null;
       for (const { target, type, fn, options } of themeListeners) {
         try {
           target?.removeEventListener?.(type, fn, options);

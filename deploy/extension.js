@@ -1584,14 +1584,37 @@ function parseTransformScale(transform) {
   }
   return saw ? { sx, sy } : null;
 }
-function nextCaretGlyph(value, index) {
+function createGraphemeSegmenter(win) {
+  const Seg = win && "Intl" in win ? win.Intl?.Segmenter : globalThis.Intl?.Segmenter;
+  if (typeof Seg !== "function") return null;
+  try {
+    return new Seg(void 0, { granularity: "grapheme" });
+  } catch {
+    return null;
+  }
+}
+function getDefaultSegmenter() {
+  const Seg = globalThis.Intl?.Segmenter;
+  if (typeof Seg !== "function") return null;
+  if (!defaultSegmenter || defaultSegmenterCtor !== Seg) {
+    defaultSegmenterCtor = Seg;
+    try {
+      defaultSegmenter = new Seg(void 0, { granularity: "grapheme" });
+    } catch {
+      defaultSegmenter = null;
+    }
+  }
+  return defaultSegmenter;
+}
+function nextCaretGlyph(value, index, segmenter) {
   const text = value == null ? "" : String(value);
   const at = Number(index);
   const i = Number.isFinite(at) ? Math.max(0, Math.min(at, text.length)) : text.length;
   if (i >= text.length) return { glyph: "", hasGlyph: false, atEndOfLine: true };
   const ch = text[i];
   if (ch === "\n" || ch === "\r") return { glyph: "", hasGlyph: false, atEndOfLine: true };
-  const span = charSpanAt(text, i);
+  const seg = segmenter === void 0 ? getDefaultSegmenter() : segmenter;
+  const span = charSpanAt(text, i, seg);
   return { glyph: text.slice(span.start, span.end), hasGlyph: true, atEndOfLine: false };
 }
 function endOfLineMarker({
@@ -1804,7 +1827,7 @@ function isRegionalIndicator(cp) {
 function isClusterExtend(cp) {
   return cp >= 768 && cp <= 879 || cp >= 1155 && cp <= 1161 || cp >= 1425 && cp <= 1469 || cp === 1471 || cp === 1473 || cp === 1474 || cp === 1476 || cp === 1477 || cp === 1479 || cp >= 1552 && cp <= 1562 || cp >= 1611 && cp <= 1631 || cp === 1648 || cp >= 6832 && cp <= 6911 || cp >= 7616 && cp <= 7679 || cp >= 8400 && cp <= 8447 || cp >= 65024 && cp <= 65039 || cp >= 65056 && cp <= 65071 || cp >= 127995 && cp <= 127999 || cp >= 917536 && cp <= 917631 || cp >= 917760 && cp <= 917999;
 }
-function charSpanAt(text, index) {
+function scanCharSpanAt(text, index) {
   const len = text.length;
   if (index >= len) return { start: index, end: index };
   const c0 = text.charCodeAt(index);
@@ -1836,7 +1859,7 @@ function charSpanAt(text, index) {
   }
   return { start: index, end };
 }
-function charSpanBefore(text, index) {
+function scanCharSpanBefore(text, index) {
   if (index <= 0) return { start: 0, end: 0 };
   const c = text.charCodeAt(index - 1);
   if (c < 768) return { start: index - 1, end: index };
@@ -1875,12 +1898,64 @@ function charSpanBefore(text, index) {
   }
   return { start, end: index };
 }
+function charSpanAt(text, index, segmenter) {
+  const len = text.length;
+  if (index >= len) return { start: index, end: index };
+  const c0 = text.charCodeAt(index);
+  if (c0 < 128 && (index + 1 >= len || text.charCodeAt(index + 1) < 128)) {
+    return { start: index, end: index + 1 };
+  }
+  if (segmenter) {
+    let sliceEnd = Math.min(len, index + CLUSTER_SLICE);
+    if (sliceEnd < len) {
+      const last = text.charCodeAt(sliceEnd - 1);
+      if (last >= 55296 && last <= 56319) sliceEnd += 1;
+    }
+    const first = segmenter.segment(text.slice(index, sliceEnd)).containing(0);
+    if (first && first.segment.length > 0) {
+      return { start: index, end: index + first.segment.length };
+    }
+  }
+  return scanCharSpanAt(text, index);
+}
+function charSpanBefore(text, index, segmenter) {
+  if (index <= 0) return { start: 0, end: 0 };
+  const c = text.charCodeAt(index - 1);
+  if (c < 128) return { start: index - 1, end: index };
+  if (segmenter) {
+    let sliceStart = Math.max(0, index - CLUSTER_SLICE);
+    if (sliceStart > 0) {
+      const first = text.charCodeAt(sliceStart);
+      if (first >= 56320 && first <= 57343) sliceStart -= 1;
+    }
+    if (sliceStart > 0 && isRegionalIndicator(text.codePointAt(sliceStart))) {
+      let riBefore = 0;
+      let scan = sliceStart;
+      while (scan >= 2) {
+        const prev = cpStartBefore(text, scan);
+        if (isRegionalIndicator(text.codePointAt(prev))) {
+          riBefore += 1;
+          scan = prev;
+        } else {
+          break;
+        }
+      }
+      if (riBefore % 2 === 1) sliceStart = cpStartBefore(text, sliceStart);
+    }
+    const slice = text.slice(sliceStart, index);
+    const last = segmenter.segment(slice).containing(slice.length - 1);
+    if (last && last.segment.length > 0) {
+      return { start: sliceStart + last.index, end: index };
+    }
+  }
+  return scanCharSpanBefore(text, index);
+}
 function measureCharRect(range, textNode, start, end, pickLast) {
   range.setStart(textNode, start);
   range.setEnd(textNode, end);
   return rangeRectFor(range, pickLast);
 }
-function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightPx, fallbackRtl, knownPrev, knownNext) {
+function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightPx, fallbackRtl, knownPrev, knownNext, segmenter) {
   const len = text.length;
   const tol = (lineHeightPx || 19) * 0.5;
   const rectMid = (rect.left + rect.right) * 0.5;
@@ -1889,7 +1964,7 @@ function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightP
   if (end < len) {
     let rNext = knownNext;
     if (rNext === void 0) {
-      const next = charSpanAt(text, end);
+      const next = charSpanAt(text, end, segmenter);
       rNext = measureCharRect(range, textNode, next.start, next.end, false);
     }
     if (rNext && Math.abs(rNext.top - rect.top) < tol) {
@@ -1905,7 +1980,7 @@ function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightP
   if (start > 0) {
     let rPrev = knownPrev;
     if (rPrev === void 0) {
-      const prev = charSpanBefore(text, start);
+      const prev = charSpanBefore(text, start, segmenter);
       rPrev = measureCharRect(range, textNode, prev.start, prev.end, true);
     }
     if (rPrev && Math.abs(rPrev.top - rect.top) < tol) {
@@ -1926,21 +2001,21 @@ function isCharRtlFromRange(range, textNode, text, start, end, rect, lineHeightP
   if (prevSaysRtl !== null) return prevSaysRtl;
   return fallbackRtl;
 }
-function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, checkUpstream, hasRtl) {
+function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, checkUpstream, hasRtl, segmenter) {
   const len = text.length;
   const tol = (lineHeightPx || 19) * 0.5;
   if (localPos < len) {
-    const nextSpan = charSpanAt(text, localPos);
+    const nextSpan = charSpanAt(text, localPos, segmenter);
     const rNext = measureCharRect(range, textNode, nextSpan.start, nextSpan.end, false);
     if (rNext) {
       let rPrev = null;
       let prevSpan = null;
       if (checkUpstream && localPos > 0) {
-        prevSpan = charSpanBefore(text, localPos);
+        prevSpan = charSpanBefore(text, localPos, segmenter);
         rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
         let steps = 0;
         while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
-          prevSpan = charSpanBefore(text, prevSpan.start);
+          prevSpan = charSpanBefore(text, prevSpan.start, segmenter);
           rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
         }
       }
@@ -1954,7 +2029,8 @@ function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, c
         lineHeightPx,
         isRtl,
         checkUpstream ? rPrev : void 0,
-        void 0
+        void 0,
+        segmenter
       ) : false;
       const downstream = {
         left: nextRtl ? rNext.right : rNext.left,
@@ -1972,7 +2048,8 @@ function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, c
           lineHeightPx,
           isRtl,
           void 0,
-          rNext
+          rNext,
+          segmenter
         ) : false;
         return {
           downstream,
@@ -1988,11 +2065,11 @@ function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, c
     }
   }
   if (localPos > 0) {
-    let prevSpan = charSpanBefore(text, localPos);
+    let prevSpan = charSpanBefore(text, localPos, segmenter);
     let rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
     let steps = 0;
     while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
-      prevSpan = charSpanBefore(text, prevSpan.start);
+      prevSpan = charSpanBefore(text, prevSpan.start, segmenter);
       rPrev = measureCharRect(range, textNode, prevSpan.start, prevSpan.end, true);
     }
     if (rPrev) {
@@ -2006,7 +2083,8 @@ function measureRangePos(range, textNode, text, localPos, isRtl, lineHeightPx, c
         lineHeightPx,
         isRtl,
         void 0,
-        void 0
+        void 0,
+        segmenter
       ) : false;
       return {
         downstream: {
@@ -2100,6 +2178,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   let latestRect = null;
   let markerMode = "inline";
   let caretRange = null;
+  let graphemeSegmenter = createGraphemeSegmenter(windowRef);
   let disposed = false;
   const mirror = documentRef.createElement("div");
   const style = mirror.style;
@@ -2267,7 +2346,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     cachedOffsetW = nextOffsetW;
     cachedClientW = nextClientW;
     if (stylePatch) writeHostStyle(stylePatch);
-    const glyphInfo = nextCaretGlyph(value, start);
+    const glyphInfo = nextCaretGlyph(value, start, graphemeSegmenter);
     const split = !metrics.singleLine && start > 0 ? value.lastIndexOf("\n", start - 1) : -1;
     const lineStart = split < 0 ? 0 : split + 1;
     const localPos = start - lineStart;
@@ -2301,11 +2380,14 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       }
     } else if (!metrics.singleLine && localPos > 0 && !atParagraphEnd) {
       linePrefix = value.slice(lineStart, start);
-      const span = charSpanAt(value, start);
-      const markerChar = value.slice(span.start, span.end);
-      let wordEnd = span.end;
+      const markerChar = glyphInfo.hasGlyph ? glyphInfo.glyph : (() => {
+        const span = charSpanAt(value, start, graphemeSegmenter);
+        return value.slice(span.start, span.end);
+      })();
+      const markerEnd = start + markerChar.length;
+      let wordEnd = markerEnd;
       while (wordEnd < value.length && !isBreakingSpace(value.charCodeAt(wordEnd))) wordEnd += 1;
-      const wordTail = value.slice(span.end, wordEnd);
+      const wordTail = value.slice(markerEnd, wordEnd);
       hasRtl = metrics.isRtl || HAS_RTL_RE.test(linePrefix) || HAS_RTL_RE.test(markerChar) || HAS_RTL_RE.test(wordTail);
       if (hasRtl && !!setLine.node && typeof documentRef.createRange === "function") {
         const nextNl = value.indexOf("\n", start);
@@ -2349,7 +2431,8 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         metrics.isRtl,
         metrics.lineHeightPx,
         checkUpstream,
-        hasRtl
+        hasRtl,
+        graphemeSegmenter
       );
       if (!mirrorRect || !pos) return null;
       const toLocal = (p) => ({
@@ -2447,11 +2530,11 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           if (!caretRange) caretRange = documentRef.createRange();
           const mirrorRect = mirror.getBoundingClientRect?.();
           if (!mirrorRect) return null;
-          let prevSpan = charSpanBefore(linePrefix, localPos);
+          let prevSpan = charSpanBefore(linePrefix, localPos, graphemeSegmenter);
           let rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
           let steps = 0;
           while (!rPrev && prevSpan.start > 0 && steps++ < 8) {
-            prevSpan = charSpanBefore(linePrefix, prevSpan.start);
+            prevSpan = charSpanBefore(linePrefix, prevSpan.start, graphemeSegmenter);
             rPrev = measureCharRect(caretRange, setLine.node, prevSpan.start, prevSpan.end, true);
           }
           if (!rPrev) return null;
@@ -2593,6 +2676,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       metrics = null;
       latestRect = null;
       caretRange = null;
+      graphemeSegmenter = null;
       for (const { target, type, fn, options } of themeListeners) {
         try {
           target?.removeEventListener?.(type, fn, options);
@@ -2609,7 +2693,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     }
   };
 }
-var MARKER_CHAR, INPUT_LINE_EM, INPUT_TEXT_EM, SKIP_HOST_SELECTOR, HAS_RTL_RE, MIRROR_PROPERTIES, NO_ANCESTOR_SCALE;
+var MARKER_CHAR, INPUT_LINE_EM, INPUT_TEXT_EM, SKIP_HOST_SELECTOR, HAS_RTL_RE, CLUSTER_SLICE, defaultSegmenter, defaultSegmenterCtor, MIRROR_PROPERTIES, NO_ANCESTOR_SCALE;
 var init_caret_measure = __esm({
   "src/caret-measure.js"() {
     MARKER_CHAR = "​";
@@ -2617,6 +2701,9 @@ var init_caret_measure = __esm({
     INPUT_TEXT_EM = 1.2;
     SKIP_HOST_SELECTOR = ".rg-root";
     HAS_RTL_RE = /[\u0590-\u08ff\u200f\ufb1d-\ufdff\ufe70-\ufeff]/;
+    CLUSTER_SLICE = 64;
+    defaultSegmenter = null;
+    defaultSegmenterCtor = null;
     MIRROR_PROPERTIES = Object.freeze([
       "boxSizing",
       "width",

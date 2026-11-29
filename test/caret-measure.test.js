@@ -2196,3 +2196,120 @@ test("R5-3 & R5-5: emoji/combining clusters stay whole in marker & nextCaretGlyp
 
   measurer.dispose();
 });
+
+test("R6-3: one Intl.Segmenter handles Hangul, Devanagari, and emoji on a short slice with zero calls on ASCII and fallback scan when missing", () => {
+  const RealSegmenter = Intl.Segmenter;
+  let ctorCalls = 0;
+  const segmentedInputs = [];
+  class SpySegmenter {
+    constructor(locale, opts) {
+      ctorCalls += 1;
+      assert.equal(locale, undefined);
+      assert.deepEqual(opts, { granularity: "grapheme" });
+      this._inner = new RealSegmenter(locale, opts);
+    }
+    segment(str) {
+      segmentedInputs.push(str);
+      return this._inner.segment(str);
+    }
+  }
+
+  const makeEnv = (intlObj) => {
+    const { doc, body } = createFakeDoc();
+    addTextNodeSupport(doc);
+    const win = {
+      devicePixelRatio: 1,
+      Intl: intlObj,
+      getComputedStyle: () => ({
+        ...fakeComputed(),
+        boxSizing: "border-box",
+        width: "200px",
+        borderLeftWidth: "0px",
+        borderRightWidth: "0px",
+        paddingLeft: "0px",
+        paddingRight: "0px",
+        paddingTop: "0px",
+        fontSize: "16px",
+        lineHeight: "20px",
+        textAlign: "left",
+        direction: "ltr",
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    return { doc, win, body };
+  };
+
+  const { doc, win, body } = makeEnv({ Segmenter: SpySegmenter });
+  const measurer = createCaretMeasurer({ doc, win });
+  assert.equal(ctorCalls, 1, "creates exactly one Intl.Segmenter when the measurer is created");
+
+  const mirror = body.children[0];
+  const lineBlock = mirror.children[1];
+  const [, marker, suffixNode] = lineBlock.children;
+
+  const field = fakeTextEl(doc, {
+    tagName: "TEXTAREA",
+    value: "",
+    selectionStart: 0,
+    box: { left: 100, top: 50, width: 200, height: 80 },
+  });
+
+  // 1. Pure ASCII takes the fast path with zero segmenter calls and zero extra constructions.
+  field.value = "a".repeat(2000) + " hello world " + "b".repeat(2000);
+  for (const idx of [0, 50, 2005, field.value.length - 1, field.value.length]) {
+    field.selectionStart = idx;
+    const r = measurer.measure(field, { verified: true });
+    assert.ok(r);
+  }
+  assert.equal(segmentedInputs.length, 0, "ASCII fast path makes 0 segmenter.segment() calls");
+  assert.equal(ctorCalls, 1, "no per-key segmenter construction");
+
+  // 2. Hangul NFD (L+V+T and LV+T), Devanagari conjunct + vowel sign, and Round 5 emoji cases
+  //    all pass through the single segmenter on a short slice (never the whole paragraph).
+  const longPad = "x".repeat(500);
+  const cases = [
+    { label: "Hangul NFD L+V+T", cluster: "\u1112\u1161\u11AB", tail: "\u1100\u1173\u11AF" },
+    { label: "Hangul LV+T", cluster: "\uD558\u11AB", tail: "글" },
+    { label: "Devanagari ksha", cluster: "\u0915\u094D\u0937", tail: "a" },
+    { label: "Devanagari vowel sign", cluster: "\u0915\u093E", tail: "m" },
+    { label: "skin-tone emoji", cluster: "\uD83D\uDC4D\uD83C\uDFFD", tail: "!" },
+    { label: "ZWJ family", cluster: "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66", tail: "z" },
+    { label: "flag", cluster: "\uD83C\uDDFA\uD83C\uDDF8", tail: "a" },
+    { label: "variation selector", cluster: "\u2764\uFE0F", tail: "!" },
+    { label: "keycap", cluster: "1\uFE0F\u20E3", tail: "x" },
+    { label: "combining marks", cluster: "e" + "\u0301".repeat(5), tail: "y" },
+  ];
+  for (const c of cases) {
+    segmentedInputs.length = 0;
+    const full = `${longPad} ${c.cluster}${c.tail} ${longPad}`;
+    const pos = longPad.length + 1;
+    field.value = full;
+    field.selectionStart = pos;
+    const r = measurer.measure(field, { verified: true });
+    assert.equal(r.glyph, c.cluster, `${c.label}: Box glyph is whole cluster`);
+    assert.equal(marker.children[0].data, c.cluster, `${c.label}: marker holds whole cluster`);
+    assert.equal(suffixNode.children[0].data, c.tail, `${c.label}: suffixNode starts after cluster`);
+    assert.equal(segmentedInputs.length, 1, `${c.label}: calls segmenter once (not duplicated)`);
+    assert.ok(segmentedInputs[0].length <= 65, `${c.label}: slice length (${segmentedInputs[0].length}) <= 65, never whole ${full.length}-char paragraph`);
+    assert.equal(nextCaretGlyph(c.cluster + c.tail, 0).glyph, c.cluster, `${c.label}: standalone nextCaretGlyph matches`);
+  }
+  assert.equal(ctorCalls, 1, "still only the single segmenter created at init");
+  measurer.dispose();
+
+  // 3. Fallback when Intl.Segmenter is missing keeps Round 5 emoji/combining scan working.
+  const fbDom = makeEnv({});
+  const fbMeasurer = createCaretMeasurer({ doc: fbDom.doc, win: fbDom.win });
+  const fbField = fakeTextEl(fbDom.doc, {
+    tagName: "TEXTAREA",
+    value: "hi \uD83D\uDC4D\uD83C\uDFFD\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67!",
+    selectionStart: 3,
+    box: { left: 100, top: 50, width: 200, height: 80 },
+  });
+  const fbRect = fbMeasurer.measure(fbField, { verified: true });
+  assert.equal(fbRect.glyph, "\uD83D\uDC4D\uD83C\uDFFD", "fallback scan still keeps skin-tone emoji whole when Intl.Segmenter is missing");
+  fbField.selectionStart = 7;
+  const fbZwj = fbMeasurer.measure(fbField, { verified: true });
+  assert.equal(fbZwj.glyph, "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67", "fallback scan still keeps ZWJ sequence whole");
+  fbMeasurer.dispose();
+});
