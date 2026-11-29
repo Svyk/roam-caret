@@ -2993,6 +2993,92 @@ test("Part A: selectionColorEnabled applies selection colour (with opacity) in n
   }
 });
 
+test("F2: low-alpha selection blends over theme surface for text contrast, and gradient first stop drives selection and compose caret when selectionColorEnabled is off", () => {
+  for (const mode of ["native", "lite", "canvas"]) {
+    const env = createFakeEnv();
+    env.documentElement.classList.add("bp3-dark");
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    let settings = {
+      ...DEFAULTS,
+      cursorStyle: mode === "native" ? "Line" : "Box",
+      glow: mode !== "native",
+      smoothEnabled: mode === "canvas",
+      colorDark: "#39ff14",
+      colorLight: "#112233",
+      gradientEnabled: false,
+      gradientDark1: "#ff2e88",
+      gradientLight1: "#0077cc",
+      selectionColorEnabled: true,
+      selectionColorDark: "#ffd166",
+      selectionColorLight: "#111111",
+      cursorOpacity: 0.15,
+    };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "native"
+      ? installNativeCaret({ doc: env.doc, win: env.win, getSettings: () => settings })
+      : mode === "lite"
+        ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+        : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+
+    const field = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    field.value = "abcdef";
+    field.selectionStart = 0;
+    field.selectionEnd = 4;
+    env.doc.activeElement = field;
+    env.fireDoc("focusin", { target: field });
+    raf.flush();
+
+    // Dark theme + low opacity bright yellow (#ffd166 at 0.15): blended surface is dark, so text stays light!
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "rgba(255, 209, 102, 0.15)", `${mode}: low-alpha dark selection bg`);
+    const darkSelText = field.style.getPropertyValue("--cs-selection-text");
+    assert.notEqual(darkSelText, "rgb(0, 0, 0)", `${mode}: dark low-alpha text must not be black`);
+    assert.notEqual(darkSelText, "rgb(30, 23, 18)", `${mode}: dark low-alpha text must not invert to near-black`);
+    const darkRgb = darkSelText.match(/\d+/g).map(Number);
+    assert.ok(darkRgb[0] > 200 && darkRgb[1] > 200 && darkRgb[2] > 200, `${mode}: dark low-alpha text stays bright (${darkSelText})`);
+
+    // Light theme + low opacity dark highlight (#111111 at 0.15): blended surface is light, so text stays dark!
+    env.documentElement.classList.remove("bp3-dark");
+    ctrl.refresh();
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "rgba(17, 17, 17, 0.15)", `${mode}: low-alpha light selection bg`);
+    const lightSelText = field.style.getPropertyValue("--cs-selection-text");
+    const lightRgb = lightSelText.match(/\d+/g).map(Number);
+    assert.ok(lightRgb[0] < 60 && lightRgb[1] < 60 && lightRgb[2] < 60, `${mode}: light low-alpha text stays dark (${lightSelText})`);
+
+    // Gradient on + selectionColorEnabled off: uses gradient's first stop for the theme (and selectionColorEnabled still wins when on).
+    env.documentElement.classList.add("bp3-dark");
+    settings = { ...settings, cursorOpacity: 1, gradientEnabled: true, selectionColorEnabled: false };
+    ctrl.refresh();
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "#ff2e88", `${mode}: dark gradient first stop drives selection`);
+
+    env.documentElement.classList.remove("bp3-dark");
+    ctrl.refresh();
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "#0077cc", `${mode}: light gradient first stop drives selection`);
+
+    // Selection colour enabled beats gradient first stop.
+    settings = { ...settings, selectionColorEnabled: true };
+    ctrl.refresh();
+    raf.flush();
+    assert.equal(field.style.getPropertyValue("--cs-selection"), "#111111", `${mode}: selectionColorEnabled overrides gradient first stop`);
+
+    // IME compose caret in lite/canvas uses gradient first stop when gradientEnabled is on.
+    if (mode !== "native") {
+      env.documentElement.classList.add("bp3-dark");
+      settings = { ...settings, selectionColorEnabled: false };
+      field.selectionStart = 2;
+      field.selectionEnd = 2;
+      env.fireDoc("compositionstart", { target: field });
+      assert.equal(field.style.getPropertyValue("caret-color"), "#ff2e88", `${mode}: IME compose caret uses gradient first stop`);
+      env.fireDoc("compositionend", { target: field });
+    }
+
+    ctrl.dispose();
+  }
+});
+
 test("Part B2: occlusion guard checks elementFromPoint on field's root once per update, falls back when covered, recovers without a key, and skips probe when blocked", () => {
   for (const mode of ["lite", "canvas"]) {
     const env = createFakeEnv();

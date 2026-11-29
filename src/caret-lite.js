@@ -437,6 +437,10 @@ function withOpacity(color, settings) {
 }
 
 function caretHexForTheme(settings, dark) {
+  if (settings?.gradientEnabled) {
+    const stop = dark ? settings.gradientDark1 : settings.gradientLight1;
+    if (stop) return stop;
+  }
   return dark ? settings?.colorDark || "" : settings?.colorLight || "";
 }
 
@@ -551,16 +555,36 @@ function resolveClipChain(el, doc, win) {
   return chain;
 }
 
-function parseRgb(value) {
+const DARK_SURFACE_RGB = [24, 32, 38];
+const LIGHT_SURFACE_RGB = [255, 255, 255];
+
+function parseRgba(value) {
   const text = String(value || "").trim();
   const hex = /^#([0-9a-f]{6})$/i.exec(text);
   if (hex) {
     const int = Number.parseInt(hex[1], 16);
-    return [int >> 16 & 255, int >> 8 & 255, int & 255];
+    return [int >> 16 & 255, int >> 8 & 255, int & 255, 1];
   }
   const nums = text.match(/[\d.]+/g);
   if (!/^rgba?\(/i.test(text) || !nums || nums.length < 3) return null;
-  return nums.slice(0, 3).map(Number);
+  const alpha = nums.length >= 4 ? Number(nums[3]) : 1;
+  return [
+    Number(nums[0]),
+    Number(nums[1]),
+    Number(nums[2]),
+    Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : 1,
+  ];
+}
+
+function parseRgb(value) {
+  const rgba = parseRgba(value);
+  return rgba ? rgba.slice(0, 3) : null;
+}
+
+function blendOver([r, g, b, a], [sr, sg, sb]) {
+  if (a >= 1) return [r, g, b];
+  const inv = 1 - a;
+  return [r * a + sr * inv, g * a + sg * inv, b * a + sb * inv];
 }
 
 function luminance([r, g, b]) {
@@ -578,10 +602,15 @@ function contrast(a, b) {
 }
 
 // The block's text colour or its inverse, whichever reads better on the box.
-export function glyphColorOn(boxColor, textColor) {
-  const box = parseRgb(boxColor);
+// Semi-transparent highlights (rgba) are blended over the theme surface first.
+export function glyphColorOn(boxColor, textColor, dark) {
+  const rawBox = parseRgba(boxColor);
   const text = parseRgb(textColor);
-  if (!box) return textColor || "";
+  if (!rawBox) return textColor || "";
+  const surface = typeof dark === "boolean"
+    ? (dark ? DARK_SURFACE_RGB : LIGHT_SURFACE_RGB)
+    : (text && luminance(text) > 0.35 ? DARK_SURFACE_RGB : LIGHT_SURFACE_RGB);
+  const box = blendOver(rawBox, surface);
   if (!text) return luminance(box) > 0.179 ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)";
   const inverted = text.map((c) => 255 - c);
   const pick = contrast(text, box) >= contrast(inverted, box) ? text : inverted;
@@ -634,6 +663,7 @@ function createSelectionPainter() {
   let host = null;
   let lastColor = "";
   let lastTextColor = "";
+  let lastDark = null;
 
   const clear = () => {
     const el = host;
@@ -641,6 +671,7 @@ function createSelectionPainter() {
     host = null;
     lastColor = "";
     lastTextColor = "";
+    lastDark = null;
     try {
       el.classList?.remove(SELECTION_CLASS);
       el.style.removeProperty(SELECTION_BG);
@@ -649,20 +680,22 @@ function createSelectionPainter() {
     }
   };
 
-  const paint = (el, color, textColor = "") => {
+  const paint = (el, color, textColor = "", dark) => {
     if (!el || !color) {
       clear();
       return;
     }
-    if (el === host && color === lastColor && textColor === lastTextColor) return;
+    const themeKey = typeof dark === "boolean" ? dark : null;
+    if (el === host && color === lastColor && textColor === lastTextColor && themeKey === lastDark) return;
     if (host && host !== el) clear();
     try {
       el.style.setProperty(SELECTION_BG, color);
-      el.style.setProperty(SELECTION_TEXT, glyphColorOn(color, textColor));
+      el.style.setProperty(SELECTION_TEXT, glyphColorOn(color, textColor, dark));
       el.classList?.add(SELECTION_CLASS);
       host = el;
       lastColor = color;
       lastTextColor = textColor;
+      lastDark = themeKey;
     } catch {
     }
   };
@@ -697,7 +730,8 @@ export function installNativeCaret({ doc, win, getSettings, recorder } = {}) {
   // from the highlight colour alone.
   const paint = (el) => {
     const settings = (typeof getSettings === "function" && getSettings()) || {};
-    const color = withOpacity(caretHexFor(settings, documentRef), settings);
+    const dark = isRoamDark(documentRef);
+    const color = withOpacity(caretHexForTheme(settings, dark), settings);
     if (!color) {
       clear(el);
       return;
@@ -707,7 +741,7 @@ export function installNativeCaret({ doc, win, getSettings, recorder } = {}) {
       painted.add(el);
     } catch {
     }
-    selection.paint(el, selectionHighlightColor(settings, documentRef));
+    selection.paint(el, selectionHighlightColorForTheme(settings, dark), "", dark);
     outcomes.record(el, "browser", DIAG_REASONS.BROWSER_MODE, documentRef);
   };
 
@@ -1557,7 +1591,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       const textColor = (last?.el === target ? last.color || "" : "")
         || (measuredColorEl === target ? measuredColor : "");
       hide();
-      selection.paint(target, selColor, textColor);
+      selection.paint(target, selColor, textColor, dark);
       clearRemembered();
       outcomes.record(target, "none", DIAG_REASONS.SELECTION, documentRef);
       return;
@@ -1654,7 +1688,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       }
     }
     outcomes.record(target, outcomeCaret, outcomeReason, documentRef);
-    selection.paint(target, selColor, rect?.color || "");
+    selection.paint(target, selColor, rect?.color || "", dark);
     if (painted) rememberTarget(target);
     else clearRemembered();
     if (t0 != null) recordTiming(now() - t0);

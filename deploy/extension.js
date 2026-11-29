@@ -2520,6 +2520,10 @@ function withOpacity(color, settings) {
   return opacity < 1 ? hexToRgba(color, opacity) : color;
 }
 function caretHexForTheme(settings, dark) {
+  if (settings?.gradientEnabled) {
+    const stop = dark ? settings.gradientDark1 : settings.gradientLight1;
+    if (stop) return stop;
+  }
   return dark ? settings?.colorDark || "" : settings?.colorLight || "";
 }
 function caretHexFor(settings, doc) {
@@ -2605,16 +2609,31 @@ function resolveClipChain(el, doc, win) {
   }
   return chain;
 }
-function parseRgb(value) {
+function parseRgba(value) {
   const text = String(value || "").trim();
   const hex = /^#([0-9a-f]{6})$/i.exec(text);
   if (hex) {
     const int = Number.parseInt(hex[1], 16);
-    return [int >> 16 & 255, int >> 8 & 255, int & 255];
+    return [int >> 16 & 255, int >> 8 & 255, int & 255, 1];
   }
   const nums = text.match(/[\d.]+/g);
   if (!/^rgba?\(/i.test(text) || !nums || nums.length < 3) return null;
-  return nums.slice(0, 3).map(Number);
+  const alpha = nums.length >= 4 ? Number(nums[3]) : 1;
+  return [
+    Number(nums[0]),
+    Number(nums[1]),
+    Number(nums[2]),
+    Number.isFinite(alpha) ? Math.min(1, Math.max(0, alpha)) : 1
+  ];
+}
+function parseRgb(value) {
+  const rgba = parseRgba(value);
+  return rgba ? rgba.slice(0, 3) : null;
+}
+function blendOver([r, g, b, a], [sr, sg, sb]) {
+  if (a >= 1) return [r, g, b];
+  const inv = 1 - a;
+  return [r * a + sr * inv, g * a + sg * inv, b * a + sb * inv];
 }
 function luminance([r, g, b]) {
   const lin = (c) => {
@@ -2628,10 +2647,12 @@ function contrast(a, b) {
   const lb = luminance(b);
   return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
 }
-function glyphColorOn(boxColor, textColor) {
-  const box = parseRgb(boxColor);
+function glyphColorOn(boxColor, textColor, dark) {
+  const rawBox = parseRgba(boxColor);
   const text = parseRgb(textColor);
-  if (!box) return textColor || "";
+  if (!rawBox) return textColor || "";
+  const surface = typeof dark === "boolean" ? dark ? DARK_SURFACE_RGB : LIGHT_SURFACE_RGB : text && luminance(text) > 0.35 ? DARK_SURFACE_RGB : LIGHT_SURFACE_RGB;
+  const box = blendOver(rawBox, surface);
   if (!text) return luminance(box) > 0.179 ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)";
   const inverted = text.map((c) => 255 - c);
   const pick = contrast(text, box) >= contrast(inverted, box) ? text : inverted;
@@ -2672,12 +2693,14 @@ function createSelectionPainter() {
   let host = null;
   let lastColor = "";
   let lastTextColor = "";
+  let lastDark = null;
   const clear = () => {
     const el = host;
     if (!el) return;
     host = null;
     lastColor = "";
     lastTextColor = "";
+    lastDark = null;
     try {
       el.classList?.remove(SELECTION_CLASS);
       el.style.removeProperty(SELECTION_BG);
@@ -2685,20 +2708,22 @@ function createSelectionPainter() {
     } catch {
     }
   };
-  const paint = (el, color, textColor = "") => {
+  const paint = (el, color, textColor = "", dark) => {
     if (!el || !color) {
       clear();
       return;
     }
-    if (el === host && color === lastColor && textColor === lastTextColor) return;
+    const themeKey = typeof dark === "boolean" ? dark : null;
+    if (el === host && color === lastColor && textColor === lastTextColor && themeKey === lastDark) return;
     if (host && host !== el) clear();
     try {
       el.style.setProperty(SELECTION_BG, color);
-      el.style.setProperty(SELECTION_TEXT, glyphColorOn(color, textColor));
+      el.style.setProperty(SELECTION_TEXT, glyphColorOn(color, textColor, dark));
       el.classList?.add(SELECTION_CLASS);
       host = el;
       lastColor = color;
       lastTextColor = textColor;
+      lastDark = themeKey;
     } catch {
     }
   };
@@ -2727,7 +2752,8 @@ function installNativeCaret({ doc, win, getSettings, recorder } = {}) {
   };
   const paint = (el) => {
     const settings = typeof getSettings === "function" && getSettings() || {};
-    const color = withOpacity(caretHexFor(settings, documentRef), settings);
+    const dark = isRoamDark(documentRef);
+    const color = withOpacity(caretHexForTheme(settings, dark), settings);
     if (!color) {
       clear(el);
       return;
@@ -2737,7 +2763,7 @@ function installNativeCaret({ doc, win, getSettings, recorder } = {}) {
       painted.add(el);
     } catch {
     }
-    selection.paint(el, selectionHighlightColor(settings, documentRef));
+    selection.paint(el, selectionHighlightColorForTheme(settings, dark), "", dark);
     outcomes.record(el, "browser", DIAG_REASONS.BROWSER_MODE, documentRef);
   };
   const refresh = () => {
@@ -3456,7 +3482,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       const last = measurer.latest?.();
       const textColor = (last?.el === target ? last.color || "" : "") || (measuredColorEl === target ? measuredColor : "");
       hide();
-      selection.paint(target, selColor, textColor);
+      selection.paint(target, selColor, textColor, dark);
       clearRemembered();
       outcomes.record(target, "none", DIAG_REASONS.SELECTION, documentRef);
       return;
@@ -3547,7 +3573,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       }
     }
     outcomes.record(target, outcomeCaret, outcomeReason, documentRef);
-    selection.paint(target, selColor, rect?.color || "");
+    selection.paint(target, selColor, rect?.color || "", dark);
     if (painted) rememberTarget(target);
     else clearRemembered();
     if (t0 != null) recordTiming(now() - t0);
@@ -4181,7 +4207,7 @@ function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, get
     recorder
   });
 }
-var DIAG_REASONS, RECENT_OUTCOMES_MAX, MAX_FIELD_LABEL, CHAT_CONTAINER_SELECTOR, COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY, VERIFIED_MEASURE_OPTS;
+var DIAG_REASONS, RECENT_OUTCOMES_MAX, MAX_FIELD_LABEL, CHAT_CONTAINER_SELECTOR, COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY, DARK_SURFACE_RGB, LIGHT_SURFACE_RGB, VERIFIED_MEASURE_OPTS;
 var init_caret_lite = __esm({
   "src/caret-lite.js"() {
     init_caret_measure();
@@ -4232,6 +4258,8 @@ var init_caret_lite = __esm({
     MODAL_OPEN_CLASS = "bp3-overlay-open";
     IN_MODAL_SELECTOR = `.bp3-overlay-content, .bp3-dialog, ${IN_PALETTE_SELECTOR}`;
     FLEX_OR_GRID_DISPLAY = /* @__PURE__ */ new Set(["flex", "inline-flex", "grid", "inline-grid"]);
+    DARK_SURFACE_RGB = [24, 32, 38];
+    LIGHT_SURFACE_RGB = [255, 255, 255];
     VERIFIED_MEASURE_OPTS = Object.freeze({ verified: true });
   }
 });
