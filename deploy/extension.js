@@ -1,4 +1,4 @@
-/* Roam Caret v0.8.0 | MIT | generated; edit src/ */
+/* Roam Caret v0.9.0 | MIT | generated; edit src/ */
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __esm = (fn, res, err) => function __init() {
@@ -9285,7 +9285,7 @@ function installCaretExtensionTools(win, registration) {
 
 // src/extension.js
 init_theme();
-var VERSION = "0.8.0";
+var VERSION = "0.9.0";
 var CANVAS_Z_INDEX = 40;
 var VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
 var DIAG_FLAG = "__ROAM_CARET_DIAG";
