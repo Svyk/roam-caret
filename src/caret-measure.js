@@ -694,48 +694,60 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     for (const fn of subscribers) fn(rect);
   };
 
-  // Copy the host's used style onto the mirror. Page cards wrap with
-  // overflow-wrap:anywhere; note cards use word-break. Forcing break-word
-  // measured a different line than the textarea.
-  const applyHostStyle = (el) => {
+  // Read all host style and ancestry inputs before touching the mirror so the
+  // document flush happens while the mirror is still clean.
+  const readHostStyle = (el, clientW) => {
     const computedStyle = windowRef.getComputedStyle(el);
     const copied = MIRROR_PROPERTIES.map((name) => computedStyle[name]);
-    metrics = readMetrics(computedStyle);
+    const nextMetrics = readMetrics(computedStyle);
+    const rawWidth = px(computedStyle.width);
+    const isBorderBox = computedStyle.boxSizing === "border-box";
+    const computedContentW = isBorderBox
+      ? rawWidth - nextMetrics.borderLeft - nextMetrics.borderRight - nextMetrics.padLeft - nextMetrics.padRight
+      : rawWidth;
+    const clientContentW = clientW > 0 ? Math.max(0, clientW - nextMetrics.padLeft - nextMetrics.padRight) : 0;
+    const gutter = clientW > 0 && rawWidth > 0 && computedContentW > clientContentW + 1.5
+      ? computedContentW - clientContentW
+      : 0;
+    nextMetrics.gutter = gutter;
+    nextMetrics.singleLine = el.tagName === "INPUT";
+    return {
+      metrics: nextMetrics,
+      copied,
+      rawWidth,
+      gutter,
+      overflowWrap: computedStyle.overflowWrap || "",
+      wordBreak: computedStyle.wordBreak || "",
+      singleLine: nextMetrics.singleLine,
+      world: el?.closest?.(".pxd-world") || null,
+      editor: el?.closest?.(".pxd-item__editor") || null,
+    };
+  };
+
+  // Write the host's used style onto the mirror. Page cards wrap with
+  // overflow-wrap:anywhere; note cards use word-break. Forcing break-word
+  // measured a different line than the textarea.
+  const writeHostStyle = (patch) => {
     MIRROR_PROPERTIES.forEach((name, index) => {
-      style[name] = copied[index];
+      style[name] = patch.copied[index];
     });
     // Keep border-style active so border-box width subtracts borderLeft/borderRight
     // just like the field; otherwise border-style: none zeros the mirror's borders.
     style.borderStyle = "solid";
     style.borderColor = "transparent";
     // Subtract any vertical scrollbar gutter so the mirror's content box equals the field's.
-    const rawWidth = px(computedStyle.width);
-    const isBorderBox = computedStyle.boxSizing === "border-box";
-    const computedContentW = isBorderBox
-      ? rawWidth - metrics.borderLeft - metrics.borderRight - metrics.padLeft - metrics.padRight
-      : rawWidth;
-    const clientW = Number(el.clientWidth) || 0;
-    const clientContentW = clientW > 0 ? Math.max(0, clientW - metrics.padLeft - metrics.padRight) : 0;
-    const gutter = clientW > 0 && rawWidth > 0 && computedContentW > clientContentW + 1.5
-      ? computedContentW - clientContentW
-      : 0;
-    metrics.gutter = gutter;
-    if (gutter > 0 && rawWidth > gutter) {
-      style.width = `${rawWidth - gutter}px`;
+    if (patch.gutter > 0 && patch.rawWidth > patch.gutter) {
+      style.width = `${patch.rawWidth - patch.gutter}px`;
     }
-    if (computedStyle.overflowWrap) style.overflowWrap = computedStyle.overflowWrap;
-    if (computedStyle.wordBreak) style.wordBreak = computedStyle.wordBreak;
-    metrics.singleLine = el.tagName === "INPUT";
-    style.whiteSpace = metrics.singleLine ? "pre" : "pre-wrap";
+    if (patch.overflowWrap) style.overflowWrap = patch.overflowWrap;
+    if (patch.wordBreak) style.wordBreak = patch.wordBreak;
+    style.whiteSpace = patch.singleLine ? "pre" : "pre-wrap";
     // A single-line <input> whose text overflows aligns from the start edge and
     // scrolls, whereas an overflow:visible div shifts overflowing center/right
     // text into negative coordinates. min-width:100% + width:max-content keeps
     // short text aligned inside the box and expands overflowing text to fit.
-    lineBlock.style.minWidth = metrics.singleLine ? "100%" : "";
-    lineBlock.style.width = metrics.singleLine ? "max-content" : "";
-    cachedWorld = el?.closest?.(".pxd-world") || null;
-    cachedEditor = el?.closest?.(".pxd-item__editor") || null;
-    cachedEl = el;
+    lineBlock.style.minWidth = patch.singleLine ? "100%" : "";
+    lineBlock.style.width = patch.singleLine ? "max-content" : "";
   };
 
   const setMarkerMode = (nextMode) => {
@@ -769,22 +781,50 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     if (disposed || mirror.isConnected === false) return null;
     if (!opts?.verified && (!isTextTarget(el) || isSkippedHost(el))) return null;
 
-    // Inline font and line-height are a style-attribute read, not a layout.
-    // A counter-scaled card changes them without changing width.
+    // Phase 1: read everything from the field and its ancestors BEFORE any
+    // write to the mirror. Flushing pending document style/layout while the
+    // mirror is untouched lets Blink take its fast single-line path when the
+    // mirror text is updated next.
     const fontSizeInline = inlineProp(el, "font-size");
     const lineHeightInline = inlineProp(el, "line-height");
-    if (el !== cachedEl || fontSizeInline !== cachedFontSize || lineHeightInline !== cachedLineHeight) {
-      applyHostStyle(el);
-      cachedFontSize = fontSizeInline;
-      cachedLineHeight = lineHeightInline;
-      cachedOffsetW = -1;
-      cachedClientW = -1;
-    }
-
     const value = el.value ?? "";
     const start = Math.min(el.selectionStart ?? value.length, value.length);
-    const glyphInfo = nextCaretGlyph(value, start);
+    const box = el.getBoundingClientRect();
+    if (!box) return null;
+    const offsetW = el.offsetWidth || 0;
+    const offsetH = el.offsetHeight || 0;
+    const clientW = Number(el.clientWidth) || 0;
+    const scrollLeft = el.scrollLeft || 0;
+    const scrollTop = el.scrollTop || 0;
+    const nextOffsetW = Math.round(offsetW);
+    const nextClientW = Math.round(clientW);
+    const needStyle =
+      el !== cachedEl
+      || fontSizeInline !== cachedFontSize
+      || lineHeightInline !== cachedLineHeight
+      || (cachedOffsetW >= 0 && (nextOffsetW !== cachedOffsetW || nextClientW !== cachedClientW));
+    let stylePatch = null;
+    if (needStyle) {
+      stylePatch = readHostStyle(el, clientW);
+      metrics = stylePatch.metrics;
+      cachedWorld = stylePatch.world;
+      cachedEditor = stylePatch.editor;
+      cachedEl = el;
+      cachedFontSize = fontSizeInline;
+      cachedLineHeight = lineHeightInline;
+    } else if ((cachedWorld && cachedWorld.isConnected === false) || (cachedEditor && cachedEditor.isConnected === false)) {
+      cachedWorld = el?.closest?.(".pxd-world") || null;
+      cachedEditor = el?.closest?.(".pxd-item__editor") || null;
+    }
+    const ancestor = plexusScaleFrom(cachedWorld, cachedEditor);
+    const devicePixelRatio = windowRef.devicePixelRatio;
+    cachedOffsetW = nextOffsetW;
+    cachedClientW = nextClientW;
 
+    // Phase 2: write the mirror (style copy if needed, text nodes, marker).
+    if (stylePatch) writeHostStyle(stylePatch);
+
+    const glyphInfo = nextCaretGlyph(value, start);
     const split = !metrics.singleLine && start > 0 ? value.lastIndexOf("\n", start - 1) : -1;
     const lineStart = split < 0 ? 0 : split + 1;
     const localPos = start - lineStart;
@@ -869,6 +909,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       setGlyph(glyphInfo.hasGlyph ? glyphInfo.glyph : "0");
     }
 
+    // Phase 3: read ONLY mirror-side geometry.
     const affinity = opts?.affinity || null;
     const checkUpstream = !metrics.singleLine && !!affinity && !!affinity.mode && affinity.mode !== "downstream";
 
@@ -890,68 +931,45 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       };
     };
 
-    const readGeom = () => {
-      const rangeGeom = useRange ? readRangeGeom() : null;
-      let rawLeft = 0;
-      let rawTop = 0;
-      let glyphWidth;
-      if (rangeGeom) {
-        rawLeft = rangeGeom.downstream.rawLeft;
-        rawTop = rangeGeom.downstream.rawTop;
-        glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
-      } else if (useInlineMarker) {
-        rawLeft = marker.offsetLeft || 0;
-        const markerH = Number(marker.offsetHeight) || 0;
-        const halfLead = markerH > 0 ? (markerH - metrics.lineHeightPx) / 2 : 0;
-        rawTop = (marker.offsetTop || 0) + halfLead;
-        glyphWidth = marker.offsetWidth || metrics.fontSizePx * 0.6 || 8;
-      } else {
-        rawLeft = marker.offsetLeft || 0;
-        rawTop = marker.offsetTop || 0;
-        glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
-      }
-      const lineTopRaw = split < 0 ? metrics.padTop : lineBlock.offsetTop;
-      return {
-        box: el.getBoundingClientRect(),
-        glyphWidth,
-        offsetH: el.offsetHeight || 0,
-        offsetW: el.offsetWidth || 0,
-        clientW: Number(el.clientWidth) || 0,
-        rawLeft,
-        rawTop,
-        rangeGeom,
-        usedRange: !!rangeGeom,
-        scrollLeft: el.scrollLeft || 0,
-        scrollTop: el.scrollTop || 0,
-        lineClient: Number(lineBlock.clientWidth) || 0,
-        lineOrigin: Number(lineBlock.offsetLeft) || 0,
-        lineTop: Number.isFinite(lineTopRaw) ? lineTopRaw : metrics.padTop,
-      };
+    const rangeGeom = useRange ? readRangeGeom() : null;
+    if (useRange && !rangeGeom) return null;
+    let rawLeft = 0;
+    let rawTop = 0;
+    let glyphWidth;
+    if (rangeGeom) {
+      rawLeft = rangeGeom.downstream.rawLeft;
+      rawTop = rangeGeom.downstream.rawTop;
+      glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
+    } else if (useInlineMarker) {
+      rawLeft = marker.offsetLeft || 0;
+      const markerH = Number(marker.offsetHeight) || 0;
+      const halfLead = markerH > 0 ? (markerH - metrics.lineHeightPx) / 2 : 0;
+      rawTop = (marker.offsetTop || 0) + halfLead;
+      glyphWidth = marker.offsetWidth || metrics.fontSizePx * 0.6 || 8;
+    } else {
+      rawLeft = marker.offsetLeft || 0;
+      rawTop = marker.offsetTop || 0;
+      glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
+    }
+    const lineTopRaw = split < 0 ? metrics.padTop : lineBlock.offsetTop;
+    const geom = {
+      box,
+      glyphWidth,
+      offsetH,
+      offsetW,
+      clientW,
+      rawLeft,
+      rawTop,
+      rangeGeom,
+      usedRange: !!rangeGeom,
+      scrollLeft,
+      scrollTop,
+      lineClient: Number(lineBlock.clientWidth) || 0,
+      lineOrigin: Number(lineBlock.offsetLeft) || 0,
+      lineTop: Number.isFinite(lineTopRaw) ? lineTopRaw : metrics.padTop,
     };
 
-    // Cache hit: one layout. A width or clientWidth (scrollbar) change copies
-    // style again and reads the mirror once more, so a resize rewraps in this frame.
-    let geom = readGeom();
-    // Width or scrollbar gutter rewraps the mirror. Height alone does not.
-    const nextOffsetW = Math.round(geom.offsetW);
-    const nextClientW = Math.round(geom.clientW);
-    if (cachedOffsetW >= 0 && (nextOffsetW !== cachedOffsetW || nextClientW !== cachedClientW)) {
-      applyHostStyle(el);
-      cachedFontSize = fontSizeInline;
-      cachedLineHeight = lineHeightInline;
-      syncMarkerHeight();
-      geom = readGeom();
-    }
-    if (!geom.box || (useRange && !geom.usedRange)) return null;
-    cachedOffsetW = Math.round(geom.offsetW);
-    cachedClientW = Math.round(geom.clientW);
-
     const line = caretLine(metrics, geom.offsetH);
-    if ((cachedWorld && cachedWorld.isConnected === false) || (cachedEditor && cachedEditor.isConnected === false)) {
-      cachedWorld = el?.closest?.(".pxd-world") || null;
-      cachedEditor = el?.closest?.(".pxd-item__editor") || null;
-    }
-    const ancestor = plexusScaleFrom(cachedWorld, cachedEditor);
 
     const contentRight = geom.lineClient > 0
       ? geom.lineOrigin + geom.lineClient
@@ -1074,7 +1092,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         lineHeightPx: line.height,
         hasGlyph: glyphInfo.hasGlyph,
         glyph: glyphInfo.glyph,
-        devicePixelRatio: windowRef.devicePixelRatio,
+        devicePixelRatio,
         ancestorScaleX: ancestor.sx,
         ancestorScaleY: ancestor.sy,
         ancestorKnown: ancestor.known,

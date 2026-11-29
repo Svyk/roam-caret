@@ -2106,34 +2106,43 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   const notify = (rect) => {
     for (const fn of subscribers) fn(rect);
   };
-  const applyHostStyle = (el) => {
+  const readHostStyle = (el, clientW) => {
     const computedStyle = windowRef.getComputedStyle(el);
     const copied = MIRROR_PROPERTIES.map((name) => computedStyle[name]);
-    metrics = readMetrics(computedStyle);
+    const nextMetrics = readMetrics(computedStyle);
+    const rawWidth = px(computedStyle.width);
+    const isBorderBox = computedStyle.boxSizing === "border-box";
+    const computedContentW = isBorderBox ? rawWidth - nextMetrics.borderLeft - nextMetrics.borderRight - nextMetrics.padLeft - nextMetrics.padRight : rawWidth;
+    const clientContentW = clientW > 0 ? Math.max(0, clientW - nextMetrics.padLeft - nextMetrics.padRight) : 0;
+    const gutter = clientW > 0 && rawWidth > 0 && computedContentW > clientContentW + 1.5 ? computedContentW - clientContentW : 0;
+    nextMetrics.gutter = gutter;
+    nextMetrics.singleLine = el.tagName === "INPUT";
+    return {
+      metrics: nextMetrics,
+      copied,
+      rawWidth,
+      gutter,
+      overflowWrap: computedStyle.overflowWrap || "",
+      wordBreak: computedStyle.wordBreak || "",
+      singleLine: nextMetrics.singleLine,
+      world: el?.closest?.(".pxd-world") || null,
+      editor: el?.closest?.(".pxd-item__editor") || null
+    };
+  };
+  const writeHostStyle = (patch) => {
     MIRROR_PROPERTIES.forEach((name, index) => {
-      style[name] = copied[index];
+      style[name] = patch.copied[index];
     });
     style.borderStyle = "solid";
     style.borderColor = "transparent";
-    const rawWidth = px(computedStyle.width);
-    const isBorderBox = computedStyle.boxSizing === "border-box";
-    const computedContentW = isBorderBox ? rawWidth - metrics.borderLeft - metrics.borderRight - metrics.padLeft - metrics.padRight : rawWidth;
-    const clientW = Number(el.clientWidth) || 0;
-    const clientContentW = clientW > 0 ? Math.max(0, clientW - metrics.padLeft - metrics.padRight) : 0;
-    const gutter = clientW > 0 && rawWidth > 0 && computedContentW > clientContentW + 1.5 ? computedContentW - clientContentW : 0;
-    metrics.gutter = gutter;
-    if (gutter > 0 && rawWidth > gutter) {
-      style.width = `${rawWidth - gutter}px`;
+    if (patch.gutter > 0 && patch.rawWidth > patch.gutter) {
+      style.width = `${patch.rawWidth - patch.gutter}px`;
     }
-    if (computedStyle.overflowWrap) style.overflowWrap = computedStyle.overflowWrap;
-    if (computedStyle.wordBreak) style.wordBreak = computedStyle.wordBreak;
-    metrics.singleLine = el.tagName === "INPUT";
-    style.whiteSpace = metrics.singleLine ? "pre" : "pre-wrap";
-    lineBlock.style.minWidth = metrics.singleLine ? "100%" : "";
-    lineBlock.style.width = metrics.singleLine ? "max-content" : "";
-    cachedWorld = el?.closest?.(".pxd-world") || null;
-    cachedEditor = el?.closest?.(".pxd-item__editor") || null;
-    cachedEl = el;
+    if (patch.overflowWrap) style.overflowWrap = patch.overflowWrap;
+    if (patch.wordBreak) style.wordBreak = patch.wordBreak;
+    style.whiteSpace = patch.singleLine ? "pre" : "pre-wrap";
+    lineBlock.style.minWidth = patch.singleLine ? "100%" : "";
+    lineBlock.style.width = patch.singleLine ? "max-content" : "";
   };
   const setMarkerMode = (nextMode) => {
     if (nextMode === markerMode) return;
@@ -2165,15 +2174,36 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     if (!opts?.verified && (!isTextTarget(el) || isSkippedHost(el))) return null;
     const fontSizeInline = inlineProp(el, "font-size");
     const lineHeightInline = inlineProp(el, "line-height");
-    if (el !== cachedEl || fontSizeInline !== cachedFontSize || lineHeightInline !== cachedLineHeight) {
-      applyHostStyle(el);
-      cachedFontSize = fontSizeInline;
-      cachedLineHeight = lineHeightInline;
-      cachedOffsetW = -1;
-      cachedClientW = -1;
-    }
     const value = el.value ?? "";
     const start = Math.min(el.selectionStart ?? value.length, value.length);
+    const box = el.getBoundingClientRect();
+    if (!box) return null;
+    const offsetW = el.offsetWidth || 0;
+    const offsetH = el.offsetHeight || 0;
+    const clientW = Number(el.clientWidth) || 0;
+    const scrollLeft = el.scrollLeft || 0;
+    const scrollTop = el.scrollTop || 0;
+    const nextOffsetW = Math.round(offsetW);
+    const nextClientW = Math.round(clientW);
+    const needStyle = el !== cachedEl || fontSizeInline !== cachedFontSize || lineHeightInline !== cachedLineHeight || cachedOffsetW >= 0 && (nextOffsetW !== cachedOffsetW || nextClientW !== cachedClientW);
+    let stylePatch = null;
+    if (needStyle) {
+      stylePatch = readHostStyle(el, clientW);
+      metrics = stylePatch.metrics;
+      cachedWorld = stylePatch.world;
+      cachedEditor = stylePatch.editor;
+      cachedEl = el;
+      cachedFontSize = fontSizeInline;
+      cachedLineHeight = lineHeightInline;
+    } else if (cachedWorld && cachedWorld.isConnected === false || cachedEditor && cachedEditor.isConnected === false) {
+      cachedWorld = el?.closest?.(".pxd-world") || null;
+      cachedEditor = el?.closest?.(".pxd-item__editor") || null;
+    }
+    const ancestor = plexusScaleFrom(cachedWorld, cachedEditor);
+    const devicePixelRatio = windowRef.devicePixelRatio;
+    cachedOffsetW = nextOffsetW;
+    cachedClientW = nextClientW;
+    if (stylePatch) writeHostStyle(stylePatch);
     const glyphInfo = nextCaretGlyph(value, start);
     const split = !metrics.singleLine && start > 0 ? value.lastIndexOf("\n", start - 1) : -1;
     const lineStart = split < 0 ? 0 : split + 1;
@@ -2270,63 +2300,44 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         twoPlace: !!pos.twoPlace
       };
     };
-    const readGeom = () => {
-      const rangeGeom = useRange ? readRangeGeom() : null;
-      let rawLeft = 0;
-      let rawTop = 0;
-      let glyphWidth;
-      if (rangeGeom) {
-        rawLeft = rangeGeom.downstream.rawLeft;
-        rawTop = rangeGeom.downstream.rawTop;
-        glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
-      } else if (useInlineMarker) {
-        rawLeft = marker.offsetLeft || 0;
-        const markerH = Number(marker.offsetHeight) || 0;
-        const halfLead = markerH > 0 ? (markerH - metrics.lineHeightPx) / 2 : 0;
-        rawTop = (marker.offsetTop || 0) + halfLead;
-        glyphWidth = marker.offsetWidth || metrics.fontSizePx * 0.6 || 8;
-      } else {
-        rawLeft = marker.offsetLeft || 0;
-        rawTop = marker.offsetTop || 0;
-        glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
-      }
-      const lineTopRaw = split < 0 ? metrics.padTop : lineBlock.offsetTop;
-      return {
-        box: el.getBoundingClientRect(),
-        glyphWidth,
-        offsetH: el.offsetHeight || 0,
-        offsetW: el.offsetWidth || 0,
-        clientW: Number(el.clientWidth) || 0,
-        rawLeft,
-        rawTop,
-        rangeGeom,
-        usedRange: !!rangeGeom,
-        scrollLeft: el.scrollLeft || 0,
-        scrollTop: el.scrollTop || 0,
-        lineClient: Number(lineBlock.clientWidth) || 0,
-        lineOrigin: Number(lineBlock.offsetLeft) || 0,
-        lineTop: Number.isFinite(lineTopRaw) ? lineTopRaw : metrics.padTop
-      };
+    const rangeGeom = useRange ? readRangeGeom() : null;
+    if (useRange && !rangeGeom) return null;
+    let rawLeft = 0;
+    let rawTop = 0;
+    let glyphWidth;
+    if (rangeGeom) {
+      rawLeft = rangeGeom.downstream.rawLeft;
+      rawTop = rangeGeom.downstream.rawTop;
+      glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
+    } else if (useInlineMarker) {
+      rawLeft = marker.offsetLeft || 0;
+      const markerH = Number(marker.offsetHeight) || 0;
+      const halfLead = markerH > 0 ? (markerH - metrics.lineHeightPx) / 2 : 0;
+      rawTop = (marker.offsetTop || 0) + halfLead;
+      glyphWidth = marker.offsetWidth || metrics.fontSizePx * 0.6 || 8;
+    } else {
+      rawLeft = marker.offsetLeft || 0;
+      rawTop = marker.offsetTop || 0;
+      glyphWidth = glyphEl.offsetWidth || metrics.fontSizePx * 0.6 || 8;
+    }
+    const lineTopRaw = split < 0 ? metrics.padTop : lineBlock.offsetTop;
+    const geom = {
+      box,
+      glyphWidth,
+      offsetH,
+      offsetW,
+      clientW,
+      rawLeft,
+      rawTop,
+      rangeGeom,
+      usedRange: !!rangeGeom,
+      scrollLeft,
+      scrollTop,
+      lineClient: Number(lineBlock.clientWidth) || 0,
+      lineOrigin: Number(lineBlock.offsetLeft) || 0,
+      lineTop: Number.isFinite(lineTopRaw) ? lineTopRaw : metrics.padTop
     };
-    let geom = readGeom();
-    const nextOffsetW = Math.round(geom.offsetW);
-    const nextClientW = Math.round(geom.clientW);
-    if (cachedOffsetW >= 0 && (nextOffsetW !== cachedOffsetW || nextClientW !== cachedClientW)) {
-      applyHostStyle(el);
-      cachedFontSize = fontSizeInline;
-      cachedLineHeight = lineHeightInline;
-      syncMarkerHeight();
-      geom = readGeom();
-    }
-    if (!geom.box || useRange && !geom.usedRange) return null;
-    cachedOffsetW = Math.round(geom.offsetW);
-    cachedClientW = Math.round(geom.clientW);
     const line = caretLine(metrics, geom.offsetH);
-    if (cachedWorld && cachedWorld.isConnected === false || cachedEditor && cachedEditor.isConnected === false) {
-      cachedWorld = el?.closest?.(".pxd-world") || null;
-      cachedEditor = el?.closest?.(".pxd-item__editor") || null;
-    }
-    const ancestor = plexusScaleFrom(cachedWorld, cachedEditor);
     const contentRight = geom.lineClient > 0 ? geom.lineOrigin + geom.lineClient : geom.offsetW - metrics.borderLeft - metrics.borderRight - metrics.padRight - (metrics.gutter || 0);
     let wrapAffinity = null;
     let placed;
@@ -2444,7 +2455,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
         lineHeightPx: line.height,
         hasGlyph: glyphInfo.hasGlyph,
         glyph: glyphInfo.glyph,
-        devicePixelRatio: windowRef.devicePixelRatio,
+        devicePixelRatio,
         ancestorScaleX: ancestor.sx,
         ancestorScaleY: ancestor.sy,
         ancestorKnown: ancestor.known
@@ -3776,23 +3787,40 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   let clipFor = null;
   let clipChain = [];
-  const outsideClip = (el, rect) => {
+  const liteClipBounds = { active: false, left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity };
+  const readLiteClip = (el) => {
     if (el !== clipFor) {
       clipFor = el;
       clipChain = resolveClipChain(el, documentRef, windowRef);
     }
+    if (!clipChain.length) {
+      liteClipBounds.active = false;
+      return liteClipBounds;
+    }
+    let left = -Infinity;
+    let top = -Infinity;
+    let right = Infinity;
+    let bottom = Infinity;
     for (const node of clipChain) {
       if (node.isConnected === false) {
         clipFor = null;
-        return false;
+        liteClipBounds.active = false;
+        return liteClipBounds;
       }
       const b = node.getBoundingClientRect();
-      if (rect.x < b.left - 1 || rect.x > b.right + 1 || rect.y < b.top - 1 || rect.y + rect.height > b.bottom + 1) {
-        return true;
-      }
+      if (b.left > left) left = b.left;
+      if (b.top > top) top = b.top;
+      if (b.right < right) right = b.right;
+      if (b.bottom < bottom) bottom = b.bottom;
     }
-    return false;
+    liteClipBounds.active = true;
+    liteClipBounds.left = left;
+    liteClipBounds.top = top;
+    liteClipBounds.right = right;
+    liteClipBounds.bottom = bottom;
+    return liteClipBounds;
   };
+  const rectOutsideLiteClip = (rect, bounds) => !!bounds?.active && (rect.x < bounds.left - 1 || rect.x > bounds.right + 1 || rect.y < bounds.top - 1 || rect.y + rect.height > bounds.bottom + 1);
   let composing = false;
   let composeEl = null;
   let composePrev = null;
@@ -3963,6 +3991,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       measureOpts = affinityMeasureOpts;
     }
     clearPointerHint();
+    const clipRect = painter.readClip?.(target, layerTop);
+    const liteClip = clipRect === void 0 ? readLiteClip(target) : null;
     const rect = measurer.measure(target, measureOpts);
     if (rect) {
       const placedPos = rect.pos ?? curPos;
@@ -3987,11 +4017,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     const box = rect?.box;
     let painted = false;
-    let clipRect;
     let hidden = !rect || !rect.visible || box && !(box.width > 0 && box.height > 0) || caretOutsideTextarea(rect, isDemo(target));
     if (!hidden) {
-      clipRect = painter.readClip?.(target, layerTop);
-      hidden = clipRect !== void 0 ? rectOutsideClipRect(rect, clipRect) : outsideClip(target, rect);
+      hidden = clipRect !== void 0 ? rectOutsideClipRect(rect, clipRect) : rectOutsideLiteClip(rect, liteClip);
     }
     let hitCovered = false;
     if (!hidden) {

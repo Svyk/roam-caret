@@ -4693,3 +4693,167 @@ test("R4-1c: canvas mode reads clip chain only before style writes, reuses it ac
     globalThis.cancelAnimationFrame = origCaf;
   }
 });
+
+test("R5-1: canvas and lite modes read the clip chain and field before writing the mirror and keep same-frame draw", () => {
+  for (const mode of ["canvas", "lite"]) {
+    const env = createFakeEnv();
+    const origNow = performance.now;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+    let fakeNow = 1000;
+    let nextId = 1;
+    const queue = new Map();
+    performance.now = () => fakeNow;
+    env.win.performance = { now: () => fakeNow };
+    env.win.requestAnimationFrame = (cb) => { const id = nextId++; queue.set(id, cb); return id; };
+    env.win.cancelAnimationFrame = (id) => { queue.delete(id); };
+    globalThis.requestAnimationFrame = env.win.requestAnimationFrame;
+    globalThis.cancelAnimationFrame = env.win.cancelAnimationFrame;
+
+    const runOneFrame = () => {
+      fakeNow += 16;
+      const batch = [...queue.entries()];
+      queue.clear();
+      for (const [, cb] of batch) cb(fakeNow);
+    };
+
+    try {
+      const log = [];
+      const scroller = makeChainNode({
+        tagName: "DIV",
+        className: "rm-article-wrapper",
+        parent: env.body,
+        style: { overflowY: "auto", overflowX: "visible", position: "static" },
+        box: { left: 0, top: 40, width: 800, height: 600, right: 800, bottom: 640 },
+      });
+      const origScrollerRect = scroller.getBoundingClientRect;
+      scroller.getBoundingClientRect = () => {
+        log.push("clip-read");
+        return origScrollerRect();
+      };
+
+      const block = makeField({
+        tagName: "TEXTAREA",
+        className: "rm-block__input",
+        parent: scroller,
+        doc: env.doc,
+        box: { left: 80, top: 120, width: 300, height: 60 },
+      });
+      block.value = "hello";
+      block.selectionStart = 5;
+      block.selectionEnd = 5;
+      const origBlockRect = block.getBoundingClientRect;
+      block.getBoundingClientRect = () => {
+        log.push("field-read");
+        return origBlockRect();
+      };
+
+      // Use the real createCaretMeasurer with an instrumented mirror text node and marker.
+      env.doc.createTextNode = (initial = "") => ({
+        nodeType: 3,
+        data: String(initial),
+        replaceData(offset, count, val) {
+          log.push("mirror-write");
+          this.data = this.data.slice(0, offset) + val + this.data.slice(offset + count);
+        },
+      });
+      env.win.getComputedStyle = (el) => {
+        if (el === scroller) return { overflowX: "visible", overflowY: "auto", position: "static", zIndex: "auto", display: "block" };
+        return {
+          boxSizing: "border-box",
+          width: "300px",
+          paddingTop: "0px",
+          paddingRight: "0px",
+          paddingBottom: "0px",
+          paddingLeft: "0px",
+          borderTopWidth: "0px",
+          borderRightWidth: "0px",
+          borderBottomWidth: "0px",
+          borderLeftWidth: "0px",
+          fontFamily: "Inter",
+          fontSize: "14px",
+          fontWeight: "400",
+          fontStyle: "normal",
+          fontVariant: "normal",
+          letterSpacing: "0px",
+          wordSpacing: "0px",
+          textAlign: "left",
+          textTransform: "none",
+          textIndent: "0px",
+          lineHeight: "20px",
+          tabSize: "4",
+          direction: "ltr",
+          color: "rgb(20, 20, 20)",
+          overflowX: "visible",
+          overflowY: "visible",
+          position: "static",
+          zIndex: "auto",
+          display: "block",
+        };
+      };
+
+      const measurer = createCaretMeasurer({ doc: env.doc, win: env.win });
+      const mirror = env.body.children[env.body.children.length - 1];
+      const lineBlock = mirror.children[1];
+      const [, marker, , glyphEl] = lineBlock.children;
+      Object.defineProperty(marker, "offsetLeft", { get() { log.push("mirror-read"); return 40; } });
+      Object.defineProperty(marker, "offsetTop", { get() { log.push("mirror-read"); return 0; } });
+      Object.defineProperty(marker, "offsetWidth", { get() { log.push("mirror-read"); return 8; } });
+      Object.defineProperty(marker, "offsetHeight", { get() { log.push("mirror-read"); return 14; } });
+      Object.defineProperty(glyphEl, "offsetWidth", { get() { log.push("mirror-read"); return 8; } });
+      Object.defineProperty(lineBlock, "clientWidth", { get() { log.push("mirror-read"); return 300; } });
+      Object.defineProperty(lineBlock, "offsetLeft", { get() { log.push("mirror-read"); return 0; } });
+
+      const settings = { ...DEFAULTS, cursorStyle: "Box", smoothEnabled: mode === "canvas", hideNativeCaret: true };
+      const engine = mode === "canvas" ? new CursorEngine({ settings, doc: env.doc, measurer }) : null;
+      const ctrl = mode === "canvas"
+        ? installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine })
+        : installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+      if (engine) engine.start();
+
+      env.doc.activeElement = block;
+      env.fireDoc("focusin", { target: block });
+      if (engine) env.fireWin("focusin", { target: block });
+      runOneFrame();
+      runOneFrame();
+
+      // Measure one keystroke: clip-read and field-read must BOTH happen before mirror-write!
+      log.length = 0;
+      let paintedInSameFrame = false;
+      if (engine) {
+        const origDecide = engine.decideGear.bind(engine);
+        engine.decideGear = () => { paintedInSameFrame = true; return origDecide(); };
+      }
+      block.value = "hello!";
+      block.selectionStart = 6;
+      block.selectionEnd = 6;
+      if (engine) env.fireWin("keydown", { key: "!", target: block });
+      env.fireDoc("input", { target: block, isTrusted: true });
+      env.fireDoc("selectionchange", {});
+      runOneFrame();
+
+      const firstWrite = log.indexOf("mirror-write");
+      const lastClipRead = log.lastIndexOf("clip-read");
+      const lastFieldRead = log.lastIndexOf("field-read");
+      const firstMirrorRead = log.indexOf("mirror-read");
+      assert.ok(lastClipRead >= 0, `${mode}: clip chain was read`);
+      assert.ok(lastFieldRead >= 0, `${mode}: field was read`);
+      assert.ok(firstWrite >= 0, `${mode}: mirror was written`);
+      assert.ok(firstMirrorRead > firstWrite, `${mode}: mirror reads follow mirror writes`);
+      assert.ok(lastClipRead < firstWrite, `${mode}: clip chain read precedes mirror write (${log.join(", ")})`);
+      assert.ok(lastFieldRead < firstWrite, `${mode}: field read precedes mirror write (${log.join(", ")})`);
+      if (engine) {
+        assert.equal(paintedInSameFrame, true, "canvas mode still draws the keystroke in the same frame");
+        assert.ok(engine.lastActive, "canvas engine updated lastActive in the same frame");
+      }
+
+      ctrl.dispose();
+      engine?.stop();
+      measurer.dispose();
+    } finally {
+      performance.now = origNow;
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
+  }
+});

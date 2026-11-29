@@ -1873,3 +1873,215 @@ test("R3-F7: endOfLineMarker uses lineBlock.offsetTop on zwsp-only second paragr
 
   measurer.dispose();
 });
+
+test("R5-1: measure() reads every field property before writing the mirror on every path", () => {
+  const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
+  const log = [];
+  let align = "left";
+
+  const origCreateTextNode = doc.createTextNode;
+  doc.createTextNode = (initial = "") => {
+    const node = origCreateTextNode(initial);
+    const origReplace = node.replaceData.bind(node);
+    node.replaceData = (offset, count, val) => {
+      log.push({ phase: "mirror-write", op: "replaceData" });
+      return origReplace(offset, count, val);
+    };
+    return node;
+  };
+
+  const win = {
+    devicePixelRatio: 2,
+    getComputedStyle(el) {
+      log.push({ phase: "field-read", op: "getComputedStyle" });
+      return {
+        ...fakeComputed(),
+        boxSizing: "border-box",
+        width: `${el._offsetW || 120}px`,
+        borderLeftWidth: "0px",
+        borderRightWidth: "0px",
+        paddingLeft: "0px",
+        paddingRight: "0px",
+        paddingTop: "0px",
+        lineHeight: "20px",
+        textAlign: align,
+      };
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 14 });
+
+  // Instrument mirror/lineBlock/marker style writes and mirror-side reads.
+  const lineBlock = mirror.children[1];
+  const [, marker, , glyphEl] = lineBlock.children;
+  const wrapStyle = (node, label) => {
+    const raw = node.style;
+    node.style = new Proxy(raw, {
+      set(target, prop, value) {
+        log.push({ phase: "mirror-write", op: `${label}.style.${String(prop)}` });
+        target[prop] = value;
+        return true;
+      },
+    });
+  };
+  wrapStyle(mirror, "mirror");
+  wrapStyle(lineBlock, "lineBlock");
+  wrapStyle(marker, "marker");
+
+  const origMirrorRect = mirror.getBoundingClientRect.bind(mirror);
+  mirror.getBoundingClientRect = () => {
+    log.push({ phase: "mirror-read", op: "mirror.getBoundingClientRect" });
+    return origMirrorRect();
+  };
+  const origCreateRange = doc.createRange.bind(doc);
+  doc.createRange = () => {
+    const r = origCreateRange();
+    const origRects = r.getClientRects.bind(r);
+    r.getClientRects = () => {
+      log.push({ phase: "mirror-read", op: "range.getClientRects" });
+      return origRects();
+    };
+    return r;
+  };
+  const wrapReadProp = (obj, prop, label) => {
+    const desc = Object.getOwnPropertyDescriptor(obj, prop);
+    if (desc?.get) {
+      Object.defineProperty(obj, prop, {
+        configurable: true,
+        get() {
+          log.push({ phase: "mirror-read", op: `${label}.${prop}` });
+          return desc.get.call(this);
+        },
+      });
+    } else {
+      let val = obj[prop];
+      Object.defineProperty(obj, prop, {
+        configurable: true,
+        get() {
+          log.push({ phase: "mirror-read", op: `${label}.${prop}` });
+          return val;
+        },
+        set(next) { val = next; },
+      });
+    }
+  };
+  for (const prop of ["offsetLeft", "offsetTop", "offsetWidth", "offsetHeight"]) {
+    wrapReadProp(marker, prop, "marker");
+  }
+  wrapReadProp(glyphEl, "offsetWidth", "glyphEl");
+  for (const prop of ["offsetTop", "offsetLeft", "clientWidth"]) {
+    wrapReadProp(lineBlock, prop, "lineBlock");
+  }
+
+  const makeTrackedField = ({ tagName = "TEXTAREA", value = "", selectionStart = 0, offsetW = 120, offsetH = 60, clientW = 120 } = {}) => {
+    const state = { tagName, value, selectionStart, offsetW, offsetH, clientW, scrollLeft: 0, scrollTop: 0 };
+    const field = {
+      ownerDocument: doc,
+      isConnected: true,
+      _offsetW: offsetW,
+      style: {
+        getPropertyValue(name) {
+          log.push({ phase: "field-read", op: `el.style.${name}` });
+          return "";
+        },
+      },
+      get tagName() { log.push({ phase: "field-read", op: "el.tagName" }); return state.tagName; },
+      get value() { log.push({ phase: "field-read", op: "el.value" }); return state.value; },
+      set value(v) { state.value = v; },
+      get selectionStart() { log.push({ phase: "field-read", op: "el.selectionStart" }); return state.selectionStart; },
+      set selectionStart(v) { state.selectionStart = v; },
+      get offsetWidth() { log.push({ phase: "field-read", op: "el.offsetWidth" }); return state.offsetW; },
+      set offsetWidth(v) { state.offsetW = v; field._offsetW = v; },
+      get offsetHeight() { log.push({ phase: "field-read", op: "el.offsetHeight" }); return state.offsetH; },
+      get clientWidth() { log.push({ phase: "field-read", op: "el.clientWidth" }); return state.clientW; },
+      set clientWidth(v) { state.clientW = v; },
+      get scrollLeft() { log.push({ phase: "field-read", op: "el.scrollLeft" }); return state.scrollLeft; },
+      get scrollTop() { log.push({ phase: "field-read", op: "el.scrollTop" }); return state.scrollTop; },
+      getBoundingClientRect() {
+        log.push({ phase: "field-read", op: "el.getBoundingClientRect" });
+        return { left: 100, top: 50, width: state.offsetW, height: state.offsetH, right: 100 + state.offsetW, bottom: 50 + state.offsetH };
+      },
+      closest() {
+        log.push({ phase: "field-read", op: "el.closest" });
+        return null;
+      },
+    };
+    return field;
+  };
+
+  const assertStrictOrder = (pathName) => {
+    const firstWrite = log.findIndex((e) => e.phase === "mirror-write");
+    const lastFieldRead = log.reduce((acc, e, i) => (e.phase === "field-read" ? i : acc), -1);
+    const lastWrite = log.reduce((acc, e, i) => (e.phase === "mirror-write" ? i : acc), -1);
+    const firstMirrorRead = log.findIndex((e) => e.phase === "mirror-read");
+    assert.ok(lastFieldRead >= 0, `${pathName}: recorded field reads`);
+    assert.ok(firstWrite >= 0, `${pathName}: recorded mirror writes`);
+    assert.ok(firstMirrorRead >= 0, `${pathName}: recorded mirror reads`);
+    assert.ok(
+      lastFieldRead < firstWrite,
+      `${pathName}: every field read must precede first mirror write (lastFieldRead=${lastFieldRead}, firstWrite=${firstWrite}, ops=${log.map((e) => `${e.phase}:${e.op}`).join(", ")})`,
+    );
+    assert.ok(
+      lastWrite < firstMirrorRead,
+      `${pathName}: every mirror write must precede first mirror read (lastWrite=${lastWrite}, firstMirrorRead=${firstMirrorRead})`,
+    );
+  };
+
+  // Path 1: First measure after a style copy (fresh textarea).
+  const ta = makeTrackedField({ value: "alpha bravo seventeen", selectionStart: 21 });
+  log.length = 0;
+  assert.ok(measurer.measure(ta, { verified: true }));
+  assertStrictOrder("first-measure-style-copy");
+
+  // Path 2: End-of-paragraph / block marker (cached style, typing at end).
+  ta.value = "alpha bravo seventeens";
+  ta.selectionStart = 22;
+  log.length = 0;
+  assert.ok(measurer.measure(ta, { verified: true }));
+  assertStrictOrder("end-of-paragraph-marker");
+
+  // Path 3: Inline marker (cached style, mid-paragraph start-aligned).
+  ta.value = "alpha bravo xseventeens";
+  ta.selectionStart = 13;
+  log.length = 0;
+  assert.ok(measurer.measure(ta, { verified: true }));
+  assertStrictOrder("inline-marker");
+
+  // Path 3b: Width/scrollbar change triggering style re-copy mid-session.
+  ta.offsetWidth = 140;
+  ta.clientWidth = 140;
+  ta.value = "alpha bravo xyseventeens";
+  ta.selectionStart = 14;
+  log.length = 0;
+  assert.ok(measurer.measure(ta, { verified: true }));
+  assertStrictOrder("width-change-style-recopy");
+
+  // Path 4: Range path (centered text, warm style cache).
+  align = "center";
+  measurer.invalidate();
+  measurer.measure(ta, { verified: true }); // warm style copy for center
+  ta.value = "alpha bravo xyzseventeens";
+  ta.selectionStart = 15;
+  log.length = 0;
+  assert.ok(measurer.measure(ta, { verified: true }));
+  assertStrictOrder("range-centered");
+
+  // Path 5: Single-line <input> (fresh style copy + warm typing).
+  align = "left";
+  const input = makeTrackedField({ tagName: "INPUT", value: "search term", selectionStart: 11, offsetW: 200, offsetH: 30, clientW: 200 });
+  log.length = 0;
+  assert.ok(measurer.measure(input, { verified: true }));
+  assertStrictOrder("single-line-input-first");
+  input.value = "search terms";
+  input.selectionStart = 12;
+  log.length = 0;
+  assert.ok(measurer.measure(input, { verified: true }));
+  assertStrictOrder("single-line-input-cached");
+
+  measurer.dispose();
+});

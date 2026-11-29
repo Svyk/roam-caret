@@ -1528,28 +1528,46 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   let clipFor = null;
   let clipChain = [];
-  const outsideClip = (el, rect) => {
+  const liteClipBounds = { active: false, left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity };
+  const readLiteClip = (el) => {
     if (el !== clipFor) {
       clipFor = el;
       clipChain = resolveClipChain(el, documentRef, windowRef);
     }
+    if (!clipChain.length) {
+      liteClipBounds.active = false;
+      return liteClipBounds;
+    }
+    let left = -Infinity;
+    let top = -Infinity;
+    let right = Infinity;
+    let bottom = Infinity;
     for (const node of clipChain) {
       if (node.isConnected === false) {
         clipFor = null;
-        return false;
+        liteClipBounds.active = false;
+        return liteClipBounds;
       }
       const b = node.getBoundingClientRect();
-      if (
-        rect.x < b.left - 1 ||
-        rect.x > b.right + 1 ||
-        rect.y < b.top - 1 ||
-        rect.y + rect.height > b.bottom + 1
-      ) {
-        return true;
-      }
+      if (b.left > left) left = b.left;
+      if (b.top > top) top = b.top;
+      if (b.right < right) right = b.right;
+      if (b.bottom < bottom) bottom = b.bottom;
     }
-    return false;
+    liteClipBounds.active = true;
+    liteClipBounds.left = left;
+    liteClipBounds.top = top;
+    liteClipBounds.right = right;
+    liteClipBounds.bottom = bottom;
+    return liteClipBounds;
   };
+  const rectOutsideLiteClip = (rect, bounds) =>
+    !!bounds?.active && (
+      rect.x < bounds.left - 1 ||
+      rect.x > bounds.right + 1 ||
+      rect.y < bounds.top - 1 ||
+      rect.y + rect.height > bounds.bottom + 1
+    );
 
   let composing = false;
 
@@ -1740,6 +1758,10 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       measureOpts = affinityMeasureOpts;
     }
     clearPointerHint();
+    // Read the clip chain BEFORE measurer.measure() writes to the mirror so
+    // ancestor box reads share the same pre-write document flush.
+    const clipRect = painter.readClip?.(target, layerTop);
+    const liteClip = clipRect === undefined ? readLiteClip(target) : null;
     const rect = measurer.measure(target, measureOpts);
     if (rect) {
       const placedPos = rect.pos ?? curPos;
@@ -1764,17 +1786,15 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
     const box = rect?.box;
     let painted = false;
-    let clipRect;
     let hidden =
       !rect ||
       !rect.visible ||
       (box && !(box.width > 0 && box.height > 0)) ||
       caretOutsideTextarea(rect, isDemo(target));
     if (!hidden) {
-      clipRect = painter.readClip?.(target, layerTop);
       hidden = clipRect !== undefined
         ? rectOutsideClipRect(rect, clipRect)
-        : outsideClip(target, rect);
+        : rectOutsideLiteClip(rect, liteClip);
     }
     let hitCovered = false;
     if (!hidden) {
