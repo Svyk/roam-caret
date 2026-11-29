@@ -95,10 +95,25 @@ function hasOwn(obj, key) {
   return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+const FORBIDDEN_STYLE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const BUILTIN_LOWER = new Set(Object.keys(BUILTIN_PRESETS).map((name) => name.toLowerCase()));
+
 // "Custom" is the Look menu's own entry, "Current" was the old share name,
-// and a built-in name always loads the built-in look.
-function isReservedName(name) {
-  return name === "Custom" || name === "Current" || hasOwn(BUILTIN_PRESETS, name);
+// prototype keys cannot be stored safely, and built-in names always load the built-in look.
+export function isReservedName(name) {
+  if (!name || FORBIDDEN_STYLE_KEYS.has(name)) return true;
+  const lower = name.toLowerCase();
+  return lower === "custom" || lower === "current" || BUILTIN_LOWER.has(lower);
+}
+
+export function findSavedStyleKey(presets, name) {
+  if (!presets || !name) return null;
+  if (hasOwn(presets, name)) return name;
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(presets)) {
+    if (key.toLowerCase() === lower) return key;
+  }
+  return null;
 }
 
 // A share code keeps its name unless that name already means a different
@@ -613,12 +628,66 @@ class CursorSmithRuntime {
 
   // Why a style cannot be saved under this name, or null when it can.
   styleSaveProblem(name) {
+    if (FORBIDDEN_STYLE_KEYS.has(name)) {
+      return `"${name}" cannot be used as a style name. Pick another style name.`;
+    }
     if (isReservedName(name)) return `"${name}" is already a Roam Caret look. Pick another style name.`;
     const presets = this._settings.presets || {};
-    if (!hasOwn(presets, name) && Object.keys(presets).length >= MAX_PRESETS) {
+    if (!findSavedStyleKey(presets, name) && Object.keys(presets).length >= MAX_PRESETS) {
       return `Roam Caret keeps ${MAX_PRESETS} saved styles. Save over an existing name.`;
     }
     return null;
+  }
+
+  runToolSerialized(fn) {
+    const prev = this._toolQueue || Promise.resolve();
+    const next = prev.then(fn, fn);
+    this._toolQueue = next.catch(() => {});
+    return next;
+  }
+
+  _buildNextSettings(patch) {
+    const next = normalizeSettings({ ...this._settings, ...patch });
+    if (
+      next.activePreset
+      && !hasOwn(patch, "activePreset")
+      && !this._matchesActivePreset(next)
+    ) {
+      next.activePreset = "";
+    }
+    return next;
+  }
+
+  // Persists look change + optional saved style atomically in one state update.
+  // If persistence rejects, in-memory settings and the live caret are untouched.
+  async commitLookPatch(patch, { saveAs = null } = {}) {
+    const nextPatch = { ...patch };
+    if (saveAs !== null) {
+      const candidate = this._buildNextSettings(nextPatch);
+      const current = this._settings.presets || {};
+      const existing = findSavedStyleKey(current, saveAs);
+      const nextPresets = { ...current };
+      if (existing && existing !== saveAs) delete nextPresets[existing];
+      nextPresets[saveAs] = pickLook(candidate);
+      nextPatch.presets = nextPresets;
+      nextPatch.activePreset = saveAs;
+    }
+    const nextSettings = this._buildNextSettings(nextPatch);
+    const depotIds = this._depotIdsForPatch(nextPatch);
+    if (this._settings.activePreset && !nextSettings.activePreset) {
+      for (const id of ["cs-preset", SAVED_STYLES_ID]) if (!depotIds.includes(id)) depotIds.push(id);
+    }
+    if (nextSettings.activePreset && (hasOwn(nextPatch, "activePreset") || saveAs !== null)) {
+      await this._setStyleName(nextSettings.activePreset);
+    }
+    await persistOptions(this.extensionAPI, nextSettings);
+    this._settings = nextSettings;
+    this.applySettings();
+    this.renderPanel();
+    if (depotIds.length) void mirrorToDepot(this.extensionAPI, this._settings, depotIds).catch(() => {});
+    if (this._depotPanelReady) void this.rebuildPanel().catch(() => {});
+    if (saveAs !== null) this.toast(`Saved "${saveAs}".`);
+    return saveAs;
   }
 
   // Saves the current look under the typed name (empty: the shape). An
@@ -634,9 +703,13 @@ class CursorSmithRuntime {
       this.toast(problem);
       return null;
     }
-    const presets = this._settings.presets || {};
     await this._setStyleName(name);
-    this._set({ activePreset: name, presets: { ...presets, [name]: pickLook(this._settings) } });
+    const current = this._settings.presets || {};
+    const existing = findSavedStyleKey(current, name);
+    const nextPresets = { ...current };
+    if (existing && existing !== name) delete nextPresets[existing];
+    nextPresets[name] = pickLook(this._settings);
+    this._set({ activePreset: name, presets: nextPresets });
     this.toast(`Saved "${name}".`);
     return name;
   }

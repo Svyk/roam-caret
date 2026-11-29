@@ -252,6 +252,23 @@ function resolveStyle(name, settings) {
   return hits.length === 1 ? { name: hits[0][0], snap: hits[0][1] } : null;
 }
 
+function formatInvalidErrors(errors) {
+  if (!errors?.length) return "Invalid value.";
+  const first = errors[0];
+  const tail = errors.length > 1 ? ` (and ${errors.length - 1} more)` : "";
+  return `Invalid value for ${first.key}: expected ${first.expected}.${tail}`;
+}
+
+function findSavedCaseInsensitive(presets, name) {
+  if (!presets || !name) return null;
+  if (hasOwn(presets, name)) return name;
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(presets)) {
+    if (key.toLowerCase() === lower) return key;
+  }
+  return null;
+}
+
 function createGetLookTool(runtime, version) {
   return {
     name: "caret_get_look",
@@ -267,10 +284,15 @@ function createGetLookTool(runtime, version) {
       },
       additionalProperties: false,
     },
-    async execute({ include_defaults } = {}) {
+    async execute(rawArgs) {
       const missing = notRunning(runtime);
       if (missing) return missing;
       try {
+        const args = rawArgs == null ? {} : rawArgs;
+        if (typeof args !== "object" || Array.isArray(args)) {
+          return { ok: false, code: "invalid-arguments", error: "Arguments must be an object." };
+        }
+        const { include_defaults } = args;
         const { settings, mode, mobile } = runtime.lookState();
         const look = {};
         for (const key of TOOL_LOOK_KEYS) {
@@ -323,11 +345,12 @@ function createSetLookTool(runtime) {
       },
       additionalProperties: false,
     },
-    async execute(args = {}) {
+    async execute(rawArgs) {
       const missing = notRunning(runtime);
       if (missing) return missing;
       try {
-        if (!args || typeof args !== "object" || Array.isArray(args)) {
+        const args = rawArgs == null ? {} : rawArgs;
+        if (typeof args !== "object" || Array.isArray(args)) {
           return { ok: false, code: "invalid-arguments", error: "Arguments must be an object." };
         }
         const { style, from_default, save_as, replace_saved, enabled, ...lookPatch } = args;
@@ -346,10 +369,12 @@ function createSetLookTool(runtime) {
           typeErrors.push({ key: "replace_saved", value: replace_saved, expected: "true or false" });
         }
         if (save_as !== undefined
-          && (typeof save_as !== "string" || save_as.trim().length < 1 || save_as.trim().length > MAX_STYLE_NAME)) {
+          && (typeof save_as !== "string" || [...save_as.trim()].length < 1 || [...save_as.trim()].length > MAX_STYLE_NAME)) {
           typeErrors.push({ key: "save_as", value: save_as, expected: `a style name of 1 to ${MAX_STYLE_NAME} characters` });
         }
-        if (typeErrors.length) return { ok: false, code: "invalid-value", errors: typeErrors };
+        if (typeErrors.length) {
+          return { ok: false, code: "invalid-value", errors: typeErrors, error: formatInvalidErrors(typeErrors) };
+        }
 
         if (
           Object.keys(lookPatch).length === 0
@@ -370,78 +395,97 @@ function createSetLookTool(runtime) {
             error: "Unknown setting. caret_set_look lists every setting in its parameters.",
           };
         }
-        if (checked.errors.length) return { ok: false, code: "invalid-value", errors: checked.errors };
+        if (checked.errors.length) {
+          return { ok: false, code: "invalid-value", errors: checked.errors, error: formatInvalidErrors(checked.errors) };
+        }
         const { values, adjusted } = checked;
 
-        const before = runtime.lookState().settings;
-        let resolved = null;
-        if (style !== undefined) {
-          resolved = resolveStyle(style, before);
-          if (!resolved) {
-            return { ok: false, code: "unknown-style", style, styles: styleLists(before) };
+        const run = async () => {
+          const before = runtime.lookState().settings;
+          let resolved = null;
+          if (style !== undefined) {
+            resolved = resolveStyle(style, before);
+            if (!resolved) {
+              return {
+                ok: false,
+                code: "unknown-style",
+                style,
+                styles: styleLists(before),
+                error: `Unknown style "${style}". Pick one from styles.builtin or styles.saved.`,
+              };
+            }
           }
-        }
 
-        const name = save_as === undefined ? null : save_as.trim();
-        if (name !== null) {
-          const problem = runtime.styleSaveProblem(name);
-          if (problem) return { ok: false, code: "cannot-save-style", error: problem };
-          // The Save button overwrites because the user typed the name. An agent may have picked it.
-          if (hasOwn(before.presets, name) && replace_saved !== true) {
-            return {
-              ok: false,
-              code: "style-exists",
-              error: `A saved style named "${name}" already exists. Choose another name, or pass replace_saved true to replace it.`,
-            };
+          const name = save_as === undefined ? null : save_as.trim();
+          if (name !== null) {
+            const problem = runtime.styleSaveProblem(name);
+            if (problem) return { ok: false, code: "cannot-save-style", error: problem };
+            // The Save button overwrites because the user typed the name. An agent may have picked it.
+            const existing = findSavedCaseInsensitive(before.presets, name);
+            if (existing && replace_saved !== true) {
+              return {
+                ok: false,
+                code: "style-exists",
+                error: `A saved style named "${existing}" already exists. Choose another name, or pass replace_saved true to replace it.`,
+              };
+            }
           }
-        }
 
-        let patch = {};
-        if (from_default === true) patch = { ...normalizePresetSnapshot(DEFAULTS) };
-        if (resolved) patch = { ...patch, ...pickLook(resolved.snap) };
-        patch = { ...patch, ...values };
-        if (resolved && Object.keys(values).length === 0) patch.activePreset = resolved.name;
-        else if (from_default === true && !resolved) patch.activePreset = "";
-        if (enabled !== undefined) patch.enabled = enabled;
-        runtime.applyLookPatch(patch);
+          let patch = {};
+          if (from_default === true) patch = { ...normalizePresetSnapshot(DEFAULTS) };
+          if (resolved) patch = { ...patch, ...pickLook(resolved.snap) };
+          patch = { ...patch, ...values };
+          if (resolved && Object.keys(values).length === 0) patch.activePreset = resolved.name;
+          else if (from_default === true && !resolved) patch.activePreset = "";
+          if (enabled !== undefined) patch.enabled = enabled;
 
-        let saved = null;
-        if (name !== null) saved = await runtime.saveStyle(name);
-
-        const { settings, mode, mobile } = runtime.lookState();
-        const applied = {};
-        for (const key of Object.keys(patch)) {
-          if (!LOOK_KEY_SET.has(key)) continue;
-          if (resolved || from_default === true) {
-            if (hasOwn(values, key) || settings[key] !== DEFAULTS[key]) applied[key] = settings[key];
+          let saved = null;
+          if (typeof runtime.commitLookPatch === "function") {
+            saved = await runtime.commitLookPatch(patch, { saveAs: name });
           } else {
-            applied[key] = settings[key];
+            runtime.applyLookPatch(patch);
+            if (name !== null) saved = await runtime.saveStyle(name);
           }
-        }
 
-        const notes = [];
-        if (settings.enabled === false) notes.push("Roam Caret is off. Pass enabled true to show the caret.");
-        if (mobile) notes.push("The caret does not draw on mobile. The look is saved for desktop.");
-        const usesCanvas = needsCanvas(settings);
-        if (usesCanvas) notes.push("This look uses the canvas engine (effects on).");
-        for (const key of Object.keys(values)) {
-          const need = NEEDS[key];
-          if (values[key] === true && need && !need[0](settings)) {
-            notes.push(`${key} has no effect until ${need[1]}.`);
+          const { settings, mode, mobile } = runtime.lookState();
+          const applied = {};
+          for (const key of Object.keys(patch)) {
+            if (!LOOK_KEY_SET.has(key)) continue;
+            if (resolved || from_default === true) {
+              if (hasOwn(values, key) || settings[key] !== DEFAULTS[key]) applied[key] = settings[key];
+            } else {
+              applied[key] = settings[key];
+            }
           }
-        }
 
-        return {
-          ok: true,
-          applied,
-          adjusted,
-          enabled: settings.enabled !== false,
-          mode,
-          usesCanvas,
-          activeStyle: settings.activePreset || null,
-          saved,
-          notes,
+          const notes = [];
+          if (settings.enabled === false) notes.push("Roam Caret is off. Pass enabled true to show the caret.");
+          if (mobile) notes.push("The caret does not draw on mobile. The look is saved for desktop.");
+          const usesCanvas = needsCanvas(settings);
+          if (usesCanvas) notes.push("This look uses the canvas engine (effects on).");
+          for (const key of Object.keys(values)) {
+            const need = NEEDS[key];
+            if (values[key] === true && need && !need[0](settings)) {
+              notes.push(`${key} has no effect until ${need[1]}.`);
+            }
+          }
+
+          return {
+            ok: true,
+            applied,
+            adjusted,
+            enabled: settings.enabled !== false,
+            mode,
+            usesCanvas,
+            activeStyle: settings.activePreset || null,
+            saved,
+            notes,
+          };
         };
+
+        return typeof runtime.runToolSerialized === "function"
+          ? await runtime.runToolSerialized(run)
+          : await run();
       } catch (error) {
         return failed(error);
       }

@@ -493,3 +493,86 @@ test("tools report not-running without a runtime", async () => {
     assert.equal(out.code, "not-running");
   }
 });
+
+test("D12: save_as refuses prototype keys, is atomic on storage failure, handles concurrent calls, matches case-insensitively, and every execute accepts null/undefined with error strings", async () => {
+  await withRuntime(async ({ api, runtime, tools }) => {
+    // Prototype keys and case-insensitive reserved/built-in names refused.
+    for (const bad of ["__proto__", "constructor", "prototype", "fast", "JELL-O", "custom", "current"]) {
+      const res = await tools.caret_set_look.execute({ cursorStyle: "Beam", save_as: bad });
+      assert.equal(res.ok, false, `refuses ${bad}`);
+      assert.equal(res.code, "cannot-save-style", bad);
+      assert.equal(typeof res.error, "string", `${bad} has error`);
+      assert.ok(res.error.length > 0);
+    }
+
+    // Atomic on storage failure: look stays untouched.
+    const beforeSnap = snapshot(runtime);
+    const origSet = api.settings.set;
+    api.settings.set = async (key, value) => {
+      if (key === "cs-style-name" || key === OPTIONS_KEY) throw new Error("disk full");
+      return origSet(key, value);
+    };
+    const failedSave = await tools.caret_set_look.execute({ cursorStyle: "Beam", colorDark: "#ff00aa", save_as: "AtomicTest" });
+    assert.equal(failedSave.ok, false);
+    assert.equal(typeof failedSave.error, "string");
+    assert.equal(snapshot(runtime), beforeSnap, "look is unchanged when storage rejects");
+    api.settings.set = origSet;
+
+    // Concurrent calls close together: second sees first's style.
+    const slowSet = api.settings.set;
+    api.settings.set = async (key, value) => {
+      await new Promise((r) => setTimeout(r, 5));
+      return slowSet(key, value);
+    };
+    const [r1, r2] = await Promise.all([
+      tools.caret_set_look.execute({ colorDark: "#ff0000", save_as: "Red" }),
+      tools.caret_set_look.execute({ colorDark: "#0000ff", save_as: "Blue" }),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    const afterConcurrent = await tools.caret_get_look.execute();
+    assert.ok(afterConcurrent.styles.saved.includes("Red"), "Red persisted");
+    assert.ok(afterConcurrent.styles.saved.includes("Blue"), "Blue persisted");
+
+    // Concurrent duplicate name: second hits style-exists.
+    const [d1, d2] = await Promise.all([
+      tools.caret_set_look.execute({ colorDark: "#111111", save_as: "Twin" }),
+      tools.caret_set_look.execute({ colorDark: "#222222", save_as: "twin" }),
+    ]);
+    assert.equal(d1.ok, true);
+    assert.equal(d2.ok, false);
+    assert.equal(d2.code, "style-exists");
+    assert.equal(typeof d2.error, "string");
+    api.settings.set = slowSet;
+
+    // Case-insensitive replace_saved replaces the one style and takes the new spelling.
+    const savedNeon = await tools.caret_set_look.execute({ cursorStyle: "Underline", save_as: "Neon" });
+    assert.equal(savedNeon.ok, true);
+    const dupCase = await tools.caret_set_look.execute({ cursorStyle: "Beam", save_as: "neon" });
+    assert.equal(dupCase.ok, false);
+    assert.equal(dupCase.code, "style-exists");
+    assert.equal(typeof dupCase.error, "string");
+
+    const repCase = await tools.caret_set_look.execute({ cursorStyle: "Beam", save_as: "neon", replace_saved: true });
+    assert.equal(repCase.ok, true);
+    assert.equal(repCase.saved, "neon");
+    const stylesNow = (await tools.caret_get_look.execute(null)).styles.saved;
+    assert.equal(stylesNow.includes("Neon"), false, "old spelling removed");
+    assert.equal(stylesNow.includes("neon"), true, "new spelling stored");
+
+    // execute(null) and execute() accepted by every tool; every { ok: false } carries error.
+    assert.equal((await tools.caret_get_look.execute(null)).ok, true);
+    assert.equal((await tools.caret_get_look.execute()).ok, true);
+    for (const errRes of [
+      await tools.caret_set_look.execute(null),
+      await tools.caret_set_look.execute(),
+      await tools.caret_set_look.execute({ colorDark: "not-a-hex" }),
+      await tools.caret_set_look.execute({ style: "NoSuchStyle" }),
+      await tools.caret_set_look.execute({ save_as: "" }),
+    ]) {
+      assert.equal(errRes.ok, false);
+      assert.equal(typeof errRes.error, "string");
+      assert.ok(errRes.error.length > 0, `code ${errRes.code} has non-empty error`);
+    }
+  });
+});
