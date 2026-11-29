@@ -2866,3 +2866,60 @@ test("N3 window blur: cover recovery and refresh stay hidden while blurred witho
     ctrl.dispose();
   }
 });
+
+test("window blur safety net: a real key or click while the window is still marked blurred brings the caret back; an untrusted event and a selectionchange do not (lite and canvas)", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    let nowMs = 100;
+    env.win.performance = { now: () => nowMs };
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    const settings = { ...DEFAULTS, hideNativeCaret: true, hideOnWindowBlur: true, smoothEnabled: mode === "canvas" };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+    const shown = () => (mode === "lite" ? ctrl.overlay.style.display !== "none" : measurer.latest() !== null);
+    const frame = () => {
+      nowMs += 16;
+      raf.flush();
+    };
+
+    const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    frame();
+    assert.equal(shown(), true, `${mode}: caret shows in the focused block`);
+
+    // The window reports blur and no focus event ever follows.
+    env.fireWin("blur");
+    assert.equal(shown(), false, `${mode}: hidden on window blur`);
+
+    env.fireDoc("selectionchange", { isTrusted: true });
+    frame();
+    assert.equal(shown(), false, `${mode}: a selectionchange is not proof of focus`);
+
+    env.fireDoc("keyup", { key: "ArrowLeft", target: block });
+    frame();
+    assert.equal(shown(), false, `${mode}: an untrusted keyup does not clear the blur`);
+
+    env.fireDoc("keyup", { key: "ArrowLeft", target: block, isTrusted: true });
+    frame();
+    assert.equal(shown(), true, `${mode}: a real keyup brings the caret back`);
+    assert.equal(block.style.getPropertyValue("caret-color"), "transparent", `${mode}: one caret, the browser caret is hidden again`);
+
+    env.fireWin("blur");
+    assert.equal(shown(), false);
+    env.fireDoc("input", { target: block, isTrusted: true });
+    frame();
+    assert.equal(shown(), true, `${mode}: a real input event brings the caret back`);
+
+    env.fireWin("blur");
+    assert.equal(shown(), false);
+    env.fireDoc("mouseup", { target: block, isTrusted: true });
+    frame();
+    assert.equal(shown(), true, `${mode}: a real click brings the caret back`);
+
+    ctrl.dispose();
+  }
+});

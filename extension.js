@@ -3217,7 +3217,11 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       resizeObserver = null;
     }
   }
-  const onInput = () => {
+  const noteUserInput = (event) => {
+    if (windowBlurred && event?.isTrusted === true) windowBlurred = false;
+  };
+  const onInput = (event) => {
+    noteUserInput(event);
     if (composing) return;
     schedule(true);
   };
@@ -3237,6 +3241,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     schedule(true);
   };
   const onRefreshEvent = (event) => {
+    if (event?.type !== "selectionchange") noteUserInput(event);
     if (composing) return;
     if (event?.type === "keyup" && (event.altKey || event.ctrlKey || event.metaKey || MOVING_KEYS.has(event.key))) {
       settle();

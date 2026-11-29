@@ -1474,7 +1474,15 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
   }
 
-  const onInput = () => {
+  // A real key or click in the page means the window has focus, whatever the
+  // last blur said. A blur with no focus event after it would otherwise leave
+  // a block with no caret of any kind while the user types.
+  const noteUserInput = (event) => {
+    if (windowBlurred && event?.isTrusted === true) windowBlurred = false;
+  };
+
+  const onInput = (event) => {
+    noteUserInput(event);
     if (composing) return; // never measure mid-composition
     schedule(true);
   };
@@ -1500,6 +1508,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   // remeasures and restarts the blink; an unmoved click only restarts it.
   // The signature is value length and selection: no geometry read.
   const onRefreshEvent = (event) => {
+    if (event?.type !== "selectionchange") noteUserInput(event);
     if (composing) return;
     if (event?.type === "keyup" && (event.altKey || event.ctrlKey || event.metaKey || MOVING_KEYS.has(event.key))) {
       settle();
