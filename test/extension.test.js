@@ -336,7 +336,7 @@ test("default settings start lite and smear switches to canvas", async () => {
   await cleanup();
 });
 
-test("pump installs only on canvas and document input listeners stay singular", async () => {
+test("canvas follower installs only on canvas and document input listeners stay singular", async () => {
   installMinimalDom();
   const api = fakeExtensionApi();
   const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
@@ -344,18 +344,18 @@ test("pump installs only on canvas and document input listeners stay singular", 
 
   assert.equal(runtime._mode, "lite");
   assert.equal(docInputListenerCount(), 1);
-  assert.equal(runtime._pumpInstalled, false);
+  assert.equal(runtime._canvasFollower, null);
 
   runtime._set({ smear: true });
   assert.equal(runtime._mode, "canvas");
-  await new Promise((resolve) => setImmediate(resolve));
+  await runtime._engineStart;
   assert.equal(docInputListenerCount(), 1);
-  assert.equal(runtime._pumpInstalled, true);
+  assert.ok(runtime._canvasFollower);
 
   runtime._set({ smear: false });
   assert.equal(runtime._mode, "lite");
   assert.equal(docInputListenerCount(), 1);
-  assert.equal(runtime._pumpInstalled, false);
+  assert.equal(runtime._canvasFollower, null);
 
   await cleanup();
   assert.equal(docInputListenerCount(), 0);
@@ -1128,25 +1128,27 @@ test("the Studio keeps focus when opened from Roam's Settings dialog", async () 
   }
 });
 
-test("canvas pump: no caret field, or a block under the Studio, clears the last caret", async () => {
+test("canvas follower: no caret field, or a block under the Studio, clears the last caret; Settings text fields draw", async () => {
   installMinimalDom();
   const api = fakeExtensionApi();
   const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
   const runtime = getRuntime();
   const block = styledBlock();
   try {
-    runtime.ensureMeasurer();
-    runtime.ensurePump();
+    runtime._set({ smear: true });
+    await runtime._engineStart;
+    assert.ok(runtime._canvasFollower);
+
     document.activeElement = block;
-    runtime._pump();
+    runtime._canvasFollower.refresh();
     assert.ok(runtime._measurer.latest(), "a focused block is measured");
 
     document.activeElement = document.body;
-    runtime._pump();
+    runtime._canvasFollower.refresh();
     assert.equal(runtime._measurer.latest(), null, "focus left: nothing to draw");
 
     document.activeElement = block;
-    runtime._pump();
+    runtime._canvasFollower.refresh();
     assert.ok(runtime._measurer.latest());
     runtime.openSettings();
     assert.equal(runtime._measurer.latest(), null, "the Studio covers the block");
@@ -1155,11 +1157,15 @@ test("canvas pump: no caret field, or a block under the Studio, clears the last 
 
     const depotField = { ...styledBlock(), tagName: "INPUT", type: "text", getAttribute: () => "text", closest: (sel) => (sel.includes(".rm-settings") ? {} : null) };
     document.activeElement = depotField;
-    runtime._pump();
-    assert.equal(runtime._measurer.latest(), null, "a Settings field keeps the browser caret");
+    runtime._canvasFollower.refresh();
+    assert.ok(runtime._measurer.latest(), "a Settings text field now draws the custom caret");
+
+    const passwordField = { ...styledBlock(), tagName: "INPUT", type: "password", getAttribute: () => "password", closest: () => null };
+    document.activeElement = passwordField;
+    runtime._canvasFollower.refresh();
+    assert.equal(runtime._measurer.latest(), null, "a password field keeps the browser caret");
   } finally {
     document.activeElement = document.body;
-    runtime.stopPump();
     await cleanup();
   }
 });
@@ -1202,7 +1208,27 @@ test("startLite and startNative do nothing while suspended", async () => {
   await cleanup();
 });
 
-test("canvas pump coalesces input, selectionchange and keyup into one frame", async () => {
+test("bug hunt: startEngine does nothing while suspended or disposed", async () => {
+  installMinimalDom();
+  const api = fakeExtensionApi();
+  const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
+  const runtime = getRuntime();
+  runtime._settings = { ...runtime._settings, smear: true };
+  runtime.suspend();
+  assert.equal(await runtime.startEngine(), false);
+  assert.equal(runtime._engine, null);
+  assert.equal(runtime._canvasFollower, null);
+  assert.equal(document._docListeners.length, 0);
+
+  await cleanup();
+  runtime._suspended = false;
+  assert.equal(await runtime.startEngine(), false);
+  assert.equal(runtime._engine, null);
+  assert.equal(runtime._canvasFollower, null);
+  assert.equal(document._docListeners.length, 0);
+});
+
+test("canvas follower coalesces input, selectionchange and keyup into one frame", async () => {
   installMinimalDom();
   const api = fakeExtensionApi();
   const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
@@ -1212,12 +1238,13 @@ test("canvas pump coalesces input, selectionchange and keyup into one frame", as
   globalThis.requestAnimationFrame = (fn) => frames.push(fn);
   const block = styledBlock();
   try {
-    runtime.ensureMeasurer();
-    runtime.ensurePump();
+    runtime._set({ smear: true });
+    await runtime._engineStart;
+    frames.length = 0;
     document.activeElement = block;
     const before = runtime._measureCount;
     const fire = (type) => {
-      for (const l of runtime._pumpListeners) if (l.type === type) l.fn({ type });
+      for (const l of [...document._docListeners]) if (l.type === type) l.fn({ type, target: block });
     };
     for (const type of ["input", "selectionchange", "keyup"]) fire(type);
     assert.equal(runtime._measureCount, before, "no measure during dispatch");
@@ -1229,7 +1256,6 @@ test("canvas pump coalesces input, selectionchange and keyup into one frame", as
   } finally {
     globalThis.requestAnimationFrame = savedRaf;
     document.activeElement = document.body;
-    runtime.stopPump();
     await cleanup();
   }
 });

@@ -880,7 +880,7 @@ function under(...classes) {
   return (sel) => (sel.split(",").some((part) => classes.includes(part.trim().replace(/^\./, ""))) ? {} : null);
 }
 
-test("Roam Settings and Studio fields keep the browser caret; only the preview draws", () => {
+test("Roam Settings and Studio text fields draw the custom caret; number, password and Roam Grid keep the browser caret", () => {
   const { lite, doc, listeners, measurer } = installHarness();
   let measured = 0;
   const base = measurer.measure.bind(measurer);
@@ -888,18 +888,30 @@ test("Roam Settings and Studio fields keep the browser caret; only the preview d
     measured += 1;
     return base(el);
   };
-  const fields = [
-    makeInput({ closest: under("rm-settings"), style: makeStyle({ "caret-color": "red" }) }),
-    makeInput({ type: "number", closest: under("rm-modal-dialog--settings") }),
-    makeInput({ closest: under("cs-studio") }),
+  const settingsText = makeInput({ closest: under("rm-settings"), style: makeStyle({ "caret-color": "red" }) });
+  const studioText = makeInput({ closest: under("cs-studio"), style: makeStyle() });
+  const depotSearch = makeInput({ type: null, closest: under("bp3-dialog", "rm-modal-dialog--settings"), style: makeStyle() });
+  for (const field of [settingsText, studioText, depotSearch]) {
+    doc.activeElement = field;
+    listeners.get("focusin")({ target: field });
+    assert.notEqual(lite.overlay.style.display, "none", "text field in settings/studio/depot draws");
+    assert.equal(field.style.getPropertyValue("caret-color"), "transparent");
+  }
+  assert.equal(measured, 3);
+
+  measured = 0;
+  const skipped = [
+    makeInput({ type: "number", closest: under("rm-modal-dialog--settings"), style: makeStyle({ "caret-color": "blue" }) }),
+    makeInput({ type: "password", closest: under("rm-settings"), style: makeStyle({ "caret-color": "blue" }) }),
+    makeTextarea({ closest: under("rg-root"), style: makeStyle({ "caret-color": "blue" }) }),
   ];
-  for (const field of fields) {
+  for (const field of skipped) {
     doc.activeElement = field;
     listeners.get("focusin")({ target: field });
     assert.equal(lite.overlay.style.display, "none");
+    assert.equal(field.style.getPropertyValue("caret-color"), "blue", "browser caret stays untouched");
   }
-  assert.equal(measured, 0, "no measure for a settings field");
-  assert.equal(fields[0].style.getPropertyValue("caret-color"), "red", "its browser caret is untouched");
+  assert.equal(measured, 0, "skipped fields are never measured");
 
   const preview = makeTextarea({ id: "", className: "cs-demo", closest: under("rm-settings") });
   doc.activeElement = preview;
