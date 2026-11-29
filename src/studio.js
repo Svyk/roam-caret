@@ -3,14 +3,14 @@ import { ENUMS } from "./cursor-smith.js";
 export const STUDIO_CSS = `.cs-studio-overlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:flex-start;justify-content:center;padding:24px 16px;overflow:auto;background:rgba(16,22,26,.55);color-scheme:light}
 .bp3-dark .cs-studio-overlay,.rm-dark-theme .cs-studio-overlay,.bt-theme-dark .cs-studio-overlay,.roam-body.dark .cs-studio-overlay{color-scheme:dark}
 .cs-studio{position:relative;z-index:10001;width:min(560px,100%);max-height:calc(100vh - 48px);overflow:auto;box-sizing:border-box;padding:0 14px 20px;border:1px solid rgba(127,127,127,.22);border-radius:8px;background:Canvas;color:CanvasText;box-shadow:0 12px 40px rgba(0,0,0,.18)}
-.cs-studio-preview{position:sticky;top:0;z-index:2;margin:0 -14px 10px;padding:12px 26px 10px;border-bottom:1px solid rgba(127,127,127,.22);background:Canvas}
-@media(max-height:559px){.cs-studio-preview{position:static}}
 .cs-demo{display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:68px;max-height:33vh;padding:8px 10px;border-radius:6px;border:1px solid rgba(127,127,127,.12);background:rgba(127,127,127,.06);color:inherit;font:inherit;line-height:1.5}
 .cs-toast{font-size:12px;color:rgba(127,127,127,.8)}
 .cs-studio-overlay>.cs-toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:10002;padding:6px 10px;border-radius:6px;background:Canvas;border:1px solid rgba(127,127,127,.22)}
 .cs-studio-row{margin:6px 0}
 .cs-studio-group{margin:10px 0;padding:10px 12px}
 .cs-studio-group h4{margin:0 0 8px;font-size:13px}
+.cs-studio-preview{position:sticky;top:0;z-index:2;margin:0 -14px 10px;padding:12px 26px 10px;border-bottom:1px solid rgba(127,127,127,.22);background:Canvas}
+@media(max-height:559px){.cs-studio-preview{position:static}}
 .cs-studio-row p,.cs-studio-preview p{margin:4px 0;font-size:11px;opacity:.65}`;
 
 const RERENDER_KEYS = new Set([

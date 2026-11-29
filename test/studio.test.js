@@ -531,6 +531,62 @@ test("Part B1: Preview group card itself is sticky direct child of Studio, opaqu
   assert.match(STUDIO_CSS, /\.cs-demo\{[^}]*max-height:33vh/);
 });
 
+test("F1/H3: no later STUDIO_CSS rule of equal or greater specificity overrides .cs-studio-preview margin or padding", () => {
+  // Parse top-level CSS rules (excluding @media blocks) in source order.
+  const stripped = STUDIO_CSS.replace(/@media[^{]*\{(?:[^{}]*\{[^}]*\})*\}/g, "");
+  const rules = [];
+  const re = /([^{}]+)\{([^{}]*)\}/g;
+  let m;
+  while ((m = re.exec(stripped))) {
+    const selectors = m[1].split(",").map((s) => s.trim()).filter(Boolean);
+    const props = {};
+    for (const decl of m[2].split(";")) {
+      const colon = decl.indexOf(":");
+      if (colon < 0) continue;
+      props[decl.slice(0, colon).trim().toLowerCase()] = decl.slice(colon + 1).trim();
+    }
+    rules.push({ selectors, props });
+  }
+
+  // Element classes on the pinned preview card: "cs-studio-group cs-studio-preview".
+  const cardClasses = new Set(["cs-studio-group", "cs-studio-preview"]);
+  const matchesCard = (sel) => {
+    // Reject descendant/child combinators (they target children like h4 or p, not the card itself).
+    if (/[\s>~+]/.test(sel)) return false;
+    const classes = [...sel.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map((x) => x[1]);
+    return classes.length > 0 && classes.every((c) => cardClasses.has(c));
+  };
+  const specificity = (sel) => {
+    const ids = (sel.match(/#[a-zA-Z0-9_-]+/g) || []).length;
+    const classes = (sel.match(/\.[a-zA-Z0-9_-]+/g) || []).length;
+    return ids * 100 + classes;
+  };
+
+  let previewIdx = -1;
+  let previewSpec = 0;
+  for (let i = 0; i < rules.length; i += 1) {
+    for (const sel of rules[i].selectors) {
+      if (matchesCard(sel) && sel.includes(".cs-studio-preview")) {
+        previewIdx = i;
+        previewSpec = specificity(sel);
+      }
+    }
+  }
+  assert.ok(previewIdx >= 0, "found .cs-studio-preview rule");
+  assert.equal(rules[previewIdx].props.margin, "0 -14px 10px", "preview bleeds across .cs-studio's 14px horizontal padding with 0 top gap");
+  assert.equal(rules[previewIdx].props.padding, "12px 26px 10px", "preview inner padding aligns with .cs-studio-group content");
+
+  for (let i = previewIdx + 1; i < rules.length; i += 1) {
+    for (const sel of rules[i].selectors) {
+      if (!matchesCard(sel)) continue;
+      if (specificity(sel) >= previewSpec) {
+        assert.equal(rules[i].props.margin, undefined, `later rule "${sel}" must not override preview margin`);
+        assert.equal(rules[i].props.padding, undefined, `later rule "${sel}" must not override preview padding`);
+      }
+    }
+  }
+});
+
 test("D13: gradientCount shows/hides stops 3-4 at once, slider label follows drag, and valid hex updates swatch", () => {
   withFakeDoc((doc) => {
     const ctl = makeCtl({ ...DEFAULTS, gradientEnabled: true, gradientCount: 2 });
