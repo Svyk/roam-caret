@@ -8234,10 +8234,13 @@ var CursorSmithRuntime = class {
     this._stopDiagnose = null;
     this._diagRecorder = createOutcomeRecorder();
     this._lastUndo = null;
+    this._committedSettings = null;
+    this._persistEpoch = 0;
     this.pendingPresetName = "";
     this.lifecycle.add(() => this.teardown());
   }
   teardown() {
+    this._depotPanelReady = false;
     this._stopDiagnose?.();
     this._lastUndo = null;
     this.closeSettings();
@@ -8576,8 +8579,9 @@ var CursorSmithRuntime = class {
     });
   }
   async rebuildPanel() {
+    if (this.lifecycle.disposed || !this._depotPanelReady) return;
     await mirrorToDepot(this.extensionAPI, this._settings);
-    if (!this._depotPanelReady) return;
+    if (this.lifecycle.disposed || !this._depotPanelReady) return;
     await this.lifecycle.settingsPanel(this.extensionAPI, this.depotPanelConfig());
   }
   async setFromDepot(id, raw) {
@@ -8648,17 +8652,47 @@ var CursorSmithRuntime = class {
     this._lastUndo = snapshot || null;
   }
   async deleteSavedStyle(name) {
-    const current = this._settings.presets || {};
-    const nextPresets = { ...current };
+    const prevSettings = this._settings;
+    const prevPresets = prevSettings.presets || {};
+    const hadPrev = hasOwn2(prevPresets, name);
+    const prevSnap = hadPrev ? prevPresets[name] : void 0;
+    const nextPresets = { ...prevPresets };
     delete nextPresets[name];
     const nextPatch = { presets: nextPresets };
-    const wasActive = this._settings.activePreset === name;
+    const wasActive = prevSettings.activePreset === name;
+    const prevActive = prevSettings.activePreset;
     if (wasActive) nextPatch.activePreset = "";
     const nextSettings = this._buildNextSettings(nextPatch);
-    await persistOptions(this.extensionAPI, nextSettings);
     this._settings = nextSettings;
+    this._committedSettings = nextSettings;
     this._liveDirty = false;
+    const epoch = this._persistEpoch = (this._persistEpoch || 0) + 1;
     this.renderPanel();
+    try {
+      await persistOptions(this.extensionAPI, nextSettings);
+    } catch (err) {
+      if (!this.lifecycle.disposed) {
+        const rollback = (base) => {
+          const restored = { ...base };
+          const curPresets = { ...base.presets || {} };
+          if (hadPrev && !hasOwn2(curPresets, name)) curPresets[name] = prevSnap;
+          restored.presets = curPresets;
+          if (wasActive && base.activePreset === "") restored.activePreset = prevActive;
+          return normalizeSettings(restored);
+        };
+        this._settings = rollback(this._settings);
+        if (this._committedSettings) this._committedSettings = rollback(this._committedSettings);
+        if (this._persistEpoch !== epoch && this._committedSettings) {
+          this._guardWrite(persistOptions(this.extensionAPI, this._committedSettings));
+        }
+        this.renderPanel();
+      }
+      throw err;
+    }
+    if (this.lifecycle.disposed) return name;
+    if (this._persistEpoch !== epoch && this._committedSettings) {
+      this._guardWrite(persistOptions(this.extensionAPI, this._committedSettings));
+    }
     const depotIds = wasActive ? ["cs-preset", SAVED_STYLES_ID] : [SAVED_STYLES_ID];
     this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
     if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
@@ -8738,33 +8772,95 @@ var CursorSmithRuntime = class {
     }
     return next;
   }
-  // Persists look change + optional saved style atomically in one state update.
-  // If persistence rejects, in-memory settings and the live caret are untouched.
+  // Lands look change + optional saved style immediately in one state update,
+  // then persists. Concurrent edits survive; on write failure only untouched
+  // keys from this call are restored; after unload nothing runs.
   async commitLookPatch(patch, { saveAs = null } = {}) {
+    const prevSettings = this._settings;
+    const prevPresets = prevSettings.presets || {};
     const nextPatch = { ...patch };
+    let presetChange = null;
     if (saveAs !== null) {
       const candidate = this._buildNextSettings(nextPatch);
-      const current = this._settings.presets || {};
-      const existing = findSavedStyleKey(current, saveAs);
-      const nextPresets = { ...current };
-      if (existing && existing !== saveAs) delete nextPresets[existing];
-      nextPresets[saveAs] = pickLook(candidate);
+      const nextPresets = { ...prevPresets };
+      const removed = [];
+      const existing = findSavedStyleKey(prevPresets, saveAs);
+      if (existing && existing !== saveAs) {
+        removed.push({ name: existing, prev: prevPresets[existing] });
+        delete nextPresets[existing];
+      }
+      const snap = pickLook(candidate);
+      nextPresets[saveAs] = snap;
       nextPatch.presets = nextPresets;
       nextPatch.activePreset = saveAs;
+      presetChange = {
+        savedName: saveAs,
+        hadPrev: hasOwn2(prevPresets, saveAs),
+        prevSnap: prevPresets[saveAs],
+        nextSnap: snap,
+        removed
+      };
     }
     const nextSettings = this._buildNextSettings(nextPatch);
     const depotIds = this._depotIdsForPatch(nextPatch);
-    if (this._settings.activePreset && !nextSettings.activePreset) {
+    if (prevSettings.activePreset && !nextSettings.activePreset) {
       for (const id of ["cs-preset", SAVED_STYLES_ID]) if (!depotIds.includes(id)) depotIds.push(id);
     }
-    if (nextSettings.activePreset && (hasOwn2(nextPatch, "activePreset") || saveAs !== null)) {
-      await this._setStyleName(nextSettings.activePreset);
+    const changedScalars = [];
+    for (const key of Object.keys(nextSettings)) {
+      if (key === "presets") continue;
+      if (prevSettings[key] !== nextSettings[key]) {
+        changedScalars.push({ key, prev: prevSettings[key], next: nextSettings[key] });
+      }
     }
-    await persistOptions(this.extensionAPI, nextSettings);
+    if (presetChange) presetChange.nextSnap = nextSettings.presets?.[saveAs];
     this._settings = nextSettings;
+    this._committedSettings = nextSettings;
     this._liveDirty = false;
+    const epoch = this._persistEpoch = (this._persistEpoch || 0) + 1;
     this.applySettings();
     this.renderPanel();
+    try {
+      await persistOptions(this.extensionAPI, nextSettings);
+    } catch (err) {
+      if (!this.lifecycle.disposed) {
+        const rollback = (base) => {
+          const restored = { ...base };
+          for (const { key, prev, next } of changedScalars) {
+            if (base[key] === next) restored[key] = prev;
+          }
+          if (presetChange) {
+            const curPresets = { ...base.presets || {} };
+            const { savedName, hadPrev, prevSnap, nextSnap, removed } = presetChange;
+            if (hasOwn2(curPresets, savedName) && nextSnap && lookKey(curPresets[savedName]) === lookKey(nextSnap)) {
+              if (hadPrev) curPresets[savedName] = prevSnap;
+              else delete curPresets[savedName];
+            }
+            for (const { name, prev: oldSnap } of removed) {
+              if (!hasOwn2(curPresets, name)) curPresets[name] = oldSnap;
+            }
+            restored.presets = curPresets;
+          }
+          return normalizeSettings(restored);
+        };
+        this._settings = rollback(this._settings);
+        if (this._committedSettings) this._committedSettings = rollback(this._committedSettings);
+        if (this._persistEpoch !== epoch && this._committedSettings) {
+          this._guardWrite(persistOptions(this.extensionAPI, this._committedSettings));
+        }
+        this.applySettings();
+        this.renderPanel();
+      }
+      throw err;
+    }
+    if (this.lifecycle.disposed) return saveAs;
+    if (this._persistEpoch !== epoch && this._committedSettings) {
+      this._guardWrite(persistOptions(this.extensionAPI, this._committedSettings));
+    }
+    if (nextSettings.activePreset && this._settings.activePreset === nextSettings.activePreset && (hasOwn2(nextPatch, "activePreset") || saveAs !== null)) {
+      await this._setStyleName(nextSettings.activePreset);
+      if (this.lifecycle.disposed) return saveAs;
+    }
     if (depotIds.length) this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
     if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
     if (saveAs !== null) this.toast(`Saved "${saveAs}".`);
@@ -8848,6 +8944,8 @@ var CursorSmithRuntime = class {
       this._settings.activePreset = "";
       for (const id of ["cs-preset", SAVED_STYLES_ID]) if (!depotIds.includes(id)) depotIds.push(id);
     }
+    this._committedSettings = this._settings;
+    this._persistEpoch = (this._persistEpoch || 0) + 1;
     if (hasOwn2(patch, "activePreset") && this._settings.activePreset) {
       this._guardWrite(this._setStyleName(this._settings.activePreset));
     }

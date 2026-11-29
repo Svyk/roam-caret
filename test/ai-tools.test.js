@@ -884,3 +884,121 @@ test("D12: save_as refuses prototype keys, is atomic on storage failure, handles
     }
   });
 });
+
+test("F3: tool write lands immediately, concurrent _set/_setLive survive, failed write rolls back only untouched keys, and unload cancels post-write work", async () => {
+  await withRuntime(async ({ api, runtime, tools }) => {
+    // 1. Concurrent _set and _setLive during a pending commitLookPatch survive in memory and on disk.
+    let releaseWrite = null;
+    let blockNextOptions = false;
+    const origSet = api.settings.set;
+    api.settings.set = async (key, value) => {
+      if (blockNextOptions && key === OPTIONS_KEY) {
+        blockNextOptions = false;
+        await new Promise((res) => { releaseWrite = res; });
+      }
+      return origSet(key, value);
+    };
+
+    blockNextOptions = true;
+    const toolPromise = tools.caret_set_look.execute({ look: { glow: false } });
+    await Promise.resolve();
+    // Change landed in memory immediately before write resolved.
+    assert.equal(runtime._settings.glow, false, "tool change lands in memory at once");
+
+    // Concurrent Studio edits while write is in flight.
+    runtime._set({ smoothEnabled: true });
+    runtime._setLive({ cursorOpacity: 0.4 });
+
+    releaseWrite();
+    const res = await toolPromise;
+    await Promise.resolve();
+    assert.equal(res.ok, true);
+    assert.equal(runtime._settings.glow, false, "tool edit kept");
+    assert.equal(runtime._settings.smoothEnabled, true, "concurrent _set survives");
+    assert.equal(runtime._settings.cursorOpacity, 0.4, "concurrent _setLive survives");
+    assert.equal(runtime._liveDirty, true, "liveDirty preserved");
+    assert.equal(api.settings.get(OPTIONS_KEY)?.smoothEnabled, true, "concurrent _set survives on disk");
+
+    // 2. Failed write restores ONLY untouched keys from this call, leaves concurrently edited keys alone,
+    //    never writes cs-style-name, never advances undo, and never blocks the next call.
+    const undoBefore = runtime.getUndoSnapshot();
+    let rejectWrite = null;
+    api.settings.set = async (key, value) => {
+      if (key === OPTIONS_KEY && !rejectWrite) {
+        return new Promise((_res, rej) => { rejectWrite = rej; });
+      }
+      return origSet(key, value);
+    };
+    const prevWidth = runtime._settings.caretWidthPx;
+    const prevStyleName = api.settings.get("cs-style-name");
+    const failPromise = tools.caret_set_look.execute({
+      look: { cursorStyle: "Underline", caretWidthPx: 6 },
+      save_as: "NeverStored",
+    });
+    await Promise.resolve();
+    assert.equal(runtime._settings.cursorStyle, "Underline", "optimistic update applied immediately");
+    assert.equal(runtime._settings.caretWidthPx, 6);
+    assert.equal(api.settings.get("cs-style-name"), prevStyleName, "_setStyleName not called before persist succeeds");
+
+    // User edits caretWidthPx while write is in flight; cursorStyle is untouched.
+    api.settings.set = origSet;
+    runtime._set({ caretWidthPx: 9 });
+
+    rejectWrite(new Error("storage failed"));
+    const failed = await failPromise;
+    assert.equal(failed.ok, false);
+    assert.equal(runtime._settings.caretWidthPx, 9, "concurrently edited key is left alone on rollback");
+    assert.notEqual(runtime._settings.cursorStyle, "Underline", "untouched key is restored on rollback");
+    assert.equal("NeverStored" in runtime._settings.presets, false, "unsaved style rolled back");
+    assert.equal(api.settings.get("cs-style-name"), prevStyleName, "_setStyleName left clean on failure");
+    assert.deepEqual(runtime.getUndoSnapshot(), undoBefore, "undo snapshot not advanced on failure");
+    assert.notEqual(prevWidth, 9);
+
+    // Next serialized call succeeds normally.
+    const nextOk = await tools.caret_set_look.execute({ look: { caretWidthPx: 5 } });
+    assert.equal(nextOk.ok, true);
+    assert.equal(runtime._settings.caretWidthPx, 5);
+  });
+
+  // 3. A write resolving after onunload does nothing (no mirrorToDepot, no panel.create).
+  let releaseAfterUnload = null;
+  let blockUnloadWrite = false;
+  let panelCreates = 0;
+  let setCallsAfterUnload = 0;
+  let unloaded = false;
+  const api = fakeExtensionApi();
+  const baseSet = api.settings.set;
+  api.settings.set = async (key, value) => {
+    if (unloaded) setCallsAfterUnload += 1;
+    if (blockUnloadWrite && key === OPTIONS_KEY) {
+      blockUnloadWrite = false;
+      await new Promise((res) => { releaseAfterUnload = res; });
+    }
+    return baseSet(key, value);
+  };
+  const basePanelCreate = api.settings.panel.create;
+  api.settings.panel.create = async (cfg) => {
+    panelCreates += 1;
+    return basePanelCreate(cfg);
+  };
+
+  const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
+  const tools = Object.fromEntries(
+    globalThis.window.RoamExtensionTools[EXTENSION_TOOLS_KEY].tools.map((t) => [t.name, t]),
+  );
+  blockUnloadWrite = true;
+  const pending = tools.caret_set_look.execute({ look: { caretWidthPx: 7 }, save_as: "AfterUnload" });
+  await Promise.resolve();
+  await cleanup();
+  await extension.onunload();
+  unloaded = true;
+  panelCreates = 0;
+  setCallsAfterUnload = 0;
+
+  releaseAfterUnload();
+  await pending;
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(panelCreates, 0, "no depot panel rebuild after unload");
+  assert.equal(setCallsAfterUnload, 0, "no settings mirror or style-name write after unload");
+});
