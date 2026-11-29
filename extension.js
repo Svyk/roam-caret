@@ -4982,15 +4982,14 @@ function isVisiblyRendered(el2) {
   return true;
 }
 function chromeInsets(e, doc) {
-  const now = Date.now();
   const c = e._chromeCache;
-  if (c && c.doc === doc && now - c.t < 500) return c;
+  if (c && c.doc === doc && (!c.tb || c.tb.isConnected !== false)) return c;
   const win = doc.defaultView || window;
   let top = 0;
   let topbarZ = 0;
   const vh = Number(win?.innerHeight);
   const bottom = Number.isFinite(vh) && vh > 0 ? vh : 0;
-  const tb = doc.querySelector?.(".rm-topbar");
+  const tb = doc.querySelector?.(".rm-topbar") || null;
   if (tb) {
     const b = tb.getBoundingClientRect();
     if (b.height > 0 && b.top <= b.height) top = Math.max(top, b.bottom);
@@ -5003,7 +5002,7 @@ function chromeInsets(e, doc) {
     } catch {
     }
   }
-  e._chromeCache = { doc, t: now, top, bottom, topbarZ };
+  e._chromeCache = { doc, tb, top, bottom, topbarZ };
   return e._chromeCache;
 }
 function getFullViewportRect(e, doc) {
@@ -5092,6 +5091,13 @@ function installWakeListeners(e) {
   const doc = e._doc || document;
   const win = doc.defaultView || window;
   const onActivity = /* @__PURE__ */ __name2(() => e.markActivity(), "onActivity");
+  const onCaretActivity = /* @__PURE__ */ __name2(() => {
+    if (e.lastActive || e.measurer?.latest?.()) {
+      e.markActivity();
+    } else if (e.torchEngineActive) {
+      e.wakeTorch();
+    }
+  }, "onCaretActivity");
   const onMouseMove = /* @__PURE__ */ __name2((ev) => {
     e.mouseX = ev.clientX;
     e.mouseY = ev.clientY;
@@ -5136,20 +5142,20 @@ function installWakeListeners(e) {
   const capPassive = { capture: true, passive: true };
   on(win, "keydown", onKeyDown, cap);
   on(win, "keyup", onActivity, capPassive);
-  on(win, "pointerdown", onActivity, capPassive);
-  on(win, "pointerup", onActivity, capPassive);
-  on(win, "mouseup", onActivity, capPassive);
+  on(win, "pointerdown", onCaretActivity, capPassive);
+  on(win, "pointerup", onCaretActivity, capPassive);
+  on(win, "mouseup", onCaretActivity, capPassive);
   on(win, "focusin", onActivity, capPassive);
   on(win, "focusout", onActivity, capPassive);
-  on(win, "wheel", onActivity, capPassive);
-  on(win, "scroll", onActivity, capPassive);
+  on(win, "wheel", onCaretActivity, capPassive);
+  on(win, "scroll", onCaretActivity, capPassive);
   on(win, "mousemove", onMouseMove, capPassive);
   on(win, "resize", onResize);
   on(win, "focus", onActivity);
   on(win, "blur", onActivity);
   on(doc, "selectionchange", onActivity);
   on(win.visualViewport, "resize", onActivity, { passive: true });
-  on(win.visualViewport, "scroll", onActivity, { passive: true });
+  on(win.visualViewport, "scroll", onCaretActivity, { passive: true });
   return () => {
     for (const [target, type, fn, opts] of bound) {
       try {
@@ -5255,9 +5261,14 @@ function updateOverlayTarget(e) {
     e.lastCaret = caret;
   }
   const useMouse = mode === "mouse" || mode === "auto" && (Date.now() - e.lastMouseMove < 800 || !e.lastCaret);
+  e._torchAutoReturnMs = 0;
   if (useMouse) {
     e.tx = e.mouseX;
     e.ty = e.mouseY;
+    if (mode === "auto" && e.lastCaret) {
+      const rem = 800 - (Date.now() - e.lastMouseMove);
+      if (rem > 0) e._torchAutoReturnMs = Math.max(16, Math.ceil(rem) + 4);
+    }
   } else if (e.lastCaret) {
     e.tx = e.lastCaret.x;
     e.ty = (e.lastCaret.top + e.lastCaret.bottom) / 2;
@@ -5266,26 +5277,45 @@ function updateOverlayTarget(e) {
 function startTorch(e) {
   if (e.torchEngineActive) return;
   e.torchEngineActive = true;
+  e._torchParked = false;
+  e._torchAutoReturnMs = 0;
   const win = (e._doc || document).defaultView || window;
   e.x = e.tx = win.innerWidth / 2;
   e.y = e.ty = win.innerHeight / 2;
   const schedule = /* @__PURE__ */ __name2(() => {
     if (!e.torchEngineActive) return;
     if (e._torchGear === "hot") {
+      e._torchParked = false;
       e.torchRaf = requestAnimationFrame(tick);
       return;
     }
-    const delay = e._torchGear === "pulse" ? TORCH_PULSE_FRAME_MS : 150;
-    e._torchIdleT = win.setTimeout(() => {
-      e._torchIdleT = 0;
-      if (e.torchEngineActive) e.torchRaf = requestAnimationFrame(tick);
-    }, delay);
+    if (e._torchGear === "pulse") {
+      e._torchParked = false;
+      e._torchIdleT = win.setTimeout(() => {
+        e._torchIdleT = 0;
+        if (e.torchEngineActive) e.torchRaf = requestAnimationFrame(tick);
+      }, TORCH_PULSE_FRAME_MS);
+      return;
+    }
+    if (e._torchAutoReturnMs > 0) {
+      const delay = e._torchAutoReturnMs;
+      e._torchAutoReturnMs = 0;
+      e._torchParked = false;
+      e._torchIdleT = win.setTimeout(() => {
+        e._torchIdleT = 0;
+        if (e.torchEngineActive) e.torchRaf = requestAnimationFrame(tick);
+      }, delay);
+      return;
+    }
+    e._torchParked = true;
   }, "schedule");
   const tick = /* @__PURE__ */ __name2(() => {
+    e.torchRaf = 0;
     if (!e.torchEngineActive) return;
     e._torchGear = "idle";
+    e._torchAutoReturnMs = 0;
     try {
-      if (!e.settings.torchEffect) {
+      if (!e.settings.torchEffect || !e.windowFocused()) {
         if (e.overlay) e.overlay.classList.add("cs-torch-hidden");
       } else {
         const overlay = ensureTorchOverlay(e);
@@ -5311,36 +5341,38 @@ function startTorch(e) {
           }
           const doc = e._doc || document;
           const rect = getCaretClipRect(e, doc) || getFullViewportRect(e, doc);
-          const top = Math.round(rect.top);
-          const left = Math.round(rect.left);
-          const key = `${top},${left},${Math.round(rect.width)},${Math.round(rect.height)}`;
-          if (key !== e._lastOverlayRect) {
-            e._lastOverlayRect = key;
-            overlay.style.top = top + "px";
-            overlay.style.left = left + "px";
-            overlay.style.width = Math.round(rect.width) + "px";
-            overlay.style.height = Math.round(rect.height) + "px";
+          if (rect) {
+            const top = Math.round(rect.top);
+            const left = Math.round(rect.left);
+            const key = `${top},${left},${Math.round(rect.width)},${Math.round(rect.height)}`;
+            if (key !== e._lastOverlayRect) {
+              e._lastOverlayRect = key;
+              overlay.style.top = top + "px";
+              overlay.style.left = left + "px";
+              overlay.style.width = Math.round(rect.width) + "px";
+              overlay.style.height = Math.round(rect.height) + "px";
+            }
+            const hideForModal = false;
+            const pulse = !hideForModal && !!e.settings.overlayBlinkSync && !!e.settings.blinkingEnabled;
+            let radius = e.settings.overlayRadius;
+            if (pulse) {
+              const depth = Math.max(0, Math.min(1, e.settings.overlayBlinkDepth ?? 0.25));
+              radius *= 1 - depth * (1 - blinkPhase(e, performance.now()));
+              if (e._torchGear === "idle") e._torchGear = "pulse";
+            }
+            const rKey = Math.max(1, Math.round(radius));
+            if (rKey !== e._lastTorchRadius) {
+              e._lastTorchRadius = rKey;
+              overlay.style.setProperty("--torch-radius", rKey + "px");
+            }
+            const posKey = (e.x - left).toFixed(1) + "," + (e.y - top).toFixed(1);
+            if (posKey !== e._lastTorchPos) {
+              e._lastTorchPos = posKey;
+              overlay.style.setProperty("--torch-x", (e.x - left).toFixed(1) + "px");
+              overlay.style.setProperty("--torch-y", (e.y - top).toFixed(1) + "px");
+            }
+            overlay.classList.toggle("cs-torch-hidden", hideForModal);
           }
-          const hideForModal = false;
-          const pulse = !hideForModal && !!e.settings.overlayBlinkSync && !!e.settings.blinkingEnabled;
-          let radius = e.settings.overlayRadius;
-          if (pulse) {
-            const depth = Math.max(0, Math.min(1, e.settings.overlayBlinkDepth ?? 0.25));
-            radius *= 1 - depth * (1 - blinkPhase(e, performance.now()));
-            if (e._torchGear === "idle") e._torchGear = "pulse";
-          }
-          const rKey = Math.max(1, Math.round(radius));
-          if (rKey !== e._lastTorchRadius) {
-            e._lastTorchRadius = rKey;
-            overlay.style.setProperty("--torch-radius", rKey + "px");
-          }
-          const posKey = (e.x - left).toFixed(1) + "," + (e.y - top).toFixed(1);
-          if (posKey !== e._lastTorchPos) {
-            e._lastTorchPos = posKey;
-            overlay.style.setProperty("--torch-x", (e.x - left).toFixed(1) + "px");
-            overlay.style.setProperty("--torch-y", (e.y - top).toFixed(1) + "px");
-          }
-          overlay.classList.toggle("cs-torch-hidden", hideForModal);
         }
       }
     } catch (err) {
@@ -5357,6 +5389,8 @@ function startTorch(e) {
 }
 function stopTorch(e) {
   e.torchEngineActive = false;
+  e._torchParked = false;
+  e._torchAutoReturnMs = 0;
   if (e.torchRaf) {
     cancelAnimationFrame(e.torchRaf);
     e.torchRaf = 0;
@@ -5553,6 +5587,8 @@ var init_cursor_engine = __esm({
         this._lastTorchPos = null;
         this._clipTop = 0;
         this._parked = false;
+        this._torchParked = false;
+        this._torchAutoReturnMs = 0;
         this._clipChainFor = null;
         this._clipChain = [];
         this._chromeCache = null;
@@ -5654,10 +5690,17 @@ var init_cursor_engine = __esm({
       /** Torch-only wake: pointer movement retargets the spotlight but must not
        *  spin the cursor canvas up to full rate. */
       wakeTorch() {
+        if (!this.torchEngineActive || !this._torchTick) return;
         if (this._torchIdleT) {
           clearTimeout(this._torchIdleT);
           this._torchIdleT = 0;
-          if (this.torchEngineActive && this._torchTick) this.torchRaf = requestAnimationFrame(this._torchTick);
+          this._torchParked = false;
+          if (!this.torchRaf) this.torchRaf = requestAnimationFrame(this._torchTick);
+          return;
+        }
+        if (this._torchParked) {
+          this._torchParked = false;
+          if (!this.torchRaf) this.torchRaf = requestAnimationFrame(this._torchTick);
         }
       }
       /**
@@ -6349,7 +6392,7 @@ var init_cursor_engine = __esm({
         !!this._ghostMoving || this.trail.length > 0 || this.particles.length > 0 || this.flamePixels.length > 0 || this.thunderbolts.length > 0 || this.heat > 0 || !!this._smearMoving;
         const energyShimmer = !!eff.energyEffect && !!this.lastActive;
         const idleRamping = this._idleRamping();
-        const recentInput = nowT - (this._lastActivityT || 0) < 1200;
+        const recentInput = !!this.lastActive && nowT - (this._lastActivityT || 0) < 1200;
         let blinkFading = false;
         let blinkBucket = 1;
         if (eff.blinkingEnabled && this.lastActive) {
@@ -6445,6 +6488,7 @@ var init_cursor_engine = __esm({
       }
       /** Re-measure after a viewport change. */
       resize() {
+        this._chromeCache = null;
         resizeCanvas(this);
       }
     }, __name2(_a, "CursorEngine"), _a);

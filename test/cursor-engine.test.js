@@ -281,3 +281,181 @@ test("D8: idle Stardust and Idle fade arm one wake timer when blinking is off, p
     Object.assign(globalThis, saved);
   }
 });
+
+test("D9: torch parks when settled and not pulsing, wakes on activity/mousemove; chromeInsets caches .rm-topbar; no-caret wheel/scroll/pointer does not spin canvas", () => {
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const addTo = (bag) => (type, fn) => {
+    if (!bag.has(type)) bag.set(type, []);
+    bag.get(type).push(fn);
+  };
+  const removeFrom = (bag) => (type, fn) => {
+    const arr = bag.get(type);
+    if (!arr) return;
+    const i = arr.indexOf(fn);
+    if (i >= 0) arr.splice(i, 1);
+  };
+
+  let topbarQueries = 0;
+  let topbarConnected = true;
+  const topbar = {
+    get isConnected() { return topbarConnected; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 45, height: 45, left: 0, right: 800, width: 800 }),
+  };
+
+  const makeEl = (tag) => {
+    const props = new Map();
+    const classes = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      className: "",
+      classList: {
+        contains: (c) => classes.has(c),
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+      },
+      style: {
+        setProperty: (k, v) => props.set(k, v),
+        getPropertyValue: (k) => props.get(k) || "",
+      },
+      appendChild() {},
+      remove() { this.isConnected = false; },
+      getContext: () => ({
+        setTransform() {},
+        clearRect() {},
+        save() {},
+        restore() {},
+      }),
+      get ownerDocument() { return doc; },
+    };
+  };
+
+  let docFocused = true;
+  const timers = [];
+  const rafs = [];
+  const win = {
+    innerWidth: 800,
+    innerHeight: 600,
+    devicePixelRatio: 1,
+    navigator: { userAgent: "" },
+    getComputedStyle: () => ({ position: "fixed", zIndex: "10", overflowX: "visible", overflowY: "visible" }),
+    addEventListener: addTo(winListeners),
+    removeEventListener: removeFrom(winListeners),
+    setTimeout: (fn, ms) => (timers.push({ fn, ms }), timers.length),
+    clearTimeout() {},
+    visualViewport: { addEventListener() {}, removeEventListener() {} },
+  };
+  const doc = {
+    body: { classList: { contains: () => false }, appendChild() {} },
+    documentElement: { classList: { contains: () => false } },
+    defaultView: win,
+    hidden: false,
+    visibilityState: "visible",
+    hasFocus: () => docFocused,
+    activeElement: null,
+    createElement: makeEl,
+    querySelector(sel) {
+      if (sel === ".rm-topbar") {
+        topbarQueries += 1;
+        return topbar;
+      }
+      return null;
+    },
+    addEventListener: addTo(docListeners),
+    removeEventListener: removeFrom(docListeners),
+  };
+
+  const saved = {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  };
+  globalThis.setTimeout = (fn, ms) => (timers.push({ fn, ms }), timers.length);
+  globalThis.clearTimeout = () => {};
+  globalThis.requestAnimationFrame = (fn) => (rafs.push(fn), rafs.length);
+  globalThis.cancelAnimationFrame = () => {};
+
+  const drainRafs = (limit = 10) => {
+    let steps = 0;
+    while (rafs.length && steps++ < limit) {
+      const batch = rafs.splice(0, rafs.length);
+      for (const fn of batch) fn();
+    }
+    return steps;
+  };
+
+  try {
+    const engine = new CursorEngine({
+      settings: {
+        ...DEFAULTS,
+        torchEffect: true,
+        overlayFollowMode: "caret",
+        overlayBlinkSync: false,
+        blinkingEnabled: false,
+        hideOnWindowBlur: true,
+      },
+      doc,
+      measurer: { latest: () => null },
+    });
+
+    engine.start();
+    // Run initial frames; with no caret, both canvas loop and torch loop settle and park with 0 timers.
+    let now = performance.now() + 200;
+    const origNow = performance.now;
+    performance.now = () => (now += 20);
+    try {
+      drainRafs(20);
+      assert.equal(engine._parked, true, "canvas loop parks immediately with no caret");
+      assert.equal(engine._torchParked, true, "torch loop parks when settled and not pulsing");
+      assert.equal(timers.length, 0, "no 150ms idle polling timer is armed");
+      assert.equal(topbarQueries, 1, "chromeInsets queries .rm-topbar once");
+
+      // Repeated getClipRect calls do not re-query .rm-topbar.
+      engine.getClipRect();
+      engine.getClipRect();
+      assert.equal(topbarQueries, 1, "cached .rm-topbar reused across calls");
+
+      // Disconnecting topbar or resizing re-queries once.
+      topbarConnected = false;
+      engine.getClipRect();
+      assert.equal(topbarQueries, 2, "re-queries when cached .rm-topbar is disconnected");
+      topbarConnected = true;
+      for (const fn of winListeners.get("resize") || []) fn();
+      drainRafs(5);
+      assert.equal(topbarQueries, 3, "re-queries after resize");
+
+      // With no caret (lastActive === null), wheel/scroll/pointer do NOT wake the canvas loop.
+      assert.equal(engine._parked, true, "canvas loop parked after resize with no caret");
+      assert.equal(engine._torchParked, true, "torch parked after resize");
+      rafs.length = 0;
+      for (const type of ["wheel", "scroll", "pointerdown", "pointerup", "mouseup"]) {
+        for (const fn of winListeners.get(type) || []) fn({});
+      }
+      assert.equal(engine._parked, true, "wheel/scroll/pointer must not unpark canvas loop when lastActive is null");
+
+      // Drain the torch wake from pointer/scroll, then test mousemove waking parked torch.
+      drainRafs(5);
+      assert.equal(engine._torchParked, true);
+      rafs.length = 0;
+      for (const fn of winListeners.get("mousemove") || []) fn({ clientX: 120, clientY: 90 });
+      assert.equal(engine._torchParked, false, "mousemove wakes parked torch");
+      assert.equal(rafs.length, 1, "torch schedules one rAF on wake");
+
+      // Unfocused window hides and parks torch without timers.
+      docFocused = false;
+      timers.length = 0;
+      drainRafs(5);
+      assert.equal(engine._torchParked, true, "unfocused window parks torch");
+      assert.equal(timers.length, 0);
+    } finally {
+      performance.now = origNow;
+    }
+
+    engine.stop();
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+});
