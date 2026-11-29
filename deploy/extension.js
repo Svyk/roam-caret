@@ -838,16 +838,29 @@ function renderStudio(root, ctl) {
       max,
       step,
       onInput: (e) => {
-        const v = Number(e.target.value);
-        if (Number.isFinite(v)) ctl.setLive({ [key]: v });
+        const raw = String(e.target.value ?? "").trim();
+        if (!raw) return;
+        const v = Number(raw);
+        if (!Number.isFinite(v)) return;
+        if (RERENDER_KEYS.has(key)) {
+          ctl.set({ [key]: v });
+          ctl.rerender();
+        } else {
+          ctl.setLive({ [key]: v });
+        }
       },
-      onChange: (e) => ctl.set({ [key]: Number(e.target.value) })
+      onChange: (e) => {
+        ctl.set({ [key]: Number(e.target.value) });
+        if (RERENDER_KEYS.has(key)) ctl.rerender();
+      }
     });
     const bits = [label, input];
     if (unit) bits.push(" " + unit);
     return row(...bits);
   };
   const range = (key, label, { min, max, step, format }) => {
+    const fmt = (v) => format ? format(v) : String(v);
+    const valEl = h("span", { class: "cs-studio-val" }, fmt(Number(s[key])));
     const input = h("input", {
       type: "range",
       class: "bp3-input",
@@ -855,23 +868,45 @@ function renderStudio(root, ctl) {
       min,
       max,
       step,
-      onInput: (e) => ctl.setLive({ [key]: Number(e.target.value) }),
-      onChange: (e) => ctl.set({ [key]: Number(e.target.value) })
+      onInput: (e) => {
+        const v = Number(e.target.value);
+        if (!Number.isFinite(v)) return;
+        valEl.textContent = fmt(v);
+        ctl.setLive({ [key]: v });
+      },
+      onChange: (e) => {
+        const v = Number(e.target.value);
+        if (!Number.isFinite(v)) return;
+        valEl.textContent = fmt(v);
+        ctl.set({ [key]: v });
+      }
     });
-    const val = format ? format(Number(s[key])) : String(s[key]);
-    return row(label, " ", val, input);
+    return row(label, " ", valEl, input);
   };
   const hex = (key, label) => {
+    let picker;
     const text = h("input", {
       type: "text",
       class: "bp3-input",
       value: s[key] || "",
+      onInput: (e) => {
+        const value = String(e.target.value || "").trim();
+        if (HEX6.test(value)) {
+          const normalized = value.toLowerCase();
+          picker.value = normalized;
+          ctl.setLive({ [key]: normalized });
+        }
+      },
       onChange: (e) => {
         const value = String(e.target.value || "").trim();
-        if (HEX6.test(value)) ctl.set({ [key]: value });
+        if (HEX6.test(value)) {
+          const normalized = value.toLowerCase();
+          picker.value = normalized;
+          ctl.set({ [key]: normalized });
+        }
       }
     });
-    const picker = h("input", {
+    picker = h("input", {
       type: "color",
       value: s[key] || "#000000",
       onChange: (e) => {
@@ -1111,6 +1146,7 @@ var init_studio = __esm({
     RERENDER_KEYS = /* @__PURE__ */ new Set([
       "cursorStyle",
       "gradientEnabled",
+      "gradientCount",
       "blinkingEnabled",
       "blinkBreathing",
       "smoothEnabled",
@@ -7325,6 +7361,7 @@ var CursorSmithRuntime = class {
     this._onEscapeKey = (ev) => this.onEscape(ev);
     this._onStudioFocus = (ev) => this.keepStudioFocus(ev);
     this._studioOpener = null;
+    this._liveDirty = false;
     this.pendingPresetName = "";
     this.lifecycle.add(() => this.teardown());
   }
@@ -7772,6 +7809,7 @@ var CursorSmithRuntime = class {
     }
     await persistOptions(this.extensionAPI, nextSettings);
     this._settings = nextSettings;
+    this._liveDirty = false;
     this.applySettings();
     this.renderPanel();
     if (depotIds.length) void mirrorToDepot(this.extensionAPI, this._settings, depotIds).catch(() => {
@@ -7835,6 +7873,7 @@ var CursorSmithRuntime = class {
     return !!snap && lookKey(snap) === lookKey(settings);
   }
   _set(patch) {
+    this._liveDirty = false;
     this._settings = normalizeSettings({ ...this._settings, ...patch });
     const depotIds = this._depotIdsForPatch(patch);
     if (this._settings.activePreset && !hasOwn2(patch, "activePreset") && !this._matchesActivePreset(this._settings)) {
@@ -7850,7 +7889,8 @@ var CursorSmithRuntime = class {
     if (this._depotPanelReady) void this.rebuildPanel();
   }
   _setLive(patch) {
-    this._settings = { ...this._settings, ...patch };
+    this._settings = normalizeSettings({ ...this._settings, ...patch });
+    this._liveDirty = true;
     this.applySettings();
   }
   toast(message) {
@@ -7933,6 +7973,10 @@ var CursorSmithRuntime = class {
   }
   closeSettings() {
     const wasOpen = !!this._overlay;
+    if (this._liveDirty) {
+      this._liveDirty = false;
+      this._set(this._settings);
+    }
     const opener = this._studioOpener;
     this._studioOpener = null;
     try {
@@ -7957,7 +8001,7 @@ var CursorSmithRuntime = class {
     this._canvasFollower?.refresh();
   }
   onEscape(ev) {
-    if (ev.key === "Escape" && this._overlay?.isConnected) {
+    if (ev.key === "Escape" && !ev.isComposing && ev.keyCode !== 229 && this._overlay?.isConnected) {
       ev.stopPropagation();
       this.closeSettings();
     }

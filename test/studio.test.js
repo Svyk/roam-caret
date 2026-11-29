@@ -530,3 +530,67 @@ test("Part B1: Preview group card itself is sticky direct child of Studio, opaqu
   assert.match(STUDIO_CSS, /@media\(max-height:559px\)\{\.cs-studio-preview\{position:static\}\}/);
   assert.match(STUDIO_CSS, /\.cs-demo\{[^}]*max-height:33vh/);
 });
+
+test("D13: gradientCount shows/hides stops 3-4 at once, slider label follows drag, and valid hex updates swatch", () => {
+  withFakeDoc((doc) => {
+    const ctl = makeCtl({ ...DEFAULTS, gradientEnabled: true, gradientCount: 2 });
+    const root = doc.createElement("div");
+    ctl.set = (patch) => {
+      ctl._calls.push(patch);
+      Object.assign(ctl.settings, patch);
+    };
+    ctl.rerender = () => renderStudio(root, ctl);
+    renderStudio(root, ctl);
+
+    // 1. gradientCount: starts with 2 stops (Dark 1..2, Light 1..2 -> 4 colour pickers), no Dark 3.
+    const countPickers = () => {
+      const out = [];
+      walk(root, (n) => { if (n.tagName === "INPUT" && n.attributes.type === "color") out.push(n); });
+      return out.length;
+    };
+    assert.equal(countPickers(), 4, "2 gradient stops = 4 pickers (2 dark, 2 light)");
+    let stopInput = null;
+    walk(root, (n) => {
+      if (n.tagName === "INPUT" && n.attributes.type === "number" && n.attributes.max === "4") stopInput = n;
+    });
+    assert.ok(stopInput, "found gradientCount number input");
+    stopInput.value = "4";
+    stopInput._fire("input", stopInput);
+    assert.equal(countPickers(), 8, "changing gradientCount to 4 shows stops 3 and 4 at once");
+
+    stopInput = null;
+    walk(root, (n) => {
+      if (n.tagName === "INPUT" && n.attributes.type === "number" && n.attributes.max === "4") stopInput = n;
+    });
+    stopInput.value = "2";
+    stopInput._fire("change", stopInput);
+    assert.equal(countPickers(), 4, "changing gradientCount back to 2 hides stops 3 and 4 at once");
+
+    // 2. Slider label follows drag on input.
+    let opacityRow = null;
+    walk(root, (n) => {
+      if (n.className === "cs-studio-row" && n.children.some((c) => c.tagName === "INPUT" && c.attributes.type === "range")) {
+        if (!opacityRow) opacityRow = n;
+      }
+    });
+    const slider = opacityRow.children.find((c) => c.tagName === "INPUT" && c.attributes.type === "range");
+    const labelSpan = opacityRow.children.find((c) => c.className === "cs-studio-val");
+    assert.ok(slider && labelSpan);
+    slider.value = "0.42";
+    slider._fire("input", slider);
+    assert.equal(labelSpan.textContent, "42%", "slider label updates live while dragged");
+
+    // 3. Typing valid hex updates colour swatch next to it.
+    let colorRow = null;
+    walk(root, (n) => {
+      if (!colorRow && n.className === "cs-studio-row" && n.children.some((c) => c.tagName === "INPUT" && c.attributes.type === "color")) {
+        colorRow = n;
+      }
+    });
+    const swatch = colorRow.children.find((c) => c.tagName === "INPUT" && c.attributes.type === "color");
+    const hexInput = colorRow.children.find((c) => c.tagName === "INPUT" && c.attributes.type === "text");
+    hexInput.value = "#AB12CD";
+    hexInput._fire("input", hexInput);
+    assert.equal(swatch.value, "#ab12cd", "swatch updates when valid hex is typed");
+  });
+});

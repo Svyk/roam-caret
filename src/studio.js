@@ -14,7 +14,7 @@ export const STUDIO_CSS = `.cs-studio-overlay{position:fixed;inset:0;z-index:100
 .cs-studio-row p,.cs-studio-preview p{margin:4px 0;font-size:11px;opacity:.65}`;
 
 const RERENDER_KEYS = new Set([
-  "cursorStyle", "gradientEnabled", "blinkingEnabled", "blinkBreathing",
+  "cursorStyle", "gradientEnabled", "gradientCount", "blinkingEnabled", "blinkBreathing",
   "smoothEnabled", "smoothAdaptive", "smear", "smearTaper", "popLetters",
   "flameTrail", "thunderstrike", "stardustEnabled", "stardustAlwaysOn",
   "stardustOrbit", "speedDemon", "speedDemonSparks", "energyEffect", "crtEffect",
@@ -165,10 +165,21 @@ export function renderStudio(root, ctl) {
       value: Number(s[key]),
       min, max, step,
       onInput: (e) => {
-        const v = Number(e.target.value);
-        if (Number.isFinite(v)) ctl.setLive({ [key]: v });
+        const raw = String(e.target.value ?? "").trim();
+        if (!raw) return;
+        const v = Number(raw);
+        if (!Number.isFinite(v)) return;
+        if (RERENDER_KEYS.has(key)) {
+          ctl.set({ [key]: v });
+          ctl.rerender();
+        } else {
+          ctl.setLive({ [key]: v });
+        }
       },
-      onChange: (e) => ctl.set({ [key]: Number(e.target.value) }),
+      onChange: (e) => {
+        ctl.set({ [key]: Number(e.target.value) });
+        if (RERENDER_KEYS.has(key)) ctl.rerender();
+      },
     });
     const bits = [label, input];
     if (unit) bits.push(" " + unit);
@@ -176,29 +187,53 @@ export function renderStudio(root, ctl) {
   };
 
   const range = (key, label, { min, max, step, format }) => {
+    const fmt = (v) => (format ? format(v) : String(v));
+    const valEl = h("span", { class: "cs-studio-val" }, fmt(Number(s[key])));
     const input = h("input", {
       type: "range",
       class: "bp3-input",
       value: Number(s[key]),
       min, max, step,
-      onInput: (e) => ctl.setLive({ [key]: Number(e.target.value) }),
-      onChange: (e) => ctl.set({ [key]: Number(e.target.value) }),
+      onInput: (e) => {
+        const v = Number(e.target.value);
+        if (!Number.isFinite(v)) return;
+        valEl.textContent = fmt(v);
+        ctl.setLive({ [key]: v });
+      },
+      onChange: (e) => {
+        const v = Number(e.target.value);
+        if (!Number.isFinite(v)) return;
+        valEl.textContent = fmt(v);
+        ctl.set({ [key]: v });
+      },
     });
-    const val = format ? format(Number(s[key])) : String(s[key]);
-    return row(label, " ", val, input);
+    return row(label, " ", valEl, input);
   };
 
   const hex = (key, label) => {
+    let picker;
     const text = h("input", {
       type: "text",
       class: "bp3-input",
       value: s[key] || "",
+      onInput: (e) => {
+        const value = String(e.target.value || "").trim();
+        if (HEX6.test(value)) {
+          const normalized = value.toLowerCase();
+          picker.value = normalized;
+          ctl.setLive({ [key]: normalized });
+        }
+      },
       onChange: (e) => {
         const value = String(e.target.value || "").trim();
-        if (HEX6.test(value)) ctl.set({ [key]: value });
+        if (HEX6.test(value)) {
+          const normalized = value.toLowerCase();
+          picker.value = normalized;
+          ctl.set({ [key]: normalized });
+        }
       },
     });
-    const picker = h("input", {
+    picker = h("input", {
       type: "color",
       value: s[key] || "#000000",
       onChange: (e) => {

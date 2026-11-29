@@ -1309,3 +1309,30 @@ test("VERSION matches package.json, so the runtime flag names the running releas
   const packageMetadata = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(VERSION, packageMetadata.version);
 });
+
+test("D13: Escape during IME composition keeps Studio open, and closing with a live number normalises and persists", async () => {
+  installMinimalDom();
+  const api = fakeExtensionApi();
+  const cleanup = await extension.onload({ extensionAPI: api });
+  try {
+    const runtime = getRuntime();
+    runtime.openSettings();
+    assert.ok(runtime._overlay?.isConnected, "Studio is open");
+
+    // Escape while composing does not close Studio.
+    document.dispatchKeydown({ key: "Escape", isComposing: true, stopPropagation() {} });
+    assert.ok(runtime._overlay?.isConnected, "Studio stays open on Escape with isComposing");
+    document.dispatchKeydown({ key: "Escape", keyCode: 229, stopPropagation() {} });
+    assert.ok(runtime._overlay?.isConnected, "Studio stays open on Escape with keyCode 229");
+
+    // Half-typed out-of-range number via _setLive, then close via Escape.
+    runtime._setLive({ caretWidthPx: 999 });
+    assert.equal(runtime._settings.caretWidthPx, 12, "in-memory value is clamped immediately");
+    document.dispatchKeydown({ key: "Escape", isComposing: false, stopPropagation() {} });
+    assert.equal(runtime._overlay, null, "non-composing Escape closes Studio");
+    assert.equal(runtime._settings.caretWidthPx, 12, "in-memory value stays clamped");
+    assert.equal(api.settings.get(OPTIONS_KEY).caretWidthPx, 12, "stored value matches normalized in-memory value");
+  } finally {
+    await cleanup();
+  }
+});

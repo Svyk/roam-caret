@@ -179,6 +179,7 @@ class CursorSmithRuntime {
     this._onEscapeKey = (ev) => this.onEscape(ev);
     this._onStudioFocus = (ev) => this.keepStudioFocus(ev);
     this._studioOpener = null;
+    this._liveDirty = false;
     this.pendingPresetName = "";
     this.lifecycle.add(() => this.teardown());
   }
@@ -682,6 +683,7 @@ class CursorSmithRuntime {
     }
     await persistOptions(this.extensionAPI, nextSettings);
     this._settings = nextSettings;
+    this._liveDirty = false;
     this.applySettings();
     this.renderPanel();
     if (depotIds.length) void mirrorToDepot(this.extensionAPI, this._settings, depotIds).catch(() => {});
@@ -750,6 +752,7 @@ class CursorSmithRuntime {
   }
 
   _set(patch) {
+    this._liveDirty = false;
     this._settings = normalizeSettings({ ...this._settings, ...patch });
     const depotIds = this._depotIdsForPatch(patch);
     // Editing the look by hand turns a named preset into Custom.
@@ -772,7 +775,8 @@ class CursorSmithRuntime {
   }
 
   _setLive(patch) {
-    this._settings = { ...this._settings, ...patch };
+    this._settings = normalizeSettings({ ...this._settings, ...patch });
+    this._liveDirty = true;
     this.applySettings();
   }
 
@@ -864,6 +868,10 @@ class CursorSmithRuntime {
 
   closeSettings() {
     const wasOpen = !!this._overlay;
+    if (this._liveDirty) {
+      this._liveDirty = false;
+      this._set(this._settings);
+    }
     const opener = this._studioOpener;
     this._studioOpener = null;
     try { document.body?.classList?.remove(STUDIO_OPEN_CLASS); } catch { /* already gone */ }
@@ -888,7 +896,7 @@ class CursorSmithRuntime {
   }
 
   onEscape(ev) {
-    if (ev.key === "Escape" && this._overlay?.isConnected) {
+    if (ev.key === "Escape" && !ev.isComposing && ev.keyCode !== 229 && this._overlay?.isConnected) {
       ev.stopPropagation();
       this.closeSettings();
     }
