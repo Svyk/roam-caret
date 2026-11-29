@@ -3442,9 +3442,22 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let blockedTarget = null;
   let occluded = false;
   let occludedPoint = null;
+  let hitTestEl = null;
+  let hitTestY = NaN;
+  let hitTestResult = false;
+  let hitTestDirty = true;
   let measuredColorEl = null;
   let measuredColor = "";
   const showOpts = { ping: false, focusPulse: false, clip: void 0 };
+  const invalidateHitTest = () => {
+    hitTestDirty = true;
+  };
+  const resetHitTest = () => {
+    hitTestEl = null;
+    hitTestY = NaN;
+    hitTestResult = false;
+    hitTestDirty = true;
+  };
   const clearSavedUpstream = () => {
     savedUpstream.el = null;
     savedUpstream.pos = -1;
@@ -3658,6 +3671,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     layerFor = null;
     clipFor = null;
     clipChain = [];
+    resetHitTest();
   };
   const release = () => {
     composing = false;
@@ -3691,6 +3705,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       selection.clear();
       clearRemembered();
       clearWrapAffinity();
+      resetHitTest();
       outcomes.recordNonHost(target && target.isConnected !== false ? target : null, documentRef);
       return;
     }
@@ -3707,6 +3722,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       follow(null);
       hide();
       clearRemembered();
+      invalidateHitTest();
       pendingHint.mode = "";
       pendingHint.matchTop = NaN;
       outcomes.record(target, "none", covered ? DIAG_REASONS.COVERED_PANEL : DIAG_REASONS.PALETTE_OPEN, documentRef);
@@ -3726,6 +3742,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       hide();
       selection.paint(target, selColor, textColor, dark);
       clearRemembered();
+      invalidateHitTest();
       pendingHint.mode = "";
       pendingHint.matchTop = NaN;
       clearSavedUpstream();
@@ -3739,6 +3756,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       stopSettle();
       hide();
       clearRemembered();
+      invalidateHitTest();
       pendingHint.mode = "";
       pendingHint.matchTop = NaN;
       outcomes.record(target, "none", DIAG_REASONS.WINDOW_BLUR, documentRef);
@@ -3803,21 +3821,32 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     let hitCovered = false;
     if (!hidden) {
-      let probeX = rect.x + (rect.width || 0) / 2;
-      let probeY = rect.y + (rect.height || 0) / 2;
-      if (box) {
-        const right = box.right ?? box.left + box.width;
-        const bottom = box.bottom ?? box.top + box.height;
-        probeX = clampInside(probeX, box.left, right);
-        probeY = clampInside(probeY, box.top, bottom);
+      const needHitTest = hitTestDirty || target !== hitTestEl || !(Math.abs(rect.y - hitTestY) <= 0.5);
+      if (needHitTest) {
+        let probeX = rect.x + (rect.width || 0) / 2;
+        let probeY = rect.y + (rect.height || 0) / 2;
+        if (box) {
+          const right = box.right ?? box.left + box.width;
+          const bottom = box.bottom ?? box.top + box.height;
+          probeX = clampInside(probeX, box.left, right);
+          probeY = clampInside(probeY, box.top, bottom);
+        }
+        hitCovered = isOccludedAtPoint(target, probeX, probeY, layerHitRoot);
+        hitTestEl = target;
+        hitTestY = rect.y;
+        hitTestResult = hitCovered;
+        hitTestDirty = false;
+        occluded = hitCovered;
+        occludedPoint = hitCovered ? { x: probeX, y: probeY } : null;
+      } else {
+        hitCovered = hitTestResult;
+        occluded = hitCovered;
       }
-      hitCovered = isOccludedAtPoint(target, probeX, probeY, layerHitRoot);
-      occluded = hitCovered;
-      occludedPoint = hitCovered ? { x: probeX, y: probeY } : null;
       if (hitCovered) hidden = true;
     } else {
       occluded = false;
       occludedPoint = null;
+      invalidateHitTest();
     }
     let outcomeCaret = "roam-caret";
     let outcomeReason = DIAG_REASONS.DRAWN;
@@ -3982,6 +4011,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (!entry) {
       if (!flowMoved || documentRef.activeElement !== followed) return;
       if (sameBox(followed.getBoundingClientRect(), followedBox)) return;
+      invalidateHitTest();
       measureAndApply(followed, false);
       return;
     }
@@ -3991,6 +4021,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (widthSame && sameSize(size.blockSize, box.height)) return;
     if (!widthSame) measurer.invalidate?.();
     if (documentRef.activeElement !== followed) return;
+    invalidateHitTest();
     measureAndApply(followed, false);
   };
   const clock = () => typeof perf?.now === "function" ? perf.now() : Date.now();
@@ -4018,6 +4049,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       }
       blockedTarget = null;
       settleStable = 0;
+      invalidateHitTest();
       measureAndApply(target, true);
       return;
     }
@@ -4032,6 +4064,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (sameBox(followed.getBoundingClientRect(), followedBox)) {
       if (occluded && occludedPoint && !isOccludedAtPoint(followed, occludedPoint.x, occludedPoint.y, layerHitRoot || resolveHitRoot(followed, documentRef))) {
         settleStable = 0;
+        invalidateHitTest();
         measureAndApply(followed, false);
         return;
       }
@@ -4039,6 +4072,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     settleStable = 0;
+    invalidateHitTest();
     measureAndApply(followed, false);
   };
   const continueSettle = () => {
@@ -4206,6 +4240,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       const contains = typeof source.contains === "function" ? source.contains(target) : source === target;
       if (!contains) return;
     }
+    invalidateHitTest();
     schedule(false);
   };
   const onMotionStart = (event) => {
@@ -4250,6 +4285,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (!source || painter.ownsElement?.(source)) return;
     if (event.type === "toggle" && !hasPopoverAttribute(source)) return;
     if (event.type === "close" && String(source.tagName || "").toUpperCase() !== "DIALOG") return;
+    invalidateHitTest();
     const affectsLayer = layerTop && (source === layerTop || source.contains?.(layerTop) || layerTop.contains?.(source));
     const affectsActive = active && (source === active || source.contains?.(active));
     if (!affectsLayer && !affectsActive && !occluded) return;
@@ -4264,6 +4300,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (settings.hideOnWindowBlur === false) return;
     windowBlurred = true;
     clearRemembered();
+    invalidateHitTest();
     hide();
     if (active && active.isConnected !== false) {
       outcomes.record(active, "none", DIAG_REASONS.WINDOW_BLUR, documentRef);
@@ -4271,6 +4308,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   const onWindowFocus = () => {
     windowBlurred = false;
+    invalidateHitTest();
     schedule(true);
   };
   const onMotionChange = () => {
@@ -4357,6 +4395,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
             }
           }
         }
+      }
+      if (childAdded || childRemoved || bodyClassChanged || paletteChanged) {
+        invalidateHitTest();
       }
       if (active && active.isConnected === false) {
         release();
@@ -4478,6 +4519,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const target = documentRef.activeElement || active;
     if (!target || !isCaretHost(target) || !target.closest?.(".pxd-root")) return;
     measurer.invalidate?.();
+    invalidateHitTest();
     hide();
     schedule(false);
     settle();

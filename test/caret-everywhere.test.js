@@ -3921,10 +3921,10 @@ test("H2: per-key DOM call counts stay within budget in browser, lite, and canva
         assert.equal(counts.elementFromPoint, 0, "browser: elementFromPoint must be 0");
         assert.equal(counts.getBoundingClientRect, 0, "browser: getBoundingClientRect must be 0");
       } else if (mode === "lite") {
-        assert.equal(counts.elementFromPoint, 1, "lite: elementFromPoint must be 1");
+        assert.equal(counts.elementFromPoint, 0, "lite: elementFromPoint must be 0 on same line");
         assert.ok(counts.getBoundingClientRect <= 2, `lite: getBoundingClientRect (${counts.getBoundingClientRect}) <= 2`);
       } else {
-        assert.equal(counts.elementFromPoint, 1, "canvas: elementFromPoint must be 1");
+        assert.equal(counts.elementFromPoint, 0, "canvas: elementFromPoint must be 0 on same line");
         assert.ok(counts.getBoundingClientRect <= 6, `canvas: getBoundingClientRect (${counts.getBoundingClientRect}) <= 6`);
       }
 
@@ -4359,5 +4359,120 @@ test("R3-Item1 Rule 2: follower resolves two-place soft-wrap boundaries across p
 
       lite.dispose();
     }
+  }
+});
+
+test("R4-1a: hit test reuses cached result while typing on one line and re-reads on line change, scroll, resize, settle, and cover signals", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    let currentY = 200;
+    let probeCount = 0;
+    let covered = false;
+
+    const blockBox = { left: 100, top: 190, width: 320, height: 100, right: 420, bottom: 290 };
+    const block = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: env.body,
+      doc: env.doc,
+      box: blockBox,
+    });
+    const cover = makeChainNode({ tagName: "DIV", className: "sticky-bar", parent: env.body });
+    env.doc.elementFromPoint = () => {
+      probeCount += 1;
+      return covered ? cover : block;
+    };
+
+    const subs = new Set();
+    let latestRect = null;
+    const measurer = {
+      measure(el) {
+        const b = el.getBoundingClientRect();
+        const rect = {
+          x: b.left + 8 + (el.selectionStart || 0) * 6,
+          y: currentY,
+          width: 8,
+          height: 19,
+          visible: true,
+          glyph: "",
+          color: "rgb(225, 232, 237)",
+          fontSize: "14px",
+          fontFamily: "Inter",
+          box: b,
+          el,
+          pos: el.selectionStart ?? 0,
+        };
+        latestRect = rect;
+        for (const fn of subs) fn(rect);
+        return rect;
+      },
+      latest() { return latestRect; },
+      clear() { latestRect = null; for (const fn of subs) fn(null); },
+      subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+      invalidate() {},
+    };
+
+    const settings = { ...DEFAULTS, hideNativeCaret: true, smoothEnabled: mode === "canvas" };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+    const shown = () => (mode === "lite" ? ctrl.overlay.style.display !== "none" : measurer.latest() !== null);
+
+    // Focus takes 1 initial hit-test reading.
+    block.value = "";
+    block.selectionStart = 0;
+    block.selectionEnd = 0;
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    raf.flush();
+    assert.equal(shown(), true, `${mode}: initial focus paints`);
+    assert.equal(probeCount, 1, `${mode}: focus takes 1 initial hit-test reading`);
+
+    // 20 keys on the same line take 0 hit-test readings.
+    probeCount = 0;
+    for (let i = 1; i <= 20; i += 1) {
+      block.value += "a";
+      block.selectionStart = i;
+      block.selectionEnd = i;
+      env.fireDoc("input", { target: block, isTrusted: true });
+      raf.flush();
+    }
+    assert.equal(probeCount, 0, `${mode}: 20 keys on one line take 0 hit-test readings after the first`);
+    assert.equal(shown(), true, `${mode}: caret stays painted across 20 keys`);
+
+    // A key moving the caret to the next line (y changes) takes 1 reading.
+    currentY = 219;
+    block.value += "\n";
+    block.selectionStart = 21;
+    block.selectionEnd = 21;
+    env.fireDoc("input", { target: block, isTrusted: true });
+    raf.flush();
+    assert.equal(probeCount, 1, `${mode}: moving to the next line takes 1 hit-test reading`);
+
+    // A scroll takes 1 reading (even if y stays the same in viewport).
+    probeCount = 0;
+    env.fireWin("scroll", { target: env.doc });
+    raf.flush();
+    assert.equal(probeCount, 1, `${mode}: scroll takes 1 hit-test reading`);
+
+    // While covered, body child removal recovers without any key press.
+    const bodyObserver = env.observers.find((o) => o.targets.some((t) => t.target === env.body));
+    covered = true;
+    probeCount = 0;
+    bodyObserver.cb([{ addedNodes: [cover], removedNodes: [] }]);
+    raf.flush();
+    assert.equal(probeCount, 1, `${mode}: child addition triggers 1 hit test`);
+    assert.equal(shown(), false, `${mode}: hidden when covered`);
+
+    covered = false;
+    probeCount = 0;
+    bodyObserver.cb([{ addedNodes: [], removedNodes: [cover] }]);
+    raf.flush();
+    assert.equal(probeCount, 1, `${mode}: child removal triggers 1 hit test`);
+    assert.equal(shown(), true, `${mode}: recovers when cover removed without a key`);
+
+    ctrl.dispose();
   }
 });
