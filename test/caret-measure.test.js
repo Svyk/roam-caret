@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  MIRROR_PROPERTIES,
   caretScale,
   createCaretMeasurer,
   endOfLineMarker,
@@ -272,7 +273,7 @@ test("createCaretMeasurer reuses marker and glyph nodes after the first measure"
 
   const mirror = body.children[0];
   assert.equal(mirror.children.length, 2);
-  assert.equal(mirror.children[1].children.length, 3);
+  assert.equal(mirror.children[1].children.length, 4);
 
   measurer.dispose();
 });
@@ -702,5 +703,64 @@ test("the mirror's line blocks inherit the field's font and line-height from the
   for (const block of mirror.children) {
     assert.equal(block.style.font, "inherit", "a bare `div { line-height: 1.5em }` rule must not size the mirror's lines");
   }
+  measurer.dispose();
+});
+
+test("D1: mirror copies textAlign and wordSpacing, keeps line suffix for non-start alignment, and preserves overflowing single-line input measure", () => {
+  assert.ok(MIRROR_PROPERTIES.includes("textAlign"));
+  assert.ok(MIRROR_PROPERTIES.includes("wordSpacing"));
+
+  const { doc, body } = createFakeDoc();
+  let align = "center";
+  let wordSpacing = "2px";
+  const win = {
+    getComputedStyle: () => ({ ...fakeComputed(), textAlign: align, wordSpacing }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  const [prefix, marker, suffix] = mirror.children[1].children;
+
+  // Simulate layout honoring text-align: center/right on a 200px box (8px/char).
+  Object.defineProperty(marker, "offsetLeft", {
+    configurable: true,
+    get() {
+      const preW = (prefix.textContent || "").length * 8;
+      const sufW = (suffix.textContent || "").length * 8;
+      const total = preW + sufW;
+      const contentW = 200;
+      if (mirror.style.textAlign === "center" && total < contentW) return (contentW - total) / 2 + preW;
+      if (mirror.style.textAlign === "right" && total < contentW) return contentW - total + preW;
+      return preW;
+    },
+  });
+
+  const input = fakeTextEl(doc, { tagName: "INPUT", value: "abcdef", selectionStart: 2, offsetWidth: 200 });
+  const centerRect = measurer.measure(input);
+  assert.equal(mirror.style.textAlign, "center");
+  assert.equal(mirror.style.wordSpacing, "2px");
+  assert.equal(suffix.textContent, "cdef", "center alignment populates suffix for mid-line caret");
+  // Box left 100, total width 48 centered in 200 -> starts at 76, after "ab" (16) -> 92 => x = 192.
+  assert.equal(centerRect.x, 192);
+
+  // Overflowing single-line input: 40 chars = 320px > 200px, scrolled by 120px.
+  input.value = "a".repeat(40);
+  input.selectionStart = 35;
+  input.scrollLeft = 120;
+  const overflowRect = measurer.measure(input);
+  assert.equal(overflowRect.x, 100 + 35 * 8 - 120, "overflowing single-line input measures from start edge minus scrollLeft");
+
+  // Left-aligned text skips suffix population on the hot path.
+  align = "left";
+  measurer.invalidate();
+  input.value = "abcdef";
+  input.selectionStart = 2;
+  input.scrollLeft = 0;
+  const leftRect = measurer.measure(input);
+  assert.equal(mirror.style.textAlign, "left");
+  assert.equal(suffix.textContent, "", "left alignment leaves suffix empty");
+  assert.equal(leftRect.x, 116);
+
   measurer.dispose();
 });

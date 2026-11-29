@@ -136,6 +136,8 @@ export const MIRROR_PROPERTIES = Object.freeze([
   "fontStyle",
   "fontVariant",
   "letterSpacing",
+  "wordSpacing",
+  "textAlign",
   "textTransform",
   "textIndent",
   "lineHeight",
@@ -219,6 +221,15 @@ export function projectCaretRect({
   };
 }
 
+function needsLineSuffix(computed) {
+  const align = String(computed?.textAlign || "").toLowerCase();
+  const dir = String(computed?.direction || "ltr").toLowerCase();
+  if (!align || align === "start") return false;
+  if (align === "left" && dir !== "rtl") return false;
+  if (align === "right" && dir === "rtl") return false;
+  return true;
+}
+
 function readMetrics(computed) {
   const fontSizePx = px(computed.fontSize, 16);
   return {
@@ -238,6 +249,7 @@ function readMetrics(computed) {
     lineHeight: computed.lineHeight || "",
     color: computed.color || "",
     fontSizePx,
+    needsSuffix: needsLineSuffix(computed),
   };
 }
 
@@ -345,6 +357,7 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   const lineBlock = documentRef.createElement("div");
   const prefixNode = documentRef.createElement("span");
   const marker = documentRef.createElement("span");
+  const suffixNode = documentRef.createElement("span");
   marker.style.display = "inline-block";
   marker.style.width = "0";
   marker.style.verticalAlign = "top";
@@ -362,11 +375,13 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   glyphEl.style.left = "0";
   lineBlock.appendChild(prefixNode);
   lineBlock.appendChild(marker);
+  lineBlock.appendChild(suffixNode);
   lineBlock.appendChild(glyphEl);
   mirror.appendChild(beforeBlock);
   mirror.appendChild(lineBlock);
   const setBefore = editableText(documentRef, beforeBlock);
   const setLine = editableText(documentRef, prefixNode);
+  const setSuffix = editableText(documentRef, suffixNode);
   // Edited in place too: a new Text node per key cost a style recalc per key.
   const setGlyph = editableText(documentRef, glyphEl);
   let lineIndent = "";
@@ -473,6 +488,12 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       setBefore(before === "" || before.endsWith("\n") ? before + MARKER_CHAR : before);
       linePrefix = value.slice(split + 1, start);
       setLine(linePrefix);
+    }
+    if (metrics.needsSuffix) {
+      const nextNl = metrics.singleLine ? -1 : value.indexOf("\n", start);
+      setSuffix(nextNl < 0 ? value.slice(start) : value.slice(start, nextNl));
+    } else {
+      setSuffix("");
     }
     // text-indent belongs to the first line of the whole value only.
     const indent = split < 0 ? "" : "0px";
