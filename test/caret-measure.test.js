@@ -295,6 +295,7 @@ test("the glyph under the caret is edited in place, never a new Text node per ke
   const win = { getComputedStyle: fakeComputed, addEventListener() {}, removeEventListener() {} };
   const measurer = createCaretMeasurer({ doc, win });
   const created = texts.length;
+  const markerText = texts[2];
   const glyphText = texts[created - 1];
   const el = fakeTextEl(doc, { value: "", selectionStart: 0 });
   for (const ch of "typing at the end") {
@@ -306,7 +307,11 @@ test("the glyph under the caret is edited in place, never a new Text node per ke
   el.selectionStart = 1;
   measurer.measure(el);
   assert.equal(texts.length, created, "no Text node is created after setup");
-  assert.equal(glyphText.data, "b", "the glyph node now holds the character under the caret");
+  assert.equal(markerText.data, "b", "mid-paragraph inline marker holds the character under the caret in place");
+  el.selectionStart = 0;
+  measurer.measure(el);
+  assert.equal(texts.length, created, "still no new Text node created at index 0");
+  assert.equal(glyphText.data, "a", "boundary glyph node holds the character under the caret in place");
   measurer.dispose();
 });
 
@@ -794,12 +799,24 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
   const layoutLines = () => {
     const m = mirrorBox();
     const wraps = mirror.style.whiteSpace !== "pre";
-    const markerVisible = marker.style.display !== "none";
-    const tokens = [
-      ...tokenizeText(textOf(prefix), "prefix", 0),
-      ...(markerVisible ? [{ kind: "marker", text: "", source: "marker", start: 0, width: 0 }] : []),
-      ...tokenizeText(textOf(suffix), "suffix", 0),
-    ];
+    const markerDisplay = marker.style.display;
+    const markerIsBlock = markerDisplay !== "none" && markerDisplay !== "inline";
+    const markerIsInline = markerDisplay === "inline";
+    const preStr = textOf(prefix);
+    const markStr = markerIsInline ? textOf(marker) : "";
+    const sufStr = textOf(suffix);
+    let tokens;
+    if (markerIsInline) {
+      // Inline element adds NO break opportunity: prefix + marker + suffix wrap as one continuous string.
+      const combined = preStr + markStr + sufStr;
+      tokens = tokenizeText(combined, "combined", 0);
+    } else {
+      tokens = [
+        ...tokenizeText(preStr, "prefix", 0),
+        ...(markerIsBlock ? [{ kind: "marker", text: "", source: "marker", start: 0, width: 0 }] : []),
+        ...tokenizeText(sufStr, "suffix", 0),
+      ];
+    }
 
     const rows = [[]];
     let rowW = 0;
@@ -860,7 +877,9 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
     const beforeRows = beforeTxt === "" ? 0 : beforeTxt.split("\n").length;
     const baseTop = m.padT + beforeRows * m.lineH;
     const placedChars = new Map();
-    let markerPos = { left: m.padL, top: baseTop };
+    const halfLead = (m.lineH - glyphHeight) / 2;
+    let markerPos = { left: m.padL, top: baseTop, width: 0, height: m.lineH };
+    const preLen = preStr.length;
 
     rows.forEach((row, rowIndex) => {
       const isLastRow = rowIndex === rows.length - 1;
@@ -894,51 +913,70 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
       for (let k = 0; k < row.length; k += 1) {
         const tok = row[k];
         if (tok.kind === "marker") {
-          markerPos = { left: x, top: rowTop };
+          markerPos = { left: x, top: rowTop, width: 0, height: m.lineH };
           continue;
         }
         if (tok.kind === "space") {
           const w = k < trimmedEnd ? tok.width + extraPerSpace : tok.width;
-          if (tok.source === "prefix") {
+          if (tok.source === "prefix" || (tok.source === "combined" && tok.start < preLen)) {
             placedChars.set(tok.start, { left: x, right: x + w, top: rowTop, width: w });
           }
+          if (markerIsInline && tok.source === "combined" && tok.start === preLen) {
+            markerPos = { left: x, top: Math.round(rowTop + halfLead), width: w, height: glyphHeight };
+          }
           x += w;
+          continue;
+        }
+        if (tok.kind === "zwsp") {
+          if (markerIsInline && tok.source === "combined" && tok.start === preLen) {
+            markerPos = { left: x, top: Math.round(rowTop + halfLead), width: 0, height: glyphHeight };
+          }
           continue;
         }
         const rtlWord = tok.text.length > 0 && /^[\u0590-\u08ff]+$/.test(tok.text);
         if (rtlWord) {
           for (let c = tok.text.length - 1; c >= 0; c -= 1) {
-            if (tok.source === "prefix") {
-              placedChars.set(tok.start + c, {
+            const idx = tok.start + c;
+            if (tok.source === "prefix" || (tok.source === "combined" && idx < preLen)) {
+              placedChars.set(idx, {
                 left: x,
                 right: x + charWidth,
                 top: rowTop,
                 width: charWidth,
               });
             }
+            if (markerIsInline && tok.source === "combined" && idx === preLen) {
+              markerPos = { left: x, top: Math.round(rowTop + halfLead), width: charWidth, height: glyphHeight };
+            }
             x += charWidth;
           }
           continue;
         }
         for (let c = 0; c < tok.text.length; c += 1) {
-          if (tok.source === "prefix") {
-            placedChars.set(tok.start + c, {
+          const idx = tok.start + c;
+          if (tok.source === "prefix" || (tok.source === "combined" && idx < preLen)) {
+            placedChars.set(idx, {
               left: x,
               right: x + charWidth,
               top: rowTop,
               width: charWidth,
             });
           }
+          if (markerIsInline && tok.source === "combined" && idx === preLen) {
+            markerPos = { left: x, top: Math.round(rowTop + halfLead), width: charWidth, height: glyphHeight };
+          }
           x += charWidth;
         }
       }
     });
 
-    return { m, placedChars, markerPos };
+    return { m, baseTop, placedChars, markerPos };
   };
 
   let mirrorRectReads = 0;
   let rangeCreates = 0;
+  let rangeRectReads = 0;
+  let forceEmptyRange = false;
   const mirrorLeft = -99999;
   const mirrorTop = 0;
   mirror.getBoundingClientRect = () => {
@@ -954,13 +992,25 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
     configurable: true,
     get: () => mirrorBox().padL,
   });
+  Object.defineProperty(lineBlock, "offsetTop", {
+    configurable: true,
+    get: () => layoutLines().baseTop,
+  });
   Object.defineProperty(marker, "offsetLeft", {
     configurable: true,
-    get: () => layoutLines().markerPos.left,
+    get: () => (marker.style.display === "none" ? 0 : layoutLines().markerPos.left),
   });
   Object.defineProperty(marker, "offsetTop", {
     configurable: true,
-    get: () => layoutLines().markerPos.top,
+    get: () => (marker.style.display === "none" ? 0 : layoutLines().markerPos.top),
+  });
+  Object.defineProperty(marker, "offsetWidth", {
+    configurable: true,
+    get: () => (marker.style.display === "none" ? 0 : layoutLines().markerPos.width),
+  });
+  Object.defineProperty(marker, "offsetHeight", {
+    configurable: true,
+    get: () => (marker.style.display === "none" ? 0 : layoutLines().markerPos.height),
   });
   doc.createRange = () => {
     rangeCreates += 1;
@@ -970,7 +1020,8 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
       setStart(_node, off) { startOffset = off; },
       setEnd(_node, off) { endOffset = off; },
       getClientRects() {
-        if (startOffset === endOffset) return [];
+        rangeRectReads += 1;
+        if (forceEmptyRange || startOffset === endOffset) return [];
         const { m, placedChars } = layoutLines();
         const ch = placedChars.get(startOffset);
         if (!ch) return [];
@@ -987,8 +1038,9 @@ function attachBrowserMirrorLayout(doc, mirror, { charWidth = 8, glyphHeight = 1
     };
   };
   return {
-    stats: () => ({ mirrorRectReads, rangeCreates }),
-    resetStats: () => { mirrorRectReads = 0; rangeCreates = 0; },
+    stats: () => ({ mirrorRectReads, rangeCreates, rangeRectReads }),
+    resetStats: () => { mirrorRectReads = 0; rangeCreates = 0; rangeRectReads = 0; },
+    setForceEmptyRange: (v) => { forceEmptyRange = !!v; },
     layoutLines,
   };
 }
@@ -1562,6 +1614,255 @@ test("R2-F6: measureRangePos infers RTL character side from Range neighbour rect
   assert.equal(measurer.measure(field).x, 132, "RTL direction + left align: index 0 at right edge (100+32)");
   field.selectionStart = 4;
   assert.equal(measurer.measure(field).x, 100, "RTL direction + left align: index 4 at left edge (100)");
+
+  measurer.dispose();
+});
+
+test("R4-1b & R3-F4: start-aligned mid-paragraph uses inline marker with 0 Range reads, 1-char text edit mid-word, half-leading y, and common-suffix trimming", () => {
+  const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
+  let align = "left";
+  let lineHeightCss = "19.5px";
+  const win = {
+    getComputedStyle: () => ({
+      ...fakeComputed(),
+      boxSizing: "border-box",
+      width: "120px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      paddingTop: "4px",
+      lineHeight: lineHeightCss,
+      textAlign: align,
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  const sim = attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 15 });
+
+  const lineBlock = mirror.children[1];
+  const [prefixNode, marker, suffixNode, glyphEl] = lineBlock.children;
+  const wrapReplace = (el) => {
+    const tn = el.children[0];
+    const calls = [];
+    const orig = tn.replaceData.bind(tn);
+    tn.replaceData = (off, del, ins) => {
+      calls.push({ off, del, ins });
+      return orig(off, del, ins);
+    };
+    return calls;
+  };
+  const preCalls = wrapReplace(prefixNode);
+  const markCalls = wrapReplace(marker);
+  const sufCalls = wrapReplace(suffixNode);
+  const glyphCalls = wrapReplace(glyphEl);
+
+  const field = fakeTextEl(doc, {
+    tagName: "TEXTAREA",
+    value: "alpha bravo seventeen huge caterpillars",
+    selectionStart: 14, // "alpha bravo se|venteen ..."
+    offsetWidth: 120,
+    clientWidth: 120,
+    offsetHeight: 100,
+    getBoundingClientRect: () => ({ left: 100, top: 50, width: 120, height: 100, right: 220, bottom: 150 }),
+  });
+
+  // Initial mid-word measure uses display: inline, 0 Range reads, 0 mirror rect reads.
+  sim.resetStats();
+  const r0 = measurer.measure(field);
+  assert.equal(marker.style.display, "inline", "start-aligned mid-paragraph uses inline marker");
+  assert.equal(sim.stats().mirrorRectReads, 0, "inline marker does 0 mirror rect reads");
+  assert.equal(sim.stats().rangeRectReads, 0, "inline marker does 0 Range reads for downstream");
+  assert.equal(r0.x, 116, "2 letters into wrapped word sits at x=100+16");
+  assert.equal(r0.width, 8, "glyph width comes from inline marker element");
+  // Half-leading correction agrees within 0.5px with the block-marker path on fractional 19.5px lines.
+  assert.ok(Math.abs(r0.y - (50 + 4 + 19.5)) <= 0.5, `inline y (${r0.y}) agrees with line box top within 0.5px`);
+
+  // Typing inside the middle of the word edits ONLY prefixNode by 1 character;
+  // marker, suffixNode, and glyphEl have 0 writes, and Range/mirror rect reads stay 0.
+  preCalls.length = 0;
+  markCalls.length = 0;
+  sufCalls.length = 0;
+  glyphCalls.length = 0;
+  sim.resetStats();
+  field.value = "alpha bravo sexventeen huge caterpillars";
+  field.selectionStart = 15;
+  const r1 = measurer.measure(field);
+  assert.equal(r1.x, 124, "typed char advances caret inside wrapped word");
+  assert.equal(sim.stats().mirrorRectReads, 0);
+  assert.equal(sim.stats().rangeRectReads, 0);
+  assert.deepEqual(preCalls, [{ off: 14, del: 0, ins: "x" }], "prefix edited by 1 char");
+  assert.equal(markCalls.length, 0, "marker char unchanged mid-word");
+  assert.equal(sufCalls.length, 0, "rest-of-word suffix unchanged mid-word");
+  assert.equal(glyphCalls.length, 0, "glyphEl untouched in inline mode");
+
+  // Common-suffix trimming (R3-F4) on centered Range path: typing at index 10 of a 5,000-char paragraph
+  // replaces 0 deleted chars and 1 inserted char (not 4,990).
+  align = "center";
+  lineHeightCss = "20px";
+  measurer.invalidate();
+  const big = "word ".repeat(1000);
+  field.value = big;
+  field.selectionStart = 10;
+  measurer.measure(field);
+  preCalls.length = 0;
+  sim.resetStats();
+  field.value = big.slice(0, 10) + "z" + big.slice(10);
+  field.selectionStart = 11;
+  measurer.measure(field);
+  assert.deepEqual(preCalls, [{ off: 10, del: 0, ins: "z" }], "R3-F4: common-suffix trimming replaces only 1 char");
+  // R3-F6: pure-ASCII centered paragraph takes 1 Range read for downstream and 0 neighbour reads.
+  assert.equal(sim.stats().rangeRectReads, 1, "R3-F6: non-RTL paragraph takes 0 neighbour Range reads");
+
+  measurer.dispose();
+});
+
+test("R3-F6: mixed LTR+RTL paragraph resolves bidi boundary after last Hebrew letter without a bidi table", () => {
+  const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
+  const win = {
+    getComputedStyle: () => ({
+      ...fakeComputed(),
+      boxSizing: "border-box",
+      width: "240px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      paddingTop: "0px",
+      lineHeight: "20px",
+      textAlign: "left",
+      direction: "ltr",
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 15 });
+
+  // "Hello שלום world": "Hello " = 100..148; visual RTL word ם(148..156) ו(156..164) ל(164..172) ש(172..180); " world" = 180..228.
+  const field = fakeTextEl(doc, {
+    tagName: "TEXTAREA",
+    value: "Hello \u05E9\u05DC\u05D5\u05DD world",
+    selectionStart: 9, // before 'ם' (between 'ו' and 'ם') -> x = 156
+    offsetWidth: 240,
+    clientWidth: 240,
+    offsetHeight: 60,
+    getBoundingClientRect: () => ({ left: 100, top: 50, width: 240, height: 60, right: 340, bottom: 110 }),
+  });
+
+  const expected = [
+    [6, 180], // before 'ש'
+    [7, 172], // before 'ל'
+    [8, 164], // before 'ו'
+    [9, 156], // before 'ם' (R3-F6 regression: was 148)
+    [10, 180], // before ' '
+  ];
+  for (const [idx, wantX] of expected) {
+    field.selectionStart = idx;
+    assert.equal(measurer.measure(field).x, wantX, `mixed bidi index ${idx} lands at x=${wantX}`);
+  }
+  measurer.dispose();
+});
+
+test("R3-F3: empty Range rect list and detached mirror return null instead of painting at (0, 0)", () => {
+  const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
+  const win = {
+    getComputedStyle: () => ({
+      ...fakeComputed(),
+      boxSizing: "border-box",
+      width: "200px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      paddingTop: "0px",
+      lineHeight: "20px",
+      textAlign: "center",
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  const sim = attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 15 });
+
+  const field = fakeTextEl(doc, {
+    tagName: "TEXTAREA",
+    value: "centered text here",
+    selectionStart: 5,
+    offsetWidth: 200,
+    clientWidth: 200,
+    offsetHeight: 60,
+    getBoundingClientRect: () => ({ left: 100, top: 50, width: 200, height: 60, right: 300, bottom: 110 }),
+  });
+  assert.ok(measurer.measure(field), "normal centered measure succeeds");
+
+  // Range returns empty rect list -> measure returns null (never 0, 0).
+  sim.setForceEmptyRange(true);
+  assert.equal(measurer.measure(field), null, "empty Range rect list returns null");
+  sim.setForceEmptyRange(false);
+
+  // Detached mirror -> measure returns null.
+  mirror.isConnected = false;
+  assert.equal(measurer.measure(field), null, "detached mirror returns null");
+
+  measurer.dispose();
+});
+
+test("R3-F7: endOfLineMarker uses lineBlock.offsetTop on zwsp-only second paragraph and rPrev skips multiple zero-rect chars", () => {
+  const { doc, body } = createFakeDoc();
+  addTextNodeSupport(doc);
+  let align = "left";
+  const win = {
+    getComputedStyle: () => ({
+      ...fakeComputed(),
+      boxSizing: "border-box",
+      width: "120px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      paddingTop: "0px",
+      lineHeight: "20px",
+      textAlign: align,
+    }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const measurer = createCaretMeasurer({ doc, win });
+  const mirror = body.children[0];
+  attachBrowserMirrorLayout(doc, mirror, { charWidth: 8, glyphHeight: 15 });
+
+  // Second paragraph containing only \u200b: caret at index 7 must stay on Row 1 (y=70, x=100), not pull up to Row 0!
+  const field = fakeTextEl(doc, {
+    tagName: "TEXTAREA",
+    value: "first\n\u200b",
+    selectionStart: 7,
+    offsetWidth: 120,
+    clientWidth: 120,
+    offsetHeight: 60,
+    getBoundingClientRect: () => ({ left: 100, top: 50, width: 120, height: 60, right: 220, bottom: 110 }),
+  });
+  const zwsp = measurer.measure(field);
+  assert.equal(zwsp.x, 100, "zwsp-only paragraph 2 keeps x at padLeft");
+  assert.equal(zwsp.y, 70, "zwsp-only paragraph 2 stays on Row 1 instead of jumping to Row 0");
+
+  // Multiple consecutive zero-rect format chars (\u200b\u200b\u200b) preceding a soft wrap:
+  // upstream resolution walks back past all 3 zero-rect chars to the visible character before them.
+  align = "center";
+  measurer.invalidate();
+  field.value = "alpha bravo\u200b\u200b\u200b seventeen";
+  const idx = field.value.indexOf("seventeen");
+  field.selectionStart = idx;
+  const up = measurer.measure(field, { affinity: { mode: "upstream" } });
+  assert.equal(up.y, 50, "upstream walks past multiple zero-rect chars onto Row 0");
+  assert.equal(up.wrapAffinity, "upstream");
 
   measurer.dispose();
 });
