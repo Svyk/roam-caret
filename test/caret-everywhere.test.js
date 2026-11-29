@@ -4140,12 +4140,10 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
             const upCenter = box.top + upTop + lineH / 2;
             const downCenter = box.top + downTop + lineH / 2;
             pickUp = Math.abs(aff.clientY - upCenter) < Math.abs(aff.clientY - downCenter);
-          } else if (aff?.mode === "prev" && Number.isFinite(aff.prevTop)) {
-            const tol = lineH * 0.5;
-            const midTop = (upTop + downTop) * 0.5;
-            if (aff.prevTop < upTop - tol) pickUp = true;
-            else if (aff.prevTop < midTop) pickUp = Number.isFinite(aff.prevPos) && pos > aff.prevPos + 1;
-            else pickUp = false;
+          } else if (aff?.mode === "down" && Number.isFinite(aff.prevTop)) {
+            pickUp = aff.prevTop < upTop - lineH * 0.5;
+          } else if (aff?.mode === "up" && Number.isFinite(aff.prevTop)) {
+            pickUp = Math.abs(aff.prevTop - downTop) <= lineH * 0.5;
           }
           if (pickUp) {
             rowIdx = boundary - 1;
@@ -4198,7 +4196,10 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     const settings = { ...DEFAULTS, cursorStyle: "Box", hideNativeCaret: true };
     const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
 
-    assert.equal(env.docListeners.some((l) => l.type === "keydown"), false, "no keydown listener added to document");
+    const keydownEntries = env.docListeners.filter((l) => l.type === "keydown");
+    assert.equal(keydownEntries.length, 1, "exactly one keydown listener on document");
+    assert.equal(keydownEntries[0].opts?.capture, true, "keydown listener is capture phase");
+    assert.equal(keydownEntries[0].opts?.passive, true, "keydown listener is passive");
 
     const block = makeField({
       tagName: "TEXTAREA",
@@ -4217,12 +4218,13 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     // Rule 3: first measure in a field at k -> downstream (Row 1 start).
     assert.equal(measurer.latest().y, boxTop + lineH, `${align}: first measure at k is downstream (Row 1)`);
 
-    // Rule 2 bullet 1: prev was on line N+1 -> downstream (Home / Cmd+ArrowLeft / ArrowLeft from Row 1 onto idxRow1).
+    // Cmd+ArrowLeft / Home on Row 1 -> downstream (Row 1 start, no flip).
     block.selectionStart = idxRow1 + 3;
     block.selectionEnd = idxRow1 + 3;
     env.fireDoc("selectionchange", {});
     raf.flush();
     assert.equal(measurer.latest().y, boxTop + lineH);
+    env.fireDoc("keydown", { key: "ArrowLeft", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow1;
     block.selectionEnd = idxRow1;
     env.fireDoc("selectionchange", {});
@@ -4230,31 +4232,34 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     raf.flush();
     assert.equal(measurer.latest().y, boxTop + lineH, `${align}: R3-F2 Cmd+ArrowLeft on Row 1 stays on Row 1 (no flip)`);
 
-    // Rule 2 bullet 2: prev was on line N and k > prevPos + 1 -> upstream (End / Cmd+ArrowRight / Ctrl+E).
+    // line-end (End) from Row 0 -> upstream (Row 0 end).
     block.selectionStart = 2;
     block.selectionEnd = 2;
     env.fireDoc("selectionchange", {});
     raf.flush();
     assert.equal(measurer.latest().y, boxTop);
+    env.fireDoc("keydown", { key: "End", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow1;
     block.selectionEnd = idxRow1;
     env.fireDoc("selectionchange", {});
     raf.flush();
     assert.equal(measurer.latest().y, boxTop, `${align}: line-end jump from Row 0 lands on Row 0 end`);
 
-    // Line-end command twice in a row (Rule 4): stays upstream at same index!
+    // Line-end command twice in a row: stays upstream at same index!
+    env.fireDoc("keydown", { key: "End", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     env.fireDoc("keyup", { key: "End", target: block, isTrusted: true });
     raf.flush();
     assert.equal(measurer.latest().y, boxTop, `${align}: second line-end command stays upstream`);
     lite.refresh();
     assert.equal(measurer.latest().y, boxTop, `${align}: refresh preserves upstream at unchanged (el, len, pos)`);
 
-    // Rule 2 bullet 3: prev was on line N and k === prevPos + 1 -> downstream (ArrowRight over last space).
+    // ArrowRight over last space -> other -> downstream (Row 1 start).
     block.selectionStart = idxRow1 - 1;
     block.selectionEnd = idxRow1 - 1;
     env.fireDoc("selectionchange", {});
     raf.flush();
     assert.equal(measurer.latest().y, boxTop);
+    env.fireDoc("keydown", { key: "ArrowRight", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow1;
     block.selectionEnd = idxRow1;
     env.fireDoc("selectionchange", {});
@@ -4263,8 +4268,12 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     assert.equal(measurer.latest().y, boxTop + lineH, `${align}: ArrowRight from k-1 lands downstream on Row 1`);
 
     // R3-F2 misfire 1: fast ArrowRight onto k followed by Cmd+C / Cmd+S / bare Cmd -> no flip!
+    env.fireDoc("keydown", { key: "Meta", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
+    env.fireDoc("keydown", { key: "c", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     env.fireDoc("keyup", { key: "c", metaKey: true, target: block, isTrusted: true });
     env.fireDoc("keyup", { key: "Meta", target: block, isTrusted: true });
+    env.fireDoc("keydown", { key: "Meta", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
+    env.fireDoc("keydown", { key: "s", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     env.fireDoc("keyup", { key: "s", metaKey: true, target: block, isTrusted: true });
     env.fireDoc("keyup", { key: "Meta", target: block, isTrusted: true });
     raf.flush();
@@ -4277,29 +4286,29 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     raf.flush();
     assert.equal(measurer.latest().y, boxTop + lineH, `${align}: R3-F2 Cmd+Tab back into window never flips`);
 
-    // Rule 2 bullet 4 (both directions, 1 and 2 lines away):
-    // ArrowDown onto idxRow3 (between Row 2 top=40 and Row 3 top=60):
-    // From 1 line above line N (Row 1, top=20 -> above Row 2): upstream (Row 2 end).
+    // ArrowDown from 1 line above line N (Row 1, top=20 -> above Row 2): upstream (Row 2 end).
     block.selectionStart = idxRow1 + 2;
     block.selectionEnd = idxRow1 + 2;
     env.fireDoc("selectionchange", {});
     raf.flush();
+    env.fireDoc("keydown", { key: "ArrowDown", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow3;
     block.selectionEnd = idxRow3;
     env.fireDoc("selectionchange", {});
     raf.flush();
     assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}: ArrowDown from 1 line above line N picks line N end (even on key hold)`);
 
-    // From 2 lines above line N (Row 0, top=0 -> above Row 2): upstream (Row 2 end).
+    // ArrowDown from 2 lines above line N (Row 0, top=0 -> above Row 2): upstream (Row 2 end).
     block.selectionStart = 4;
     block.selectionEnd = 4;
     env.fireDoc("selectionchange", {});
     raf.flush();
+    env.fireDoc("keydown", { key: "PageDown", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow3;
     block.selectionEnd = idxRow3;
     env.fireDoc("selectionchange", {});
     raf.flush();
-    assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}: ArrowDown from 2 lines above line N picks line N end`);
+    assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${align}: PageDown from 2 lines above line N picks line N end`);
 
     // ArrowUp onto idxRow1 (between Row 0 top=0 and Row 1 top=20):
     // From 1 line below line N+1 (Row 2, top=40 -> below Row 1): downstream (Row 1 start).
@@ -4307,6 +4316,7 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     block.selectionEnd = idxRow2 + 2;
     env.fireDoc("selectionchange", {});
     raf.flush();
+    env.fireDoc("keydown", { key: "ArrowUp", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow1;
     block.selectionEnd = idxRow1;
     env.fireDoc("selectionchange", {});
@@ -4318,11 +4328,12 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     block.selectionEnd = text.length - 1;
     env.fireDoc("selectionchange", {});
     raf.flush();
+    env.fireDoc("keydown", { key: "PageUp", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow1;
     block.selectionEnd = idxRow1;
     env.fireDoc("selectionchange", {});
     raf.flush();
-    assert.equal(measurer.latest().y, boxTop + lineH, `${align}: ArrowUp from 2 lines below line N+1 picks line N+1 start`);
+    assert.equal(measurer.latest().y, boxTop + lineH, `${align}: PageUp from 2 lines below line N+1 picks line N+1 start`);
 
     // Rule 1: click at end of line N when caret is ALREADY at k (drawn on line N+1) -> moves to end of line N!
     measurer.resetCalls();
@@ -4360,6 +4371,7 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     block.selectionEnd = idxRow2 + 2;
     env.fireDoc("selectionchange", {});
     raf.flush();
+    env.fireDoc("keydown", { key: "ArrowDown", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow3;
     block.selectionEnd = idxRow3;
     env.fireDoc("selectionchange", {});
@@ -4371,6 +4383,7 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
     block.selectionEnd = 2;
     env.fireDoc("selectionchange", {});
     raf.flush();
+    env.fireDoc("keydown", { key: "End", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
     block.selectionStart = idxRow1;
     block.selectionEnd = idxRow1;
     env.fireDoc("selectionchange", {});
@@ -4855,5 +4868,387 @@ test("R5-1: canvas and lite modes read the clip chain and field before writing t
       globalThis.requestAnimationFrame = origRaf;
       globalThis.cancelAnimationFrame = origCaf;
     }
+  }
+});
+
+test("R5-2: passive capture keydown listener reads only allowed event fields and disambiguates soft-wrap boundaries, pointer press/release, IME, and sub-frame range", () => {
+  // 5-row wrapped paragraph with varying line lengths:
+  // Row 0 (top 0, y 100):  "short one "        (0..10, vis 9, x 100..180)
+  // Row 1 (top 20, y 120): "longer second "    (10..24, vis 13, x 100..212)
+  // Row 2 (top 40, y 140): "tiny "             (24..29, vis 4, x 100..140)
+  // Row 3 (top 60, y 160): "extraordinary "    (29..43, vis 13, x 100..212)
+  // Row 4 (top 80, y 180): "final"             (43..48, vis 5, x 100..140)
+  const text = "short one longer second tiny extraordinary final";
+  const rows = [
+    { start: 0, end: 10, vis: 9, top: 0 },
+    { start: 10, end: 24, vis: 13, top: 20 },
+    { start: 24, end: 29, vis: 4, top: 40 },
+    { start: 29, end: 43, vis: 13, top: 60 },
+    { start: 43, end: 48, vis: 5, top: 80 },
+  ];
+  const lineH = 20;
+  const boxLeft = 100;
+  const boxTop = 100;
+  const contentW = 120;
+
+  const makeStrictKeyEvent = (fields) => {
+    const allowed = new Set(["key", "metaKey", "ctrlKey", "altKey", "shiftKey", "isComposing"]);
+    const base = {
+      key: "",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      ...fields,
+    };
+    return new Proxy(base, {
+      get(target, prop) {
+        if (!allowed.has(prop)) {
+          throw new Error(`keydown listener read forbidden event property: ${String(prop)}`);
+        }
+        return target[prop];
+      },
+    });
+  };
+
+  const makeFiveRowMeasurer = () => {
+    let latest = null;
+    const subs = new Set();
+    return {
+      measure(el, opts) {
+        const pos = el.selectionStart ?? 0;
+        const box = el.getBoundingClientRect();
+        const boundary = rows.findIndex((r, idx) => idx > 0 && r.start === pos);
+        let rowIdx;
+        let x;
+        let wrapAffinity = null;
+        if (boundary > 0) {
+          const upRow = rows[boundary - 1];
+          const downRow = rows[boundary];
+          const upTop = upRow.top;
+          const downTop = downRow.top;
+          const aff = opts?.affinity;
+          let pickUp = false;
+          if (aff?.mode === "upstream") {
+            pickUp = true;
+          } else if (aff?.mode === "pointer" && Number.isFinite(aff.clientY)) {
+            const upCenter = box.top + upTop + lineH / 2;
+            const downCenter = box.top + downTop + lineH / 2;
+            pickUp = Math.abs(aff.clientY - upCenter) < Math.abs(aff.clientY - downCenter);
+          } else if (aff?.mode === "down" && Number.isFinite(aff.prevTop)) {
+            pickUp = aff.prevTop < upTop - lineH * 0.5;
+          } else if (aff?.mode === "up" && Number.isFinite(aff.prevTop)) {
+            pickUp = Math.abs(aff.prevTop - downTop) <= lineH * 0.5;
+          }
+          if (pickUp) {
+            rowIdx = boundary - 1;
+            x = Math.min(boxLeft + contentW, boxLeft + (upRow.vis + 1) * 8);
+            wrapAffinity = "upstream";
+          } else {
+            rowIdx = boundary;
+            x = boxLeft;
+            wrapAffinity = "downstream";
+          }
+        } else {
+          rowIdx = rows.findIndex((r) => pos >= r.start && pos < r.end);
+          if (rowIdx < 0) rowIdx = rows.length - 1;
+          x = boxLeft + (pos - rows[rowIdx].start) * 8;
+        }
+        const markerTop = rows[rowIdx].top;
+        const rect = {
+          x,
+          y: box.top + markerTop,
+          width: 8,
+          height: lineH,
+          visible: true,
+          glyph: wrapAffinity === "upstream" ? "" : (text[pos] || ""),
+          color: "rgb(20, 20, 20)",
+          fontSize: "14px",
+          fontFamily: "Inter",
+          box,
+          el,
+          pos,
+          markerTop,
+          wrapAffinity,
+        };
+        latest = rect;
+        for (const fn of subs) fn(rect);
+        return rect;
+      },
+      latest() { return latest; },
+      clear() { latest = null; for (const fn of subs) fn(null); },
+      subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+      invalidate() {},
+    };
+  };
+
+  for (const platform of ["MacIntel", "Win32"]) {
+    const isMac = platform === "MacIntel";
+    const env = createFakeEnv();
+    env.win.navigator = { platform };
+    const raf = rafQueue(env.win);
+    const measurer = makeFiveRowMeasurer();
+    const settings = { ...DEFAULTS, cursorStyle: "Box", hideNativeCaret: true };
+    const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+
+    const keydownListener = env.docListeners.find((l) => l.type === "keydown");
+    assert.ok(keydownListener, `${platform}: keydown listener installed`);
+    assert.deepEqual(keydownListener.opts, { capture: true, passive: true }, `${platform}: keydown is capture passive`);
+
+    // 0. Strict proxy event while inactive (no caret host focused): returns without touching event or scheduling!
+    keydownListener.fn(makeStrictKeyEvent({ key: "End" }));
+    assert.equal(raf.frames.length, 0, `${platform}: keydown never calls schedule()`);
+
+    const block = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: env.body,
+      doc: env.doc,
+      box: { left: boxLeft, top: boxTop, width: contentW, height: 120 },
+    });
+    block.value = text;
+    block.selectionStart = 0;
+    block.selectionEnd = 0;
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    for (let i = 0; i < 6; i += 1) raf.flush();
+    assert.equal(measurer.latest().y, boxTop, `${platform}: starts at Row 0`);
+    assert.equal(raf.frames.length, 0, `${platform}: settled before strict keydown check`);
+
+    // Strict proxy event while active: every kind must read ONLY allowed properties and never schedule!
+    for (const ev of [
+      { key: "End" },
+      { key: "Home" },
+      { key: "ArrowRight", metaKey: true },
+      { key: "ArrowLeft", metaKey: true },
+      { key: "e", ctrlKey: true },
+      { key: "a", ctrlKey: true },
+      { key: "ArrowUp" },
+      { key: "PageUp" },
+      { key: "ArrowDown" },
+      { key: "PageDown" },
+      { key: "x" },
+      { key: "ArrowDown", isComposing: true },
+    ]) {
+      keydownListener.fn(makeStrictKeyEvent(ev));
+      assert.equal(raf.frames.length, 0, `${platform}: keydown(${ev.key}) never schedules`);
+    }
+
+    // 1. ArrowDown held from index 0 down all 5 rows lands at the start of EACH row (Row 0 -> 1 -> 2 -> 3 -> 4).
+    block.selectionStart = 0;
+    block.selectionEnd = 0;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop);
+    for (let r = 1; r < rows.length; r += 1) {
+      keydownListener.fn(makeStrictKeyEvent({ key: "ArrowDown" }));
+      block.selectionStart = rows[r].start;
+      block.selectionEnd = rows[r].start;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + r * lineH, `${platform}: ArrowDown #${r} lands on Row ${r} start`);
+      assert.equal(measurer.latest().x, boxLeft, `${platform}: ArrowDown #${r} sits at left margin`);
+    }
+
+    // 2. Ambiguous pair 1 from start of Row 0 (pos=0):
+    //    (a) ArrowDown -> Row 1 start (pos=10, y=120, x=100)
+    //    (b) End (and on macOS Cmd+ArrowRight / Ctrl+E) -> Row 0 end (pos=10, y=100, x=180)
+    for (const endEv of isMac
+      ? [{ key: "End" }, { key: "ArrowRight", metaKey: true }, { key: "e", ctrlKey: true }]
+      : [{ key: "End" }]) {
+      block.selectionStart = 0;
+      block.selectionEnd = 0;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      keydownListener.fn(makeStrictKeyEvent(endEv));
+      block.selectionStart = rows[1].start;
+      block.selectionEnd = rows[1].start;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop, `${platform}: line-end (${endEv.key}) from Row 0 start lands on Row 0 end`);
+      assert.equal(measurer.latest().x, boxLeft + (rows[0].vis + 1) * 8);
+      // Pressing line-end twice stays on Row 0 end.
+      keydownListener.fn(makeStrictKeyEvent(endEv));
+      env.fireDoc("keyup", { key: endEv.key, target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop, `${platform}: line-end (${endEv.key}) pressed twice stays on Row 0 end`);
+    }
+    if (!isMac) {
+      // On non-Mac, Cmd+ArrowRight and Ctrl+E are "other" -> downstream (Row 1 start).
+      for (const nonMacEv of [{ key: "ArrowRight", metaKey: true }, { key: "e", ctrlKey: true }]) {
+        block.selectionStart = 0;
+        block.selectionEnd = 0;
+        env.fireDoc("selectionchange", {});
+        raf.flush();
+        keydownListener.fn(makeStrictKeyEvent(nonMacEv));
+        block.selectionStart = rows[1].start;
+        block.selectionEnd = rows[1].start;
+        env.fireDoc("selectionchange", {});
+        raf.flush();
+        assert.equal(measurer.latest().y, boxTop + lineH, `Win32: ${nonMacEv.key} is not macOS line-end, lands downstream`);
+      }
+    }
+
+    // 3. Ambiguous pair 2 from right part of Row 3 ("extraordinary ", long) into shorter Row 2 ("tiny "):
+    //    (a) ArrowUp -> Row 2 end (pos=29, y=140), and NEXT ArrowUp continues from Row 2 into Row 1 end (pos=24) or Row 0 end (pos=10)!
+    //    (b) Home (and on macOS Cmd+ArrowLeft / Ctrl+A) -> Row 3 start (pos=29, y=160, x=100)
+    block.selectionStart = 41; // right part of Row 3
+    block.selectionEnd = 41;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + 3 * lineH);
+    keydownListener.fn(makeStrictKeyEvent({ key: "ArrowUp" }));
+    block.selectionStart = rows[3].start; // 29 (Row 2 end / Row 3 start)
+    block.selectionEnd = rows[3].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${platform}: ArrowUp from right of Row 3 into shorter Row 2 lands on Row 2 end`);
+    assert.equal(measurer.latest().x, boxLeft + (rows[2].vis + 1) * 8);
+
+    // Next ArrowUp from Row 2 end continues upward onto Row 1 end (pos=24)!
+    keydownListener.fn(makeStrictKeyEvent({ key: "ArrowUp" }));
+    block.selectionStart = rows[2].start; // 24 (Row 1 end / Row 2 start)
+    block.selectionEnd = rows[2].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: second ArrowUp continues from Row 2 onto Row 1 end`);
+
+    // Next ArrowUp from Row 1 end into shorter Row 0 continues onto Row 0 end (pos=10)!
+    keydownListener.fn(makeStrictKeyEvent({ key: "ArrowUp" }));
+    block.selectionStart = rows[1].start; // 10 (Row 0 end / Row 1 start)
+    block.selectionEnd = rows[1].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop, `${platform}: third ArrowUp continues onto Row 0 end`);
+
+    // Now the other half of pair 2: Home / Cmd+ArrowLeft / Ctrl+A from right of Row 3 -> Row 3 start!
+    for (const startEv of isMac
+      ? [{ key: "Home" }, { key: "ArrowLeft", metaKey: true }, { key: "a", ctrlKey: true }]
+      : [{ key: "Home" }]) {
+      block.selectionStart = 41;
+      block.selectionEnd = 41;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      keydownListener.fn(makeStrictKeyEvent(startEv));
+      block.selectionStart = rows[3].start;
+      block.selectionEnd = rows[3].start;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + 3 * lineH, `${platform}: line-start (${startEv.key}) from Row 3 lands on Row 3 start`);
+      assert.equal(measurer.latest().x, boxLeft);
+    }
+
+    // 4. ArrowDown from above row N (Row 1 -> Row 2 end, pos=29) -> end of Row 2!
+    block.selectionStart = 22; // right side of Row 1
+    block.selectionEnd = 22;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    keydownListener.fn(makeStrictKeyEvent({ key: "ArrowDown" }));
+    block.selectionStart = rows[3].start; // 29 (end of shorter Row 2 / start of Row 3)
+    block.selectionEnd = rows[3].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + 2 * lineH, `${platform}: ArrowDown from Row 1 into shorter Row 2 lands on Row 2 end`);
+
+    // 5. ArrowUp/ArrowDown with NO previous place (fresh focus) -> start of Row N+1!
+    env.fireDoc("focusin", { target: block });
+    raf.flush();
+    env.fireDoc("input", { target: block, isTrusted: true }); // clears lastPlaced
+    keydownListener.fn(makeStrictKeyEvent({ key: "ArrowUp" }));
+    block.selectionStart = rows[1].start;
+    block.selectionEnd = rows[1].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: ArrowUp with no previous place lands on Row 1 start`);
+
+    // 6. Quick ArrowRight onto k followed by Cmd+C, Cmd+S, or Cmd+Tab does nothing to the place.
+    block.selectionStart = rows[1].start - 1;
+    block.selectionEnd = rows[1].start - 1;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    keydownListener.fn(makeStrictKeyEvent({ key: "ArrowRight" }));
+    block.selectionStart = rows[1].start;
+    block.selectionEnd = rows[1].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: ArrowRight onto k lands on Row 1 start`);
+    for (const chord of [{ key: "c", metaKey: true }, { key: "s", metaKey: true }]) {
+      keydownListener.fn(makeStrictKeyEvent({ key: "Meta", metaKey: true }));
+      keydownListener.fn(makeStrictKeyEvent(chord));
+      env.fireDoc("keyup", { key: chord.key, metaKey: true, target: block, isTrusted: true });
+      env.fireDoc("keyup", { key: "Meta", target: block, isTrusted: true });
+      raf.flush();
+      assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: Cmd+${chord.key} does nothing to place`);
+    }
+    env.fireWin("blur", {});
+    env.fireWin("focus", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: Cmd+Tab does nothing to place`);
+
+    // 7. Pointer press at start of Row 1 when caret is on Row 0: right on FIRST frame (during hold) AND after release 2px outside!
+    block.selectionStart = 2;
+    block.selectionEnd = 2;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop);
+    // Also check even if End was pressed right before the click (pointer press clears key kind!).
+    keydownListener.fn(makeStrictKeyEvent({ key: "End" }));
+    env.fireDoc("pointerdown", { target: block, clientX: boxLeft + 2, clientY: boxTop + lineH + 8, isTrusted: true });
+    env.fireDoc("mousedown", { target: block, clientX: boxLeft + 2, clientY: boxTop + lineH + 8, isTrusted: true });
+    block.selectionStart = rows[1].start;
+    block.selectionEnd = rows[1].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush(); // FIRST frame while button is still held!
+    assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: R4-F2 press on Row 1 start is right on first frame before release`);
+    // Release 2px outside the field onto body: stays on Row 1 start!
+    env.fireDoc("pointerup", { target: env.body, clientX: boxLeft - 2, clientY: boxTop + lineH + 8, isTrusted: true });
+    env.fireDoc("mouseup", { target: env.body, clientX: boxLeft - 2, clientY: boxTop + lineH + 8, isTrusted: true });
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: R4-F2 release 2px outside field keeps Row 1 start`);
+
+    // 8. R4-F4: IME composition start/end clears key kind and lastPlaced (same-length commit lands downstream).
+    block.selectionStart = 2;
+    block.selectionEnd = 2;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    keydownListener.fn(makeStrictKeyEvent({ key: "End" }));
+    env.fireDoc("compositionstart", { target: block });
+    block.selectionStart = rows[1].start;
+    block.selectionEnd = rows[1].start;
+    env.fireDoc("input", { target: block, isComposing: true, isTrusted: true });
+    env.fireDoc("compositionend", { target: block });
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: R4-F4 IME commit clears key kind and lands downstream`);
+
+    // 9. R4-F4: sub-frame range selection made and collapsed before rAF clears lastPlaced on selectionchange.
+    block.selectionStart = 2;
+    block.selectionEnd = 2;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop);
+    block.selectionStart = 2;
+    block.selectionEnd = 20;
+    env.fireDoc("selectionchange", {}); // range seen mid-frame -> clears lastPlaced!
+    keydownListener.fn(makeStrictKeyEvent({ key: "ArrowDown" }));
+    block.selectionStart = rows[3].start; // collapse onto Row 2/3 boundary
+    block.selectionEnd = rows[3].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + 3 * lineH, `${platform}: R4-F4 sub-frame range selection clears lastPlaced so ArrowDown collapse lands downstream`);
+
+    // 10. Rule 3: script selection (no key, no pointer) lands downstream if index changed, keeps place if unchanged.
+    block.selectionStart = 0;
+    block.selectionEnd = 0;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    block.selectionStart = rows[1].start;
+    block.selectionEnd = rows[1].start;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, boxTop + lineH, `${platform}: script selection onto k lands downstream`);
+
+    lite.dispose();
+    assert.equal(env.docListeners.some((l) => l.type === "keydown"), false, `${platform}: dispose removes keydown listener`);
   }
 });

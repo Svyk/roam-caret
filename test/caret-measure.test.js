@@ -1498,27 +1498,29 @@ test("R3-Item1: soft-wrapped start-aligned and aligned textareas wrap identicall
     assert.equal(ptrRow1.x, rowStart(14), `${align}: pointer on Row 1 x`);
     field.scrollTop = 0;
 
-    // Position-based Rule 2 at idxCaterpillars (between Row 1 top=20 and Row 2 top=40):
+    // Key-kind Rule 2 at idxCaterpillars (between Row 1 top=20 and Row 2 top=40):
     field.selectionStart = idxCaterpillars;
-    // (a) Was on line N+1 (Row 2, top=40) -> downstream (Row 2 start).
-    const fromN1 = measurer.measure(field, { affinity: { mode: "prev", prevTop: 2 * lineH, prevPos: idxCaterpillars + 3 } });
-    assert.equal(fromN1.y, boxTop + 2 * lineH, `${align}: prev on line N+1 picks Row 2 start`);
-    // (b) Was on line N (Row 1, top=20) and k > prevPos + 1 -> upstream (Row 1 end).
-    const jumpEnd = measurer.measure(field, { affinity: { mode: "prev", prevTop: lineH, prevPos: idxSeventeen + 2 } });
-    assert.equal(jumpEnd.y, boxTop + lineH, `${align}: jump from line N picks Row 1 end`);
-    // (c) Was on line N (Row 1, top=20) and k === prevPos + 1 -> downstream (Row 2 start).
+    // (a) down from Row 1 (line N, top=20) -> downstream (Row 2 start).
     if (align === "left" || align === "start") sim.resetStats();
-    const stepOver = measurer.measure(field, { affinity: { mode: "prev", prevTop: lineH, prevPos: idxCaterpillars - 1 } });
-    assert.equal(stepOver.y, boxTop + 2 * lineH, `${align}: one step right from line N picks Row 2 start`);
+    const downFromN = measurer.measure(field, { affinity: { mode: "down", prevTop: lineH } });
+    assert.equal(downFromN.y, boxTop + 2 * lineH, `${align}: down from line N picks Row 2 start`);
     if (align === "left" || align === "start") {
       assert.equal(sim.stats().rangeRectReads, 0, `${align}: downstream on inline path takes 0 Range reads`);
     }
-    // (d) Was above line N (Row 0, top=0) -> upstream (Row 1 end).
-    const fromAbove = measurer.measure(field, { affinity: { mode: "prev", prevTop: 0, prevPos: 5 } });
-    assert.equal(fromAbove.y, boxTop + lineH, `${align}: prev above line N picks Row 1 end`);
-    // (e) Was below line N+1 (Row 3, top=60) -> downstream (Row 2 start).
-    const fromBelow = measurer.measure(field, { affinity: { mode: "prev", prevTop: 3 * lineH, prevPos: text.length - 1 } });
-    assert.equal(fromBelow.y, boxTop + 2 * lineH, `${align}: prev below line N+1 picks Row 2 start`);
+    // (b) down from above Row 1 (Row 0, top=0) -> upstream (Row 1 end).
+    const downFromAbove = measurer.measure(field, { affinity: { mode: "down", prevTop: 0 } });
+    assert.equal(downFromAbove.y, boxTop + lineH, `${align}: down from above line N picks Row 1 end`);
+    // (c) up from Row 2 (line N+1, top=40) -> upstream (Row 1 end).
+    const upFromN1 = measurer.measure(field, { affinity: { mode: "up", prevTop: 2 * lineH } });
+    assert.equal(upFromN1.y, boxTop + lineH, `${align}: up from line N+1 picks Row 1 end`);
+    // (d) up from below Row 2 (Row 3, top=60) -> downstream (Row 2 start).
+    const upFromBelow = measurer.measure(field, { affinity: { mode: "up", prevTop: 3 * lineH } });
+    assert.equal(upFromBelow.y, boxTop + 2 * lineH, `${align}: up from below line N+1 picks Row 2 start`);
+    // (e) up/down with no prevTop -> downstream (Row 2 start).
+    const upNoPrev = measurer.measure(field, { affinity: { mode: "up", prevTop: NaN } });
+    assert.equal(upNoPrev.y, boxTop + 2 * lineH, `${align}: up without prevTop picks Row 2 start`);
+    const downNoPrev = measurer.measure(field, { affinity: { mode: "down", prevTop: NaN } });
+    assert.equal(downNoPrev.y, boxTop + 2 * lineH, `${align}: down without prevTop picks Row 2 start`);
 
     // 3. Rule 3 cases: index 0, end of text, after real newline, empty line, exact full line with no trailing space.
     field.selectionStart = 0;

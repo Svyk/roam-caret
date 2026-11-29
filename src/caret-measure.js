@@ -503,7 +503,6 @@ function shouldPickUpstream({
   upTop,
   downTop,
   lineHeightPx,
-  pos,
   geom,
   metrics,
   line,
@@ -522,12 +521,11 @@ function shouldPickUpstream({
     const downCenterY = geom.box.top + (metrics.borderTop + downTop + line.top - geom.scrollTop) * scaleY + halfH;
     return Math.abs(affinity.clientY - upCenterY) < Math.abs(affinity.clientY - downCenterY);
   }
-  if (affinity.mode === "prev" && Number.isFinite(affinity.prevTop)) {
-    const tol = lineHeightPx * 0.5;
-    const midTop = (upTop + downTop) * 0.5;
-    if (affinity.prevTop < upTop - tol) return true;
-    if (affinity.prevTop < midTop) return Number.isFinite(affinity.prevPos) && pos > affinity.prevPos + 1;
-    return false;
+  if (affinity.mode === "down" && Number.isFinite(affinity.prevTop)) {
+    return affinity.prevTop < upTop - lineHeightPx * 0.5;
+  }
+  if (affinity.mode === "up" && Number.isFinite(affinity.prevTop)) {
+    return Math.abs(affinity.prevTop - downTop) <= lineHeightPx * 0.5;
   }
   return false;
 }
@@ -986,7 +984,6 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           upTop: up.rawTop,
           downTop: down.rawTop,
           lineHeightPx: metrics.lineHeightPx,
-          pos: start,
           geom,
           metrics,
           line,
@@ -1019,7 +1016,6 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           upTop: approxUpTop,
           downTop,
           lineHeightPx: metrics.lineHeightPx,
-          pos: start,
           geom,
           metrics,
           line,

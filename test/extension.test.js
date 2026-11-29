@@ -147,10 +147,15 @@ function installMinimalDom() {
     },
     querySelector: (sel) => (sel === 'style[data-cursor-smith=studio]' ? queryStudioStyles()[0] : null),
     querySelectorAll: (sel) => (sel === 'style[data-cursor-smith=studio]' ? queryStudioStyles() : []),
-    addEventListener(type, fn, capture) { docListeners.push({ type, fn, capture: !!capture }); },
+    addEventListener(type, fn, capture) {
+      const cap = typeof capture === "object" ? !!capture?.capture : !!capture;
+      const passive = typeof capture === "object" ? !!capture?.passive : false;
+      docListeners.push({ type, fn, capture: cap, passive });
+    },
     removeEventListener(type, fn, capture) {
+      const cap = typeof capture === "object" ? !!capture?.capture : !!capture;
       const idx = docListeners.findIndex(
-        (l) => l.type === type && l.fn === fn && l.capture === !!capture,
+        (l) => l.type === type && l.fn === fn && l.capture === cap,
       );
       if (idx >= 0) docListeners.splice(idx, 1);
     },
@@ -1016,16 +1021,19 @@ test("Escape is heard only while the Studio is open", async () => {
   const api = fakeExtensionApi();
   const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
   const runtime = getRuntime();
-  const keydowns = () => document._docListeners.filter((l) => l.type === "keydown").length;
+  const nonPassiveKeydowns = () => document._docListeners.filter((l) => l.type === "keydown" && !l.passive).length;
+  const passiveKeydowns = () => document._docListeners.filter((l) => l.type === "keydown" && l.passive && l.capture).length;
   try {
-    assert.equal(keydowns(), 0);
+    assert.equal(passiveKeydowns(), 1, "follower installs one passive capture keydown listener");
+    assert.equal(nonPassiveKeydowns(), 0, "no non-passive keydown listener while Studio is closed");
     runtime.openSettings();
-    assert.equal(keydowns(), 1);
+    assert.equal(nonPassiveKeydowns(), 1, "Studio adds Escape keydown listener while open");
     document.dispatchKeydown({ key: "Escape", stopPropagation() {} });
-    assert.equal(keydowns(), 0);
+    assert.equal(nonPassiveKeydowns(), 0, "Studio removes Escape keydown listener on Escape");
   } finally {
     await cleanup();
   }
+  assert.equal(document._docListeners.filter((l) => l.type === "keydown").length, 0, "unload removes all keydown listeners");
 });
 
 test("the Studio does not install a window key shield", async () => {
