@@ -181,11 +181,14 @@ class CursorSmithRuntime {
     this._onStudioFocus = (ev) => this.keepStudioFocus(ev);
     this._studioOpener = null;
     this._liveDirty = false;
+    this._writeErrorLogged = false;
+    this._stopDiagnose = null;
     this.pendingPresetName = "";
     this.lifecycle.add(() => this.teardown());
   }
 
   teardown() {
+    this._stopDiagnose?.();
     this.closeSettings();
     this._unbindStudioKeys();
     this._removePanelStyle();
@@ -687,8 +690,8 @@ class CursorSmithRuntime {
     this._liveDirty = false;
     this.applySettings();
     this.renderPanel();
-    if (depotIds.length) void mirrorToDepot(this.extensionAPI, this._settings, depotIds).catch(() => {});
-    if (this._depotPanelReady) void this.rebuildPanel().catch(() => {});
+    if (depotIds.length) this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
+    if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
     if (saveAs !== null) this.toast(`Saved "${saveAs}".`);
     return saveAs;
   }
@@ -761,6 +764,15 @@ class CursorSmithRuntime {
     return !!snap && lookKey(snap) === lookKey(settings);
   }
 
+  _guardWrite(promise) {
+    if (!promise || typeof promise.catch !== "function") return;
+    void promise.catch((err) => {
+      if (this._writeErrorLogged) return;
+      this._writeErrorLogged = true;
+      console.error("[roam-caret] failed to save settings:", err);
+    });
+  }
+
   _set(patch) {
     this._liveDirty = false;
     this._settings = normalizeSettings({ ...this._settings, ...patch });
@@ -776,12 +788,12 @@ class CursorSmithRuntime {
     }
     // Picking a named look puts its name in Style name, so Save updates it.
     if (hasOwn(patch, "activePreset") && this._settings.activePreset) {
-      void this._setStyleName(this._settings.activePreset);
+      this._guardWrite(this._setStyleName(this._settings.activePreset));
     }
-    void persistOptions(this.extensionAPI, this._settings);
+    this._guardWrite(persistOptions(this.extensionAPI, this._settings));
     this.applySettings();
-    if (depotIds.length) void mirrorToDepot(this.extensionAPI, this._settings, depotIds);
-    if (this._depotPanelReady) void this.rebuildPanel();
+    if (depotIds.length) this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
+    if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
   }
 
   _setLive(patch) {
@@ -980,6 +992,7 @@ class CursorSmithRuntime {
   }
 
   diagnoseCaret(ms = 5000) {
+    this._stopDiagnose?.();
     this._measureCount = 0;
     const describe = (el2) => {
       if (!el2 || typeof el2.getBoundingClientRect !== "function") return null;
@@ -1052,13 +1065,34 @@ class CursorSmithRuntime {
       if (log.length < 60) sample("keydown");
     };
     window.addEventListener("keydown", onKey, true);
-    this.toast(`Diagnosing for ${ms / 1000}s — click into a block and type.`);
-    this.lifecycle.timeout(() => {
+    let stopped = false;
+    let timerId = 0;
+    const stopDiag = () => {
+      if (stopped) return;
+      stopped = true;
+      if (this._stopDiagnose === stopDiag) this._stopDiagnose = null;
+      if (timerId) {
+        try {
+          globalThis.clearTimeout(timerId);
+        } catch {
+        }
+        timerId = 0;
+      }
       try {
         mo?.disconnect();
       } catch {
       }
-      window.removeEventListener("keydown", onKey, true);
+      try {
+        window.removeEventListener("keydown", onKey, true);
+      } catch {
+      }
+    };
+    this._stopDiagnose = stopDiag;
+    this.toast(`Diagnosing for ${ms / 1000}s — click into a block and type.`);
+    timerId = this.lifecycle.timeout(() => {
+      timerId = 0;
+      stopDiag();
+      if (this.lifecycle.disposed) return;
       sample("end");
       const text = JSON.stringify(log, null, 2);
       console.log("[roam-caret] caret diagnostic\n" + text);
@@ -1083,12 +1117,15 @@ export async function onload({ extensionAPI, extension }) {
     await lifecycle.settingsPanel(extensionAPI, runtime.depotPanelConfig());
     runtime._depotPanelReady = true;
 
+    const rt = runtime;
     const palette = extensionAPI.ui.commandPalette;
     await lifecycle.command(palette, {
       label: "Roam Caret: Open settings",
       callback: async () => {
         const ok = await openRoamCaretSettings();
-        if (!ok) runtime.toast("Open Roam Depot, then choose Roam Caret under Extension Settings.");
+        if (!ok && !lifecycle.disposed) {
+          rt.toast("Open Roam Depot, then choose Roam Caret under Extension Settings.");
+        }
       },
     });
     await lifecycle.command(palette, {

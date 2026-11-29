@@ -1316,7 +1316,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     // is open: one recoverable state. Keep settle alive and never cache lastSig.
     const covered = coveredByPanel(target, documentRef, layerTop);
     let blockedByPalette = false;
-    if (!covered && paletteOpen && !layerInPalette) {
+    if (!covered && !layerTop && paletteOpen && !layerInPalette) {
       if (paletteTrustQuery) paletteOpen = readPaletteOpen();
       blockedByPalette = paletteOpen;
     }
@@ -1580,7 +1580,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       }
       resolveHostContext(target);
       if (coveredByPanel(target, documentRef, layerTop)) return;
-      if (paletteOpen && !layerInPalette) {
+      if (!layerTop && paletteOpen && !layerInPalette) {
         if (paletteTrustQuery) paletteOpen = readPaletteOpen();
         if (paletteOpen) return;
       }
@@ -1644,6 +1644,17 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const onInput = (event) => {
     noteUserInput(event);
+    if (event?.isComposing) {
+      const target = event?.target || documentRef.activeElement;
+      if (!composing && target && (isCaretHost(target) || target === active)) {
+        composing = true;
+        active = target;
+        follow(target);
+        hide();
+        showComposeCaret(target);
+      }
+      return;
+    }
     if (composing) return; // never measure mid-composition
     schedule(true);
   };
@@ -1693,7 +1704,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (disposed) return;
     const target = documentRef.activeElement || active;
     if (!target || !isCaretHost(target)) return;
-    if (paletteOpen && !(target === contextFor && layerInPalette)) {
+    if (paletteOpen && !(target === contextFor && (layerInPalette || layerTop))) {
       if (paletteTrustQuery) paletteOpen = readPaletteOpen();
       if (paletteOpen) return;
     }

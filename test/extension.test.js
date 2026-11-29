@@ -1375,3 +1375,87 @@ test("D14: importShareCode at 60-style limit refuses without modifying styles, a
     await cleanup();
   }
 });
+
+test("D15: diagnoseCaret cleans up observer and keydown on teardown and re-run; Open settings skips toast after unload; _set catches write errors and logs once", async () => {
+  installMinimalDom();
+  const api = fakeExtensionApi();
+  const origMO = globalThis.MutationObserver;
+  const origAdd = window.addEventListener;
+  const origRemove = window.removeEventListener;
+  const origError = console.error;
+  const observers = [];
+  const winAdded = [];
+  const winRemoved = [];
+  const errors = [];
+
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe() {}
+    disconnect() { this.disconnected = true; }
+  };
+  window.addEventListener = (type, fn, cap) => {
+    winAdded.push({ type, fn, cap });
+    return origAdd?.(type, fn, cap);
+  };
+  window.removeEventListener = (type, fn, cap) => {
+    winRemoved.push({ type, fn, cap });
+    return origRemove?.(type, fn, cap);
+  };
+  console.error = (...args) => errors.push(args);
+
+  try {
+    const cleanup = await extension.onload({ extensionAPI: api });
+    const runtime = getRuntime();
+    const baseObs = observers.length;
+
+    // 1. diagnoseCaret re-run cleans up the first observer and listener.
+    runtime.diagnoseCaret(5000);
+    assert.equal(observers.length, baseObs + 1);
+    const firstKey = winAdded.find((e) => e.type === "keydown");
+    assert.ok(firstKey);
+
+    runtime.diagnoseCaret(5000);
+    assert.equal(observers[baseObs].disconnected, true, "re-run disconnects prior MutationObserver");
+    assert.ok(winRemoved.some((e) => e.fn === firstKey.fn), "re-run removes prior keydown listener");
+
+    // 2. Unloading within 5s disconnects the active observer and removes its keydown listener.
+    const secondKey = winAdded.filter((e) => e.type === "keydown")[1];
+    await cleanup();
+    assert.equal(observers[baseObs + 1].disconnected, true, "teardown disconnects active diagnose MutationObserver");
+    assert.ok(winRemoved.some((e) => e.fn === secondKey.fn), "teardown removes active diagnose keydown listener");
+
+    // 3. Open settings command: if unloaded before wait finishes, does not throw or toast.
+    const api2 = fakeExtensionApi();
+    const cleanup2 = await extension.onload({ extensionAPI: api2 });
+    const runtime2 = getRuntime();
+    let toasted = false;
+    runtime2.toast = () => { toasted = true; };
+    const openCmd = api2.commands.get("Roam Caret: Open settings");
+    assert.equal(typeof openCmd, "function");
+    const openPromise = openCmd();
+    await cleanup2();
+    await openPromise;
+    assert.equal(toasted, false, "Open settings does not toast on an unloaded runtime");
+
+    // 4. _set fire-and-forget settings writes catch rejections and log once.
+    const api3 = fakeExtensionApi();
+    const cleanup3 = await extension.onload({ extensionAPI: api3 });
+    const runtime3 = getRuntime();
+    errors.length = 0;
+    api3.settings.set = async () => { throw new Error("storage offline"); };
+    runtime3._set({ glow: false });
+    runtime3._set({ glow: true });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(errors.length, 1, "_set catches rejected writes and logs once");
+    await cleanup3();
+  } finally {
+    globalThis.MutationObserver = origMO;
+    window.addEventListener = origAdd;
+    window.removeEventListener = origRemove;
+    console.error = origError;
+  }
+});

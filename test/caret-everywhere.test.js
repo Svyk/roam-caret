@@ -1516,6 +1516,7 @@ test("L1 lite: block and modal dialog field focused while command palette linger
   assert.equal(env.doc.querySelectorCalls, 0, "no DOM query per key on the normal path");
 
   // 2. Palette command opens a modal <dialog> and focuses its input while palette is still mounted.
+  // D15: top-layer elements are exempt from blockedByPalette just like coveredByPanel.
   env.doc.setCommandPalette(palette);
   const dialog = makeChainNode({
     tagName: "DIALOG",
@@ -1528,14 +1529,11 @@ test("L1 lite: block and modal dialog field focused while command palette linger
   env.fireDoc("focusout", { target: block, relatedTarget: dialogInput });
   env.fireDoc("focusin", { target: dialogInput });
   raf.flush();
-  assert.equal(lite.overlay.style.display, "none", "modal field waits while palette is still mounted");
-  assert.equal(dialogInput.style.getPropertyValue("caret-color"), "", "browser caret untouched while hidden");
-
-  env.doc.setCommandPalette(null);
-  raf.flush();
-  assert.notEqual(lite.overlay.style.display, "none", "modal field gets its caret once palette is gone");
+  assert.notEqual(lite.overlay.style.display, "none", "top-layer modal field draws immediately even while palette is still mounted");
   assert.equal(lite.overlay.popoverOpen, true, "overlay promoted into top layer");
   assert.equal(dialogInput.style.getPropertyValue("caret-color"), "transparent");
+
+  env.doc.setCommandPalette(null);
   assert.equal(raf.drain(), 4);
 
   lite.dispose();
@@ -1612,19 +1610,17 @@ test("L1 canvas: block and modal dialog field focused while command palette ling
     env.fireDoc("focusout", { target: block, relatedTarget: dialogInput });
     env.fireDoc("focusin", { target: dialogInput });
     raf.flush();
-    assert.equal(measurer.latest(), null);
-    assert.equal(dialogInput.style.getPropertyValue("caret-color"), "");
-
-    env.doc.setCommandPalette(null);
-    raf.flush();
-    assert.equal(engine.canvasWrapper.popoverOpen, true, "canvas wrapper promoted on recovery");
+    assert.equal(engine.canvasWrapper.popoverOpen, true, "canvas wrapper promoted immediately for top-layer modal dialog");
     assert.equal(dialogInput.style.getPropertyValue("caret-color"), "transparent");
-    assert.equal(engine._parked, false, "woke parked engine for modal recovery");
+    assert.equal(engine._parked, false, "woke parked engine for modal dialog");
     stepEngine();
     assert.equal(engine.animActive.x, 60);
     assert.equal(engine.animActive.top, 28);
     assert.equal(engine.canvasWrapper.style.top, "0px", "modal dialog ignores topbar clip");
     assert.equal(engine.canvasWrapper.style.height, "700px");
+
+    env.doc.setCommandPalette(null);
+    raf.drain();
 
     follower.dispose();
   });
@@ -2714,7 +2710,7 @@ test("N2 portalObserver: resolves host context before coveredByPanel and acts on
 
     const bodyObserver = env.observers.find((o) => o.targets.some((t) => t.target === env.body));
 
-    // N2a: top-layer dialog field blocked by lingering palette while Settings keeps bp3-overlay-open on body.
+    // N2a: top-layer dialog field is exempt from blockedByPalette and coveredByPanel while Settings keeps bp3-overlay-open on body.
     env.body.classList.add("bp3-overlay-open");
     const palette = makeChainNode({ className: "rm-command-palette", parent: env.body });
     env.doc.setCommandPalette(palette);
@@ -2735,26 +2731,10 @@ test("N2 portalObserver: resolves host context before coveredByPanel and acts on
     env.fireDoc("focusin", { target: strataInput });
     nowMs += 16;
     raf.flush();
-    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none");
-    else assert.equal(measurer.latest(), null);
-
-    // Expire settle while still blocked by palette.
-    nowMs += 1200;
-    raf.flush();
-    assert.equal(raf.frames.length, 0);
-
-    // Inner popover toggles -> resetHostCaches() sets layerTop = null and schedules one non-settle rAF.
-    env.fireDoc("toggle", { target: innerPopover, bubbles: false });
-    // Before rAF, palette disappears while bp3-overlay-open remains on body (Settings underneath).
+    if (mode === "lite") assert.notEqual(ctrl.overlay.style.display, "none", `${mode}: top-layer dialog paints despite lingering palette`);
+    else assert.notEqual(measurer.latest(), null, `${mode}: canvas top-layer dialog paints despite lingering palette`);
     env.doc.setCommandPalette(null);
-    bodyObserver.cb([{ type: "attributes", target: env.body, attributeName: "class" }]);
-    nowMs += 16;
-    raf.flush();
-
-    if (mode === "lite") assert.notEqual(ctrl.overlay.style.display, "none", `${mode}: recovers top-layer dialog caret`);
-    else assert.notEqual(measurer.latest(), null, `${mode}: recovers canvas top-layer dialog caret`);
-    assert.equal(raf.frames.length, 1, `${mode}: portalObserver resolved layerTop and started settle on body class change`);
-    assert.equal(raf.drain(), 4, `${mode}: settles after 4 stable frames`);
+    raf.drain();
 
     // N2b: painted top-layer field over bp3-overlay-open after resetHostCaches() gets no sync measure in portalObserver.
     env.fireDoc("toggle", { target: innerPopover, bubbles: false });
@@ -3468,5 +3448,52 @@ test("D10: canvas mode draws a keystroke in the same frame as the measure with 1
     performance.now = origNow;
     globalThis.requestAnimationFrame = origRaf;
     globalThis.cancelAnimationFrame = origCaf;
+  }
+});
+
+test("D15: top-layer dialog field is exempt from blockedByPalette, and mid-composition input with isComposing enters composing mode", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    let measures = 0;
+    const measurer = makeMeasurer(env, { onMeasure: () => { measures += 1; } });
+    const settings = { ...DEFAULTS, hideNativeCaret: true, smoothEnabled: mode === "canvas" };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+    const shown = () => (mode === "lite" ? ctrl.overlay.style.display !== "none" : measurer.latest() !== null);
+
+    // 1. Top-layer modal <dialog> field stays painted even while .rm-command-palette is mounted.
+    const palette = makeChainNode({ className: "rm-command-palette", parent: env.body });
+    env.doc.setCommandPalette(palette);
+    const dialog = makeChainNode({
+      tagName: "DIALOG",
+      parent: env.body,
+      matches: (sel) => sel === "dialog:modal",
+    });
+    const dialogField = makeField({ tagName: "INPUT", parent: dialog, doc: env.doc });
+    env.doc.activeElement = dialogField;
+    env.fireDoc("focusin", { target: dialogField });
+    raf.flush();
+    assert.equal(shown(), true, `${mode}: top-layer modal dialog field is exempt from blockedByPalette`);
+
+    // 2. Follower started mid-composition: input with isComposing hides custom caret and shows compose caret without measuring.
+    env.doc.setCommandPalette(null);
+    const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    env.doc.activeElement = block;
+    measures = 0;
+    env.fireDoc("input", { target: block, isComposing: true });
+    raf.flush();
+    assert.equal(measures, 0, `${mode}: isComposing input does not measure`);
+    assert.equal(shown(), false, `${mode}: isComposing input hides custom caret`);
+    assert.notEqual(block.style.getPropertyValue("caret-color"), "transparent", `${mode}: compose caret shown instead of transparent`);
+    assert.ok(block.style.getPropertyValue("caret-color"), `${mode}: compose caret colour set`);
+
+    env.fireDoc("compositionend", { target: block });
+    raf.flush();
+    assert.equal(shown(), true, `${mode}: compositionend resumes custom caret`);
+
+    ctrl.dispose();
   }
 });
