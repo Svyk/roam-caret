@@ -4340,19 +4340,24 @@ test("R4-2: position-based two-place soft-wrap rule replaces key guessing and fi
 
     // Rule 1: click at end of line N when caret is ALREADY at k (drawn on line N+1) -> moves to end of line N!
     measurer.resetCalls();
+    env.fireDoc("pointerdown", { target: block, clientY: boxTop + 8, isTrusted: true });
+    env.fireDoc("mousedown", { target: block, clientY: boxTop + 8, isTrusted: true });
     env.fireDoc("pointerup", { target: block, clientY: boxTop + 8, isTrusted: true });
     env.fireDoc("mouseup", { target: block, clientY: boxTop + 8, isTrusted: true });
     raf.flush();
-    assert.equal(measurer.calls, 1, `${align}: pointerup+mouseup coalesces to 1 measure`);
+    assert.equal(measurer.calls, 1, `${align}: pointerdown+mousedown+pointerup+mouseup coalesces to 1 measure`);
     assert.equal(measurer.latest().y, boxTop, `${align}: click at end of line N moves caret from line N+1 to line N at same index`);
 
-    // Touch pointerup (no mouseup) while settle is active (pointermove armed settle): still moves to line N+1!
+    // Touch pointerdown + pointerup (no mouseup) while settle is active (pointermove armed settle): still moves to line N+1!
+    env.fireDoc("pointerdown", { target: block, clientY: boxTop + lineH + 8, isTrusted: true });
     env.fireDoc("pointermove", { target: block, buttons: 1 });
     env.fireDoc("pointerup", { target: block, clientY: boxTop + lineH + 8, isTrusted: true });
     raf.flush();
     assert.equal(measurer.latest().y, boxTop + lineH, `${align}: R3-F1 touch pointerup during settle moves to line N+1`);
 
     // R3-F1: unmoved click on Row 1, then scroll -> no stale pointer hint, stays on Row 1!
+    env.fireDoc("pointerdown", { target: block, clientY: boxTop + lineH + 8, isTrusted: true });
+    env.fireDoc("mousedown", { target: block, clientY: boxTop + lineH + 8, isTrusted: true });
     env.fireDoc("pointerup", { target: block, clientY: boxTop + lineH + 8, isTrusted: true });
     env.fireDoc("mouseup", { target: block, clientY: boxTop + lineH + 8, isTrusted: true });
     raf.flush();
@@ -5716,4 +5721,204 @@ test("R6-1: vertical moves use goal column across rows and keep key kind through
   assert.equal(measurer.latest().x, boxLeft + 112);
 
   lite.dispose();
+});
+
+test("R6-2: pointer hint belongs to the press field, clamps release y into the box, and survives touch taps without mouse events", () => {
+  // Two wrapped rows:
+  // Row 0 (top 0):  "alpha bravo "   (0..12, end localX 96)
+  // Row 1 (top 20): "charlie delta " (12..26, end localX 112)
+  const text = "alpha bravo charlie delta ";
+  const lineH = 20;
+  const makeTwoRowMeasurer = () => {
+    let latest = null;
+    const subs = new Set();
+    return {
+      measure(el, opts) {
+        const pos = el.selectionStart ?? 0;
+        const box = el.getBoundingClientRect();
+        const scrollTop = el.scrollTop || 0;
+        const boxBottom = box.bottom ?? box.top + box.height;
+        let rowIdx = pos < 12 ? 0 : 1;
+        let localX = pos < 12 ? pos * 8 : (pos - 12) * 8;
+        let wrapAffinity = null;
+        if (pos === 12) {
+          const aff = opts?.affinity;
+          let pickUp = false;
+          if (aff?.mode === "upstream") {
+            pickUp = true;
+          } else if (aff?.mode === "pointer" && Number.isFinite(aff.clientY)) {
+            const lo = box.top + 1;
+            const hi = boxBottom - 1;
+            const clampedY = lo > hi ? (box.top + boxBottom) / 2 : Math.min(hi, Math.max(lo, aff.clientY));
+            const upCenter = box.top - scrollTop + lineH / 2;
+            const downCenter = box.top + lineH - scrollTop + lineH / 2;
+            pickUp = Math.abs(clampedY - upCenter) < Math.abs(clampedY - downCenter);
+          }
+          if (pickUp) {
+            rowIdx = 0;
+            localX = 96;
+            wrapAffinity = "upstream";
+          } else {
+            rowIdx = 1;
+            localX = 0;
+            wrapAffinity = "downstream";
+          }
+        }
+        const markerTop = rowIdx * lineH;
+        const rect = {
+          x: box.left + localX,
+          y: box.top + markerTop - scrollTop,
+          width: 8,
+          height: lineH,
+          visible: true,
+          glyph: wrapAffinity === "upstream" ? "" : (text[pos] || ""),
+          color: "rgb(20, 20, 20)",
+          fontSize: "14px",
+          fontFamily: "Inter",
+          box,
+          el,
+          pos,
+          markerLeft: localX,
+          markerTop,
+          wrapAffinity,
+        };
+        latest = rect;
+        for (const fn of subs) fn(rect);
+        return rect;
+      },
+      latest() { return latest; },
+      clear() { latest = null; for (const fn of subs) fn(null); },
+      subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+      invalidate() {},
+    };
+  };
+
+  for (const inputKind of ["mouse", "pointer-only"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeTwoRowMeasurer();
+    const settings = { ...DEFAULTS, cursorStyle: "Box", hideNativeCaret: true };
+    const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+
+    const gutter = makeChainNode({ tagName: "DIV", className: "rm-multibar", parent: env.body });
+    const block = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: env.body,
+      doc: env.doc,
+      box: { left: 100, top: 100, width: 120, height: 60 },
+    });
+    block.value = text;
+    const block2 = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: env.body,
+      doc: env.doc,
+      box: { left: 100, top: 300, width: 120, height: 60 },
+    });
+    block2.value = text;
+
+    const fireDown = (target, clientX, clientY) => {
+      env.fireDoc("pointerdown", { target, clientX, clientY, buttons: 1, isTrusted: true });
+      if (inputKind === "mouse") {
+        env.fireDoc("mousedown", { target, clientX, clientY, buttons: 1, isTrusted: true });
+      }
+    };
+    const fireUp = (target, clientX, clientY) => {
+      env.fireDoc("pointerup", { target, clientX, clientY, buttons: 0, isTrusted: true });
+      if (inputKind === "mouse") {
+        env.fireDoc("mouseup", { target, clientX, clientY, buttons: 0, isTrusted: true });
+      }
+    };
+
+    // Focus block and put caret at Row 0 end (pos=12, upstream: x=196, y=100).
+    block.selectionStart = 0;
+    block.selectionEnd = 0;
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    for (let i = 0; i < 6; i += 1) raf.flush();
+    env.fireDoc("keydown", { key: "End", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false });
+    block.selectionStart = 12;
+    block.selectionEnd = 12;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    env.fireDoc("keyup", { key: "End", target: block, isTrusted: true });
+    assert.equal(measurer.latest().y, 100, `${inputKind}: caret starts at Row 0 end`);
+    assert.equal(measurer.latest().x, 196);
+
+    // Case 1: Press OUTSIDE field (gutter), drag inside, release INSIDE block at Row 1 (clientY=128):
+    //         must give NO hint and keep caret at Row 0 end (196, 100)!
+    fireDown(gutter, 80, 108);
+    raf.flush();
+    fireUp(block, 105, 128);
+    raf.flush();
+    assert.equal(measurer.latest().y, 100, `${inputKind}: press outside + release inside keeps Row 0 end`);
+    assert.equal(measurer.latest().x, 196);
+
+    // Case 2: Press INSIDE block at Row 0 end (clientY=108), hold across frame, drag across wrap,
+    //         release OUTSIDE on body at Row 1 y=128 (and also far below box at y=400, clamped into box):
+    //         moves caret to Row 1 start (100, 120)!
+    fireDown(block, 200, 108);
+    raf.flush();
+    assert.equal(measurer.latest().y, 100, `${inputKind}: press at Row 0 end holds Row 0 end`);
+    env.fireDoc("pointermove", { target: env.body, clientX: 98, clientY: 128, buttons: 1 });
+    fireUp(env.body, 98, 128);
+    raf.flush();
+    assert.equal(measurer.latest().y, 120, `${inputKind}: drag from Row 0 end and release outside at Row 1 moves to Row 1 start`);
+    assert.equal(measurer.latest().x, 100);
+
+    // Release far above box (y=20 -> clamped into box top) moves back to Row 0 end (196, 100):
+    fireDown(block, 102, 128);
+    raf.flush();
+    fireUp(env.body, 98, 20);
+    raf.flush();
+    assert.equal(measurer.latest().y, 100, `${inputKind}: release far above field clamps into box and picks Row 0 end`);
+
+    // Case 3a: Tap focusing DIFFERENT field block2 at Row 0 end (clientY=308) with frame during touch hold
+    //          and focusin/selectionchange arriving AFTER release!
+    fireDown(block2, 200, 308);
+    raf.flush();
+    fireUp(block2, 200, 308);
+    env.doc.activeElement = block2;
+    env.fireDoc("focusout", { target: block, relatedTarget: block2 });
+    env.fireDoc("focusin", { target: block2, relatedTarget: block });
+    block2.selectionStart = 12;
+    block2.selectionEnd = 12;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, 300, `${inputKind}: tap focusing another field uses press hint after focusin`);
+    assert.equal(measurer.latest().x, 196);
+
+    // Case 3b: Tap collapsing a range selection (0..26 -> 12) on focused block2 at Row 0 end (clientY=308):
+    block2.selectionStart = 0;
+    block2.selectionEnd = 26;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    fireDown(block2, 200, 308);
+    raf.flush();
+    fireUp(block2, 200, 308);
+    block2.selectionStart = 12;
+    block2.selectionEnd = 12;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, 300, `${inputKind}: tap collapsing a range selection keeps hint until measure`);
+    assert.equal(measurer.latest().x, 196);
+
+    // Hint cleared by idle scroll (no measure pending) and by blur of that field:
+    block2.selectionStart = 2;
+    block2.selectionEnd = 2;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    fireDown(block2, 200, 308);
+    fireUp(block2, 200, 308);
+    env.fireWin("scroll", { target: block2 }); // no measure was pending before scroll -> clears hint
+    raf.flush();
+    block2.selectionStart = 12;
+    block2.selectionEnd = 12;
+    env.fireDoc("selectionchange", {});
+    raf.flush();
+    assert.equal(measurer.latest().y, 320, `${inputKind}: scroll with no pending measure clears unused pointer hint`);
+
+    lite.dispose();
+  }
 });

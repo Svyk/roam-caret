@@ -2038,11 +2038,15 @@ function shouldPickUpstream({
     return Number.isFinite(affinity.matchTop) ? Math.abs(upTop - affinity.matchTop) <= lineHeightPx * 0.5 : true;
   }
   if (affinity.mode === "pointer" && Number.isFinite(affinity.clientY)) {
+    const boxBottom = geom.box.bottom ?? geom.box.top + geom.box.height;
+    const lo = geom.box.top + 1;
+    const hi = boxBottom - 1;
+    const clampedY = lo > hi ? (geom.box.top + boxBottom) / 2 : Math.min(hi, Math.max(lo, affinity.clientY));
     const scaleY = caretScale(geom.box.height, geom.offsetH, ancestor.sy, ancestor.known);
     const halfH = line.height * scaleY / 2;
     const upCenterY = geom.box.top + (metrics.borderTop + upTop + line.top - geom.scrollTop) * scaleY + halfH;
     const downCenterY = geom.box.top + (metrics.borderTop + downTop + line.top - geom.scrollTop) * scaleY + halfH;
-    return Math.abs(affinity.clientY - upCenterY) < Math.abs(affinity.clientY - downCenterY);
+    return Math.abs(clampedY - upCenterY) < Math.abs(clampedY - downCenterY);
   }
   if ((affinity.mode === "up" || affinity.mode === "down") && Number.isFinite(affinity.goalX) && Number.isFinite(upLeft) && Number.isFinite(downLeft)) {
     return Math.abs(affinity.goalX - upLeft) < Math.abs(affinity.goalX - downLeft);
@@ -3724,12 +3728,11 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const nav = windowRef?.navigator || globalThis.navigator;
   const isMac = /Mac|iPhone|iPad|iPod/i.test(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
   const goalColumn = { el: null, len: -1, x: NaN, pos: -1, inRun: false };
-  const pointerHint = { active: false, clientY: 0 };
+  const pointerHint = { active: false, el: null, clientY: 0, pressed: false };
   const savedUpstream = { el: null, pos: -1, len: -1 };
   const affinitySpec = { mode: "", clientY: NaN, goalX: NaN };
   const affinityMeasureOpts = { verified: true, affinity: null };
   let lastKeyKind = "";
-  let pointerPressedEl = null;
   const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
   let paletteOpen = readPaletteOpen();
   let paletteTrustQuery = true;
@@ -3759,6 +3762,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   const clearPointerHint = () => {
     pointerHint.active = false;
+    pointerHint.el = null;
+    pointerHint.pressed = false;
   };
   const clearLastKeyKind = () => {
     lastKeyKind = "";
@@ -3772,7 +3777,6 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   const clearWrapAffinity = () => {
     clearGoalColumn();
-    pointerPressedEl = null;
     clearPointerHint();
     clearSavedUpstream();
     clearLastKeyKind();
@@ -4104,9 +4108,16 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     const curPos = target.selectionStart ?? -1;
     const keyKind = lastKeyKind;
     lastKeyKind = "";
-    const hasPointer = pointerHint.active && !keyKind;
+    const hasPointer = pointerHint.active && pointerHint.el === target && !keyKind;
     const pointerY = pointerHint.clientY;
-    clearPointerHint();
+    if (keyKind) {
+      clearPointerHint();
+    } else if (hasPointer) {
+      if (pointerHint.pressed) pointerHint.active = false;
+      else clearPointerHint();
+    } else if (!pointerHint.pressed && pointerHint.el === target) {
+      clearPointerHint();
+    }
     let measureOpts = VERIFIED_MEASURE_OPTS;
     if (hasPointer) {
       affinitySpec.mode = "pointer";
@@ -4260,7 +4271,6 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     if (wasDirty) measureAndApply(documentRef.activeElement, ping);
     else settleCheck();
-    clearPointerHint();
     continueSettle();
   };
   function requestFrame() {
@@ -4314,13 +4324,15 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       painter.demoteTopLayer?.();
     }
     resetHostCaches();
-    const keepPressHint = pointerHint.active && pointerPressedEl === target;
+    const keepPressHint = pointerHint.active && pointerHint.el === target;
     const pressY = pointerHint.clientY;
+    const pressDown = pointerHint.pressed;
     clearWrapAffinity();
     if (keepPressHint) {
       pointerHint.active = true;
+      pointerHint.el = target;
       pointerHint.clientY = pressY;
-      pointerPressedEl = target;
+      pointerHint.pressed = pressDown;
     }
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
@@ -4353,11 +4365,21 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       painter.demoteTopLayer?.();
     }
     if (next && next.isConnected !== false && isCaretHost(next)) return;
+    const keepPendingTap = pointerHint.active && pointerHint.el && pointerHint.el !== target;
+    const tapEl = pointerHint.el;
+    const tapY = pointerHint.clientY;
+    const tapPressed = pointerHint.pressed;
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
     blockedTarget = null;
     outcomes.recordNonHost(next && next.isConnected !== false ? next : null, documentRef);
     release();
+    if (keepPendingTap) {
+      pointerHint.active = true;
+      pointerHint.el = tapEl;
+      pointerHint.clientY = tapY;
+      pointerHint.pressed = tapPressed;
+    }
   };
   const onHostResize = (entries) => {
     if (disposed || !followed) return;
@@ -4556,14 +4578,19 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     } else if (type === "keyup") {
       clearPointerHint();
     } else if (type === "mouseup") {
-      pointerPressedEl = null;
-      if (typeof event.clientY === "number" && target && target.isConnected !== false && target !== skippedNonHost && isTextTarget(target) && (!event.target || event.target === target || target.contains?.(event.target))) {
+      const pressedEl = pointerHint.el;
+      if (pressedEl && pressedEl === target && (pointerHint.pressed || pointerHint.active) && typeof event.clientY === "number" && target && target.isConnected !== false && target !== skippedNonHost && isTextTarget(target)) {
         clearLastKeyKind();
         pointerHint.active = true;
         pointerHint.clientY = event.clientY;
+        pointerHint.pressed = false;
         if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
           forceRemeasure = true;
         }
+      } else if (pointerHint.pressed && pressedEl && pressedEl !== target && typeof event.clientY === "number") {
+        pointerHint.active = true;
+        pointerHint.clientY = event.clientY;
+        pointerHint.pressed = false;
       }
     }
     if (frame && dirty) {
@@ -4571,7 +4598,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     if (!forceRemeasure && target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
-      clearPointerHint();
+      if (type === "keyup" || type === "mouseup" && pointerHint.el === target && !pointerHint.pressed) {
+        clearPointerHint();
+      }
       if (type === "keyup") {
         if (lastKeyKind && lastKeyKind !== "up" && lastKeyKind !== "down" && goalColumn.inRun) {
           const latest = measurer.latest?.();
@@ -4630,13 +4659,13 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
         goalColumn.inRun = false;
       }
       pointerHint.active = true;
+      pointerHint.el = hit;
       pointerHint.clientY = event.clientY;
-      pointerPressedEl = hit;
+      pointerHint.pressed = true;
       if (hit === target && !(frame && dirty) && target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
         schedule(true);
       }
     } else {
-      pointerPressedEl = null;
       clearPointerHint();
     }
   };
@@ -4644,19 +4673,19 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (followed && event?.buttons) settle();
   };
   const onPointerUp = (event) => {
-    pointerPressedEl = null;
-    if (typeof event?.clientY === "number") {
+    const pressedEl = pointerHint.el;
+    const wasPressed = pointerHint.pressed;
+    if (pressedEl && wasPressed && typeof event?.clientY === "number") {
+      clearLastKeyKind();
+      pointerHint.active = true;
+      pointerHint.clientY = event.clientY;
+      pointerHint.pressed = false;
       const target = documentRef.activeElement;
-      if (target && target.isConnected !== false && target !== skippedNonHost && isTextTarget(target) && (!event.target || event.target === target || target.contains?.(event.target))) {
-        clearLastKeyKind();
-        pointerHint.active = true;
-        pointerHint.clientY = event.clientY;
-        if (!(frame && dirty) && target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
-          schedule(true);
-        } else if (!frame && !followed) {
-          clearPointerHint();
-        }
+      if (pressedEl === target && target.isConnected !== false && target !== skippedNonHost && isTextTarget(target) && !(frame && dirty) && target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
+        schedule(true);
       }
+    } else if (wasPressed) {
+      clearPointerHint();
     }
     if (followed) settle();
   };

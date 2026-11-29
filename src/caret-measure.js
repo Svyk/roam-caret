@@ -631,11 +631,17 @@ function shouldPickUpstream({
       : true;
   }
   if (affinity.mode === "pointer" && Number.isFinite(affinity.clientY)) {
+    const boxBottom = geom.box.bottom ?? geom.box.top + geom.box.height;
+    const lo = geom.box.top + 1;
+    const hi = boxBottom - 1;
+    const clampedY = lo > hi
+      ? (geom.box.top + boxBottom) / 2
+      : Math.min(hi, Math.max(lo, affinity.clientY));
     const scaleY = caretScale(geom.box.height, geom.offsetH, ancestor.sy, ancestor.known);
     const halfH = (line.height * scaleY) / 2;
     const upCenterY = geom.box.top + (metrics.borderTop + upTop + line.top - geom.scrollTop) * scaleY + halfH;
     const downCenterY = geom.box.top + (metrics.borderTop + downTop + line.top - geom.scrollTop) * scaleY + halfH;
-    return Math.abs(affinity.clientY - upCenterY) < Math.abs(affinity.clientY - downCenterY);
+    return Math.abs(clampedY - upCenterY) < Math.abs(clampedY - downCenterY);
   }
   if (
     (affinity.mode === "up" || affinity.mode === "down")

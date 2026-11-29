@@ -1334,12 +1334,11 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   const isMac = /Mac|iPhone|iPad|iPod/i.test(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
   // Soft-wrap affinity tracking: reused mutable records, zero per-key allocation.
   const goalColumn = { el: null, len: -1, x: NaN, pos: -1, inRun: false };
-  const pointerHint = { active: false, clientY: 0 };
+  const pointerHint = { active: false, el: null, clientY: 0, pressed: false };
   const savedUpstream = { el: null, pos: -1, len: -1 };
   const affinitySpec = { mode: "", clientY: NaN, goalX: NaN };
   const affinityMeasureOpts = { verified: true, affinity: null };
   let lastKeyKind = "";
-  let pointerPressedEl = null;
   // One document query per focus change, never per key. Re-read only while
   // blocked by the palette so an unobserved unmount still recovers.
   const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
@@ -1375,6 +1374,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const clearPointerHint = () => {
     pointerHint.active = false;
+    pointerHint.el = null;
+    pointerHint.pressed = false;
   };
 
   const clearLastKeyKind = () => {
@@ -1391,7 +1392,6 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const clearWrapAffinity = () => {
     clearGoalColumn();
-    pointerPressedEl = null;
     clearPointerHint();
     clearSavedUpstream();
     clearLastKeyKind();
@@ -1789,9 +1789,16 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     const curPos = target.selectionStart ?? -1;
     const keyKind = lastKeyKind;
     lastKeyKind = "";
-    const hasPointer = pointerHint.active && !keyKind;
+    const hasPointer = pointerHint.active && pointerHint.el === target && !keyKind;
     const pointerY = pointerHint.clientY;
-    clearPointerHint();
+    if (keyKind) {
+      clearPointerHint();
+    } else if (hasPointer) {
+      if (pointerHint.pressed) pointerHint.active = false;
+      else clearPointerHint();
+    } else if (!pointerHint.pressed && pointerHint.el === target) {
+      clearPointerHint();
+    }
     let measureOpts = VERIFIED_MEASURE_OPTS;
     if (hasPointer) {
       affinitySpec.mode = "pointer";
@@ -1970,7 +1977,6 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
     if (wasDirty) measureAndApply(documentRef.activeElement, ping);
     else settleCheck();
-    clearPointerHint();
     continueSettle();
   };
 
@@ -2030,13 +2036,15 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       painter.demoteTopLayer?.();
     }
     resetHostCaches();
-    const keepPressHint = pointerHint.active && pointerPressedEl === target;
+    const keepPressHint = pointerHint.active && pointerHint.el === target;
     const pressY = pointerHint.clientY;
+    const pressDown = pointerHint.pressed;
     clearWrapAffinity();
     if (keepPressHint) {
       pointerHint.active = true;
+      pointerHint.el = target;
       pointerHint.clientY = pressY;
-      pointerPressedEl = target;
+      pointerHint.pressed = pressDown;
     }
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
@@ -2074,11 +2082,21 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       painter.demoteTopLayer?.();
     }
     if (next && next.isConnected !== false && isCaretHost(next)) return;
+    const keepPendingTap = pointerHint.active && pointerHint.el && pointerHint.el !== target;
+    const tapEl = pointerHint.el;
+    const tapY = pointerHint.clientY;
+    const tapPressed = pointerHint.pressed;
     paletteOpen = readPaletteOpen();
     paletteTrustQuery = true;
     blockedTarget = null;
     outcomes.recordNonHost(next && next.isConnected !== false ? next : null, documentRef);
     release();
+    if (keepPendingTap) {
+      pointerHint.active = true;
+      pointerHint.el = tapEl;
+      pointerHint.clientY = tapY;
+      pointerHint.pressed = tapPressed;
+    }
   };
 
   // ResizeObserver callbacks run after the frame's layout, so the reads here
@@ -2324,21 +2342,28 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     } else if (type === "keyup") {
       clearPointerHint();
     } else if (type === "mouseup") {
-      pointerPressedEl = null;
+      const pressedEl = pointerHint.el;
       if (
-        typeof event.clientY === "number"
+        pressedEl
+        && pressedEl === target
+        && (pointerHint.pressed || pointerHint.active)
+        && typeof event.clientY === "number"
         && target
         && target.isConnected !== false
         && target !== skippedNonHost
         && isTextTarget(target)
-        && (!event.target || event.target === target || target.contains?.(event.target))
       ) {
         clearLastKeyKind();
         pointerHint.active = true;
         pointerHint.clientY = event.clientY;
+        pointerHint.pressed = false;
         if (target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
           forceRemeasure = true;
         }
+      } else if (pointerHint.pressed && pressedEl && pressedEl !== target && typeof event.clientY === "number") {
+        pointerHint.active = true;
+        pointerHint.clientY = event.clientY;
+        pointerHint.pressed = false;
       }
     }
 
@@ -2347,7 +2372,9 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       return;
     }
     if (!forceRemeasure && target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
-      clearPointerHint();
+      if (type === "keyup" || (type === "mouseup" && pointerHint.el === target && !pointerHint.pressed)) {
+        clearPointerHint();
+      }
       if (type === "keyup") {
         if (lastKeyKind && lastKeyKind !== "up" && lastKeyKind !== "down" && goalColumn.inRun) {
           const latest = measurer.latest?.();
@@ -2427,8 +2454,9 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         goalColumn.inRun = false;
       }
       pointerHint.active = true;
+      pointerHint.el = hit;
       pointerHint.clientY = event.clientY;
-      pointerPressedEl = hit;
+      pointerHint.pressed = true;
       if (
         hit === target
         && !(frame && dirty)
@@ -2440,7 +2468,6 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         schedule(true);
       }
     } else {
-      pointerPressedEl = null;
       clearPointerHint();
     }
   };
@@ -2451,25 +2478,29 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   };
 
   const onPointerUp = (event) => {
-    pointerPressedEl = null;
-    if (typeof event?.clientY === "number") {
+    const pressedEl = pointerHint.el;
+    const wasPressed = pointerHint.pressed;
+    if (pressedEl && wasPressed && typeof event?.clientY === "number") {
+      clearLastKeyKind();
+      pointerHint.active = true;
+      pointerHint.clientY = event.clientY;
+      pointerHint.pressed = false;
       const target = documentRef.activeElement;
       if (
-        target
+        pressedEl === target
         && target.isConnected !== false
         && target !== skippedNonHost
         && isTextTarget(target)
-        && (!event.target || event.target === target || target.contains?.(event.target))
+        && !(frame && dirty)
+        && target === lastEl
+        && sameTargetSig(target)
+        && !blockedTarget
+        && canBeTwoPlace(target)
       ) {
-        clearLastKeyKind();
-        pointerHint.active = true;
-        pointerHint.clientY = event.clientY;
-        if (!(frame && dirty) && target === lastEl && sameTargetSig(target) && !blockedTarget && canBeTwoPlace(target)) {
-          schedule(true);
-        } else if (!frame && !followed) {
-          clearPointerHint();
-        }
+        schedule(true);
       }
+    } else if (wasPressed) {
+      clearPointerHint();
     }
     if (followed) settle();
   };
