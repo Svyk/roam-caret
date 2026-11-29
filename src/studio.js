@@ -18,7 +18,7 @@ const RERENDER_KEYS = new Set([
   "smoothEnabled", "smoothAdaptive", "smear", "smearTaper", "popLetters",
   "flameTrail", "thunderstrike", "stardustEnabled", "stardustAlwaysOn",
   "stardustOrbit", "speedDemon", "speedDemonSparks", "energyEffect", "crtEffect",
-  "selectionColorEnabled", "rowTypeTint", "idleFadeEnabled", "ghostEnabled",
+  "selectionColorEnabled", "idleFadeEnabled", "ghostEnabled",
   "comboEnabled", "shakeEnabled", "soundEnabled", "torchEffect", "overlayBlinkSync",
   "boxHollow",
 ]);
@@ -352,11 +352,6 @@ export function renderStudio(root, ctl) {
     ...(s.selectionColorEnabled ? [sub([
       hex("selectionColorDark", "Dark theme"),
       hex("selectionColorLight", "Light theme"),
-    ])] : []),
-    check("rowTypeTint", "Tint by row type", "Headings, tasks, code and quotes each shift the cursor's hue."),
-    ...(s.rowTypeTint ? [sub([
-      range("rowTypeTintAmount", "Shift", { min: 0, max: 180, step: 5, format: (v) => v + "°" }),
-      note("Plain text keeps your colour; every other row type moves away from it."),
     ])] : []),
   ];
 

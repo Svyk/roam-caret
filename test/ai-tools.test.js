@@ -247,7 +247,10 @@ test("every look key has a description and a schema property", () => {
     assert.ok(LOOK_DESCRIPTIONS[key].length > 0, key);
     assert.equal(props[key].description, LOOK_DESCRIPTIONS[key]);
   }
-  assert.deepEqual(LOOK_KEYS.filter((key) => !TOOL_LOOK_KEYS.includes(key)), ["overlayFlicker", "idleDrift"]);
+  assert.deepEqual(
+    LOOK_KEYS.filter((key) => !TOOL_LOOK_KEYS.includes(key)),
+    ["overlayFlicker", "idleDrift", "rowTypeTint", "rowTypeTintAmount"],
+  );
   assert.notEqual(lookSchemaProperties(), props);
 });
 
@@ -259,7 +262,7 @@ test("the tools list only settings the caret code reads", () => {
   for (const key of TOOL_LOOK_KEYS) {
     assert.ok(new RegExp("\\b" + key + "\\b").test(text), key);
   }
-  for (const key of ["overlayFlicker", "idleDrift"]) {
+  for (const key of ["overlayFlicker", "idleDrift", "rowTypeTint", "rowTypeTintAmount"]) {
     assert.equal(new RegExp("\\b" + key + "\\b").test(text), false, `${key} is read now; expose it in ai-tools.js`);
   }
 });

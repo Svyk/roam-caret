@@ -222,7 +222,6 @@ var CANVAS_EFFECT_KEYS = Object.freeze([
   "lineSerifs",
   "blinkBreathing",
   "idleFadeEnabled",
-  "rowTypeTint",
   "soundEnabled"
 ]);
 function needsCanvas(settings) {
@@ -599,7 +598,6 @@ function randomizeLook(rand = Math.random) {
     comboEnabled: chance("comboEnabled", 0.15),
     shakeEnabled: chance("shakeEnabled", 0.12),
     idleFadeEnabled: chance("idleFadeEnabled", 0.2),
-    rowTypeTint: chance("rowTypeTint", 0.15),
     selectionColorEnabled: chance("selectionColorEnabled", 0.15),
     // Never rolled on: it makes noise, and a surprise is not consent.
     soundEnabled: false

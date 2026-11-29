@@ -27,7 +27,7 @@ In Roam: **Settings → Roam Depot → Browse**, search for **Roam Caret**, and 
 | Open Studio | Every option with a live preview. |
 | Preview | A field to try the current look. |
 
-The **Studio** adds the canvas effects: smooth movement, smear, trail, flame trail, pop letters, backspace disintegrate, thunderstrike on Enter, stardust, speed sparks, energy, CRT, torch overlay, idle fade, selection colour, row tint, ghost caret, combo, screen shake and typing sounds, plus gradient colours and blink timing. Canvas mode loads only when one of these is on.
+The **Studio** adds selection colour, blink timing, and the canvas effects: smooth movement, smear, trail, flame trail, pop letters, backspace disintegrate, thunderstrike on Enter, stardust, speed sparks, energy, CRT, torch overlay, idle fade, ghost caret, combo, screen shake, typing sounds and gradient colours. Canvas mode loads only when one of those canvas effects is on.
 
 ## Example share code
 

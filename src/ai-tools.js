@@ -16,7 +16,7 @@ export const EXTENSION_TOOLS_KEY = "roam-caret";
 const MAX_STYLE_NAME = 48;
 
 // In DEFAULTS, but no caret code reads them. A test fails if that stops being true.
-const INERT_KEYS = new Set(["overlayFlicker", "idleDrift"]);
+const INERT_KEYS = new Set(["overlayFlicker", "idleDrift", "rowTypeTint", "rowTypeTintAmount"]);
 export const TOOL_LOOK_KEYS = Object.freeze(LOOK_KEYS.filter((key) => !INERT_KEYS.has(key)));
 
 const GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
@@ -102,8 +102,6 @@ export const LOOK_DESCRIPTIONS = Object.freeze({
   selectionColorEnabled: "Selected text takes this colour instead of the caret colour.",
   selectionColorDark: "Selected text highlight colour for dark Roam. Hex.",
   selectionColorLight: "Selected text highlight colour for light Roam. Hex.",
-  rowTypeTint: "Headings, tasks, code and quotes each shift the caret's hue.",
-  rowTypeTintAmount: "Row tint hue shift in degrees.",
   ghostEnabled: "Ghost: a second, fainter caret trailing behind the real one.",
   ghostOpacity: "Ghost caret opacity.",
   ghostLag: "Ghost caret catch-up.",

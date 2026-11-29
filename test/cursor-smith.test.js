@@ -226,11 +226,16 @@ test("needsCanvas is false for Fast defaults and true for each canvas effect", (
 });
 
 test("canvas-only Studio controls load the engine; lite-only looks do not", () => {
-  for (const key of ["gradientEnabled", "lineSerifs", "idleFadeEnabled", "soundEnabled", "blinkBreathing", "rowTypeTint"]) {
+  for (const key of ["gradientEnabled", "lineSerifs", "idleFadeEnabled", "soundEnabled", "blinkBreathing"]) {
     assert.ok(CANVAS_EFFECT_KEYS.includes(key), key);
   }
   assert.equal(CANVAS_EFFECT_KEYS.includes("selectionColorEnabled"), false);
   assert.equal(needsCanvas({ ...DEFAULTS, selectionColorEnabled: true }), false, "selection colour draws nothing on canvas");
+  assert.equal(CANVAS_EFFECT_KEYS.includes("rowTypeTint"), false);
+  assert.equal(needsCanvas({ ...DEFAULTS, rowTypeTint: true, rowTypeTintAmount: 90 }), false, "rowTypeTint is inert and does not switch engines");
+  const saved = normalizePresetSnapshot({ rowTypeTint: true, rowTypeTintAmount: 90 });
+  assert.equal(saved.rowTypeTint, true, "saved style carrying rowTypeTint still loads");
+  assert.equal(saved.rowTypeTintAmount, 90);
   assert.equal(needsCanvas({ ...DEFAULTS, cursorStyle: "Line", lineSerifs: true }), true);
   assert.equal(needsCanvas({ ...DEFAULTS, cursorStyle: "Box", lineSerifs: true }), false, "serifs only draw on Line");
   assert.equal(needsCanvas({ ...DEFAULTS, blinkingEnabled: false, blinkBreathing: true }), false);

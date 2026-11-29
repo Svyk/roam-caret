@@ -227,7 +227,6 @@ function randomizeLook(rand = Math.random) {
     comboEnabled: chance("comboEnabled", 0.15),
     shakeEnabled: chance("shakeEnabled", 0.12),
     idleFadeEnabled: chance("idleFadeEnabled", 0.2),
-    rowTypeTint: chance("rowTypeTint", 0.15),
     selectionColorEnabled: chance("selectionColorEnabled", 0.15),
     // Never rolled on: it makes noise, and a surprise is not consent.
     soundEnabled: false
@@ -431,7 +430,6 @@ var init_cursor_smith = __esm({
       "lineSerifs",
       "blinkBreathing",
       "idleFadeEnabled",
-      "rowTypeTint",
       "soundEnabled"
     ]);
     __name(needsCanvas, "needsCanvas");
@@ -1011,11 +1009,6 @@ function renderStudio(root, ctl) {
     ...s.selectionColorEnabled ? [sub([
       hex("selectionColorDark", "Dark theme"),
       hex("selectionColorLight", "Light theme")
-    ])] : [],
-    check("rowTypeTint", "Tint by row type", "Headings, tasks, code and quotes each shift the cursor's hue."),
-    ...s.rowTypeTint ? [sub([
-      range("rowTypeTintAmount", "Shift", { min: 0, max: 180, step: 5, format: (v) => v + "°" }),
-      note("Plain text keeps your colour; every other row type moves away from it.")
     ])] : []
   ];
   const idleBody = [
@@ -1134,7 +1127,6 @@ var init_studio = __esm({
       "energyEffect",
       "crtEffect",
       "selectionColorEnabled",
-      "rowTypeTint",
       "idleFadeEnabled",
       "ghostEnabled",
       "comboEnabled",
@@ -5393,7 +5385,7 @@ function nextSchedule(gear = "hot") {
       return { type: "raf" };
   }
 }
-var __defProp3, __name2, ABOVE_TOPBAR_SELECTOR, THUNDER_LIFE_MS, THUNDER_MAX_ANGLE, THUNDER_MIN_REACH, THUNDER_PASSES, THUNDER_MAX_LIVE, THUNDER_PALETTE, THUNDER_BANDS, DIRTY_RECT_CLEAR, BEAM_RADIUS, TORCH_PULSE_FRAME_MS, SMEAR_LEAD_BOOST_CAP, TAPER_FULL_LAG, ENERGY_FRAME_MS, ROW_TYPE_STEP, COMBO_IDLE_MS, _a, CursorEngine;
+var __defProp3, __name2, ABOVE_TOPBAR_SELECTOR, THUNDER_LIFE_MS, THUNDER_MAX_ANGLE, THUNDER_MIN_REACH, THUNDER_PASSES, THUNDER_MAX_LIVE, THUNDER_PALETTE, THUNDER_BANDS, DIRTY_RECT_CLEAR, BEAM_RADIUS, TORCH_PULSE_FRAME_MS, SMEAR_LEAD_BOOST_CAP, TAPER_FULL_LAG, ENERGY_FRAME_MS, COMBO_IDLE_MS, _a, CursorEngine;
 var init_cursor_engine = __esm({
   "src/cursor-engine.js"() {
     init_cursor_smith();
@@ -5498,7 +5490,6 @@ var init_cursor_engine = __esm({
     TAPER_FULL_LAG = 14;
     ENERGY_FRAME_MS = 33;
     __name2(nextSchedule, "nextSchedule");
-    ROW_TYPE_STEP = { text: 0, heading: 1, task: -1, code: 2, quote: -2, list: 0.5 };
     COMBO_IDLE_MS = 1200;
     CursorEngine = (_a = class {
       /**
@@ -5566,7 +5557,6 @@ var init_cursor_engine = __esm({
         this._clipChain = [];
         this._chromeCache = null;
         this._modalOpen = false;
-        this._rowType = "text";
         this._ghost = null;
         this.combo = 0;
         this._comboLastT = 0;
@@ -5623,11 +5613,7 @@ var init_cursor_engine = __esm({
        */
       getBaseColor() {
         const dark = this.isDarkTheme();
-        const base = this.settings.gradientEnabled ? gradientStops(this)[0] : dark ? this.settings.colorDark : this.settings.colorLight;
-        if (!this.settings.rowTypeTint) return base;
-        const amount = this.settings.rowTypeTintAmount || 0;
-        const step = ROW_TYPE_STEP[this._rowType || "text"] || 0;
-        return step ? shiftHue(base, amount * step) : base;
+        return this.settings.gradientEnabled ? gradientStops(this)[0] : dark ? this.settings.colorDark : this.settings.colorLight;
       }
       getActiveColor() {
         const base = this.getBaseColor();
@@ -6313,7 +6299,6 @@ var init_cursor_engine = __esm({
           if (prev !== this._lastWrapperRect) this._dirtyFull = true;
         }
         this.updateActivePoint();
-        this._rowType = this.lastActive && this.lastActive.rowType || "text";
         this.updateSmoothCursor();
         this.updateGhost();
         this.updateCombo();
@@ -6376,9 +6361,6 @@ var init_cursor_engine = __esm({
             // Each of these changes painted pixels on a SETTLED cursor, so
             // omitting one makes editing it appear to do nothing until the
             // next keystroke wakes the loop.
-            eff.rowTypeTint,
-            eff.rowTypeTintAmount,
-            this._rowType,
             eff.idleFadeEnabled,
             Math.round(this.idleAlpha() * 20),
             eff.comboEnabled,
@@ -6588,7 +6570,7 @@ init_studio();
 init_cursor_smith();
 var EXTENSION_TOOLS_KEY = "roam-caret";
 var MAX_STYLE_NAME = 48;
-var INERT_KEYS = /* @__PURE__ */ new Set(["overlayFlicker", "idleDrift"]);
+var INERT_KEYS = /* @__PURE__ */ new Set(["overlayFlicker", "idleDrift", "rowTypeTint", "rowTypeTintAmount"]);
 var TOOL_LOOK_KEYS = Object.freeze(LOOK_KEYS.filter((key) => !INERT_KEYS.has(key)));
 var GUIDE = "Roam Caret draws the text cursor. Call caret_get_look first, then caret_set_look with only the keys to change; the change shows at once and is saved. Colours are hex. Set colorDark and colorLight together unless the user names one theme. A Line with glow and every effect off is the browser's own caret and the fastest. Any effect (smear, trails, stardust, torch, gradient, sound) switches to the canvas engine, which costs more while typing, so add effects only when asked. A sub-option does nothing until its parent is on (thunderstrike needs flameTrail). Use style to start from a named look, from_default to start from the defaults, and save_as to keep the result under a name.";
 var LOOK_DESCRIPTIONS = Object.freeze({
@@ -6672,8 +6654,6 @@ var LOOK_DESCRIPTIONS = Object.freeze({
   selectionColorEnabled: "Selected text takes this colour instead of the caret colour.",
   selectionColorDark: "Selected text highlight colour for dark Roam. Hex.",
   selectionColorLight: "Selected text highlight colour for light Roam. Hex.",
-  rowTypeTint: "Headings, tasks, code and quotes each shift the caret's hue.",
-  rowTypeTintAmount: "Row tint hue shift in degrees.",
   ghostEnabled: "Ghost: a second, fainter caret trailing behind the real one.",
   ghostOpacity: "Ghost caret opacity.",
   ghostLag: "Ghost caret catch-up.",

@@ -1729,7 +1729,6 @@ function nextSchedule(gear = "hot") {
   }
 }
 __name(nextSchedule, "nextSchedule");
-var ROW_TYPE_STEP = { text: 0, heading: 1, task: -1, code: 2, quote: -2, list: 0.5 };
 var COMBO_IDLE_MS = 1200;
 var CursorEngine = class {
   static {
@@ -1800,7 +1799,6 @@ var CursorEngine = class {
     this._clipChain = [];
     this._chromeCache = null;
     this._modalOpen = false;
-    this._rowType = "text";
     this._ghost = null;
     this.combo = 0;
     this._comboLastT = 0;
@@ -1857,11 +1855,7 @@ var CursorEngine = class {
    */
   getBaseColor() {
     const dark = this.isDarkTheme();
-    const base = this.settings.gradientEnabled ? gradientStops(this)[0] : dark ? this.settings.colorDark : this.settings.colorLight;
-    if (!this.settings.rowTypeTint) return base;
-    const amount = this.settings.rowTypeTintAmount || 0;
-    const step = ROW_TYPE_STEP[this._rowType || "text"] || 0;
-    return step ? shiftHue(base, amount * step) : base;
+    return this.settings.gradientEnabled ? gradientStops(this)[0] : dark ? this.settings.colorDark : this.settings.colorLight;
   }
   getActiveColor() {
     const base = this.getBaseColor();
@@ -2552,7 +2546,6 @@ var CursorEngine = class {
       if (prev !== this._lastWrapperRect) this._dirtyFull = true;
     }
     this.updateActivePoint();
-    this._rowType = this.lastActive && this.lastActive.rowType || "text";
     this.updateSmoothCursor();
     this.updateGhost();
     this.updateCombo();
@@ -2615,9 +2608,6 @@ var CursorEngine = class {
         // Each of these changes painted pixels on a SETTLED cursor, so
         // omitting one makes editing it appear to do nothing until the
         // next keystroke wakes the loop.
-        eff.rowTypeTint,
-        eff.rowTypeTintAmount,
-        this._rowType,
         eff.idleFadeEnabled,
         Math.round(this.idleAlpha() * 20),
         eff.comboEnabled,
