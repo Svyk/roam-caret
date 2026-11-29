@@ -147,7 +147,8 @@ export function isTextTarget(element) {
   if (!element || !element.tagName) return false;
   if (element.tagName === "TEXTAREA") return true;
   if (element.tagName !== "INPUT") return false;
-  const type = (element.getAttribute?.("type") || "text").toLowerCase();
+  const raw = element.getAttribute?.("type") ?? element.type ?? "text";
+  const type = (String(raw || "") || "text").toLowerCase();
   return ["text", "search", "url", "tel"].includes(type);
 }
 
@@ -571,7 +572,9 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     },
     // No caret field has focus: the canvas engine stops drawing the last one.
     clear() {
+      if (latestRect === null) return;
       latestRect = null;
+      notify(null);
     },
     subscribe(fn) {
       subscribers.add(fn);

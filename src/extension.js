@@ -12,11 +12,9 @@ import {
 import { createCaretMeasurer } from "./caret-measure.js";
 import {
   STUDIO_OPEN_CLASS,
-  coveredByPanel,
-  CAMERA_EVENT,
+  installCanvasCaret,
   installLiteCaret,
   installNativeCaret,
-  isCaretHost,
   isPlainLine,
 } from "./caret-lite.js";
 import {
@@ -149,13 +147,11 @@ class CursorSmithRuntime {
     this._settings = normalizeSettings(loadOptions(extensionAPI) ?? {});
     this._engine = null;
     this._lite = null;
+    this._canvasFollower = null;
     this._native = null;
     this._measurer = null;
     this._diag = null;
     this._mode = null;
-    this._pumpInstalled = false;
-    this._pumpListeners = [];
-    this._pump = null;
     this._measureCount = 0;
     this._overlay = null;
     this._panelEl = null;
@@ -278,77 +274,36 @@ class CursorSmithRuntime {
     this._measurer = null;
   }
 
-  _bindPumpListener(target, type, fn, capture) {
-    target.addEventListener(type, fn, capture);
-    this._pumpListeners.push({ target, type, fn, capture: !!capture });
-  }
-
-  ensurePump() {
-    if (this._pumpInstalled || typeof document === "undefined") return;
-    const now = globalThis.performance?.now?.bind(globalThis.performance);
-    const pump = (event) => {
-      try {
-        const el = document.activeElement;
-        if (!this._measurer) return;
-        // Nothing to draw: the canvas stops showing the last caret instead of
-        // leaving it on a panel or on a field that lost focus.
-        if (!el || !isCaretHost(el) || coveredByPanel(el, document)) {
-          this._measurer.clear();
-          return;
-        }
-        if (event?.type === CAMERA_EVENT) this._measurer.invalidate?.();
-        const start = now ? now() : null;
-        this._measurer.measure(el);
-        if (start != null) this.recordTiming(now() - start);
-      } catch {
-      }
-    };
-    const win = document.defaultView || globalThis;
-    // Typing bursts (input, selectionchange, keyup) share one frame.
-    const schedule = () => {
-      if (this._pumpFrame != null) return;
-      if (typeof win.requestAnimationFrame !== "function") {
-        pump();
-        return;
-      }
-      this._pumpFrame = win.requestAnimationFrame(() => {
-        this._pumpFrame = null;
-        pump();
+  startCanvasFollower() {
+    if (
+      this.lifecycle.disposed || this._suspended || this.mobile
+      || !this._settings.enabled || this._canvasFollower || !canStartLite()
+    ) return;
+    this.ensureMeasurer();
+    if (!this._measurer) return;
+    try {
+      this._canvasFollower = installCanvasCaret({
+        doc: document,
+        win: document.defaultView || globalThis,
+        measurer: this._measurer,
+        getSettings: () => this._settings,
+        recordTiming: (ms) => this.recordTiming(ms),
+        getEngine: () => this._engine,
       });
-    };
-    this._pumpInstalled = true;
-    this._pump = pump;
-    this._bindPumpListener(document, "focusin", pump, true);
-    this._bindPumpListener(document, "input", schedule, true);
-    this._bindPumpListener(document, "selectionchange", schedule, false);
-    this._bindPumpListener(document, "keyup", schedule, true);
-    if (typeof win?.addEventListener === "function") {
-      this._bindPumpListener(win, "scroll", pump, true);
-      this._bindPumpListener(win, "resize", pump, false);
-      // Pan/zoom is a transform. The canvas reads the measurer, so the pump
-      // has to measure on the same event the lite caret listens for.
-      this._bindPumpListener(win, CAMERA_EVENT, pump, false);
+      this._canvasFollower.refresh();
+    } catch (err) {
+      console.error("[roam-caret] canvas follower failed to start:", err);
+      this.stopCanvasFollower();
     }
   }
 
-  stopPump() {
-    if (!this._pumpInstalled) return;
-    for (const { target, type, fn, capture } of this._pumpListeners) {
-      try {
-        target.removeEventListener(type, fn, capture);
-      } catch {
-      }
+  stopCanvasFollower() {
+    if (!this._canvasFollower) return;
+    try {
+      this._canvasFollower.dispose();
+    } catch {
     }
-    this._pumpListeners = [];
-    if (this._pumpFrame != null) {
-      try {
-        (document.defaultView || globalThis).cancelAnimationFrame?.(this._pumpFrame);
-      } catch {
-      }
-      this._pumpFrame = null;
-    }
-    this._pumpInstalled = false;
-    this._pump = null;
+    this._canvasFollower = null;
   }
 
   startLite() {
@@ -412,15 +367,27 @@ class CursorSmithRuntime {
   }
 
   async startEngine() {
-    if (this.mobile || !this._settings.enabled || this._engine || !canStartEngine()) return !!this._engine;
+    if (
+      this.lifecycle.disposed || this._suspended || this.mobile
+      || !this._settings.enabled || this._engine || !canStartEngine()
+    ) return !!this._engine;
     if (!needsCanvas(this._settings)) return false;
     const ticket = (this._engineTicket = (this._engineTicket || 0) + 1);
     this.ensureMeasurer();
-    this.ensurePump();
+    this.startCanvasFollower();
     try {
       const mod = await loadCursorEngine();
-      if (ticket !== this._engineTicket || !needsCanvas(this._settings) || this._engine) return false;
-      if (!mod?.CursorEngine) return false;
+      if (
+        ticket !== this._engineTicket || this.lifecycle.disposed || this._suspended
+        || !needsCanvas(this._settings) || this._engine
+      ) {
+        if (!this._engine) this.stopCanvasFollower();
+        return false;
+      }
+      if (!mod?.CursorEngine) {
+        this.stopCanvasFollower();
+        return false;
+      }
       this._engine = new mod.CursorEngine({
         settings: this._settings,
         doc: document,
@@ -429,6 +396,7 @@ class CursorSmithRuntime {
         onFatal: (err) => this.engineFailed(err),
       });
       this._engine.start();
+      this._canvasFollower?.refresh();
       this.applyBodyClasses();
       return true;
     } catch (err) {
@@ -440,6 +408,7 @@ class CursorSmithRuntime {
 
   stopEngine() {
     this._engineTicket = (this._engineTicket || 0) + 1;
+    this.stopCanvasFollower();
     if (this._engine) {
       try {
         this._engine.stop();
@@ -447,7 +416,6 @@ class CursorSmithRuntime {
       }
       this._engine = null;
     }
-    this.stopPump();
     this.applyBodyClasses();
   }
 
@@ -522,6 +490,7 @@ class CursorSmithRuntime {
         });
       } else {
         this._engine.setSettings(this._settings);
+        this._canvasFollower?.refresh();
       }
     } else if (nextMode === "native") {
       this.stopEngine();
@@ -785,7 +754,7 @@ class CursorSmithRuntime {
     this.renderPanel();
     // A block still focused under the Studio stops drawing now.
     this._lite?.refresh();
-    this._pump?.();
+    this._canvasFollower?.refresh();
   }
 
   // Escape and the focus guard are bound only while the Studio is open: no
@@ -839,7 +808,7 @@ class CursorSmithRuntime {
     } catch {
     }
     this._lite?.refresh();
-    this._pump?.();
+    this._canvasFollower?.refresh();
   }
 
   onEscape(ev) {

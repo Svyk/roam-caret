@@ -5,23 +5,18 @@ import {
   WRAP_CLASS,
   CANVAS_CLASS,
   TORCH_CLASS,
-  DEMO_Z_INDEX,
 } from "./cursor-smith.js";
-import { isSkippedHost, scaledCaretWidth } from "./caret-measure.js";
+import { isTextTarget, scaledCaretWidth } from "./caret-measure.js";
+import { stackingZIndex, topLayerAncestor } from "./caret-lite.js";
 import { isRoamDark } from "./theme.js";
 
-function isTextCaretHost(el2) {
-  if (!el2) return false;
-  if (el2.isContentEditable) return true;
-  const tag = el2.tagName;
-  if (tag === "TEXTAREA") return true;
-  if (tag === "INPUT") {
-    const type = (el2.type || "text").toLowerCase();
-    return type === "text" || type === "search" || type === "url" || type === "tel" || type === "email" || type === "number";
-  }
-  return false;
+const ABOVE_TOPBAR_SELECTOR = ".cs-studio, .bp3-dialog, .bp3-overlay-content, .rm-command-palette, .rm-modal-portal--command-palette";
+
+function isDemoElement(el2) {
+  return !!el2?.classList?.contains?.("cs-demo")
+    || String(el2?.className || "").split(/\s+/).includes("cs-demo");
 }
-__name(isTextCaretHost, "isTextCaretHost");
+__name(isDemoElement, "isDemoElement");
 function isDesktopAppDoc(doc) {
   try {
     if (doc.body && doc.body.classList.contains("is-desktop-app")) return true;
@@ -64,59 +59,6 @@ function caretCoords(e) {
   };
 }
 __name(caretCoords, "caretCoords");
-function releaseHostCaret(e) {
-  const el2 = e._hostCaretEl;
-  if (!el2) return;
-  e._hostCaretEl = null;
-  try {
-    if (el2.style.getPropertyValue("caret-color") !== "transparent") return;
-    const prev = e._hostCaretPrev;
-    if (prev) el2.style.setProperty("caret-color", prev.value, prev.priority);
-    else el2.style.removeProperty("caret-color");
-  } catch {
-  }
-  e._hostCaretPrev = null;
-}
-__name(releaseHostCaret, "releaseHostCaret");
-/**
- * Native form controls and contenteditable hosts paint the OS caret on their
- * own, so the hide-native class does nothing for them and the canvas cursor
- * lands beside the I-beam. While the engine is drawing over such a host
- * (generic source), blank the host's own caret inline; put it back the moment
- * the host stops being the draw target. The command palette input is left
- * alone on purpose: 1.3.4 dropped that rule because the overlay went blank there.
- */
-function syncHostCaret(e, host) {
-  let target = null;
-  if (host && e.settings.hideNativeCaret !== false && e.lastActive && isTextCaretHost(host)) {
-    const type = host.tagName === "INPUT" ? String(host.type || "").toLowerCase() : "";
-    const isCmdpal = !!host.closest?.(".cmdpal--dialog, .rm-command-palette, .bp3-dialog, .rm-find-or-create-wrapper");
-    // A skipped host (Roam Grid) keeps its browser caret. Blanking it here
-    // would hide the only caret that host has.
-    if (type !== "password" && !isCmdpal && !isSkippedHost(host)) target = host;
-  }
-  if (target === e._hostCaretEl) return;
-  releaseHostCaret(e);
-  if (!target) return;
-  try {
-    const st = target.style;
-    const value = st.getPropertyValue("caret-color");
-    e._hostCaretPrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
-    st.setProperty("caret-color", "transparent");
-    e._hostCaretEl = target;
-  } catch {
-    e._hostCaretEl = null;
-    e._hostCaretPrev = null;
-  }
-}
-__name(syncHostCaret, "syncHostCaret");
-function syncDemoLayer(e, host) {
-  const demo = !!host?.classList?.contains("cs-demo");
-  if (!e.canvasWrapper || demo === !!e._demoLayer) return;
-  e._demoLayer = demo;
-  e.canvasWrapper.style.zIndex = String(demo ? DEMO_Z_INDEX : e.zIndex || 40);
-}
-__name(syncDemoLayer, "syncDemoLayer");
 
 // colors.js
 function hexToRgba(hex, alpha) {
@@ -1363,29 +1305,54 @@ function chromeInsets(e, doc) {
   if (c && c.doc === doc && now - c.t < 500) return c;
   const win = doc.defaultView || window;
   let top = 0;
-  let bottom = win.innerHeight;
-  const tb = doc.querySelector(".rm-topbar");
+  let topbarZ = 0;
+  const vh = Number(win?.innerHeight);
+  const bottom = Number.isFinite(vh) && vh > 0 ? vh : 0;
+  const tb = doc.querySelector?.(".rm-topbar");
   if (tb) {
     const b = tb.getBoundingClientRect();
     if (b.height > 0 && b.top <= b.height) top = Math.max(top, b.bottom);
+    try {
+      const st = win?.getComputedStyle?.(tb);
+      if (st?.position && st.position !== "static") {
+        const z = Number.parseInt(st.zIndex, 10);
+        if (z > 0) topbarZ = z;
+      }
+    } catch {
+    }
   }
-  e._chromeCache = { doc, t: now, top, bottom };
+  e._chromeCache = { doc, t: now, top, bottom, topbarZ };
   return e._chromeCache;
 }
 __name(chromeInsets, "chromeInsets");
 function getFullViewportRect(e, doc) {
   const win = doc.defaultView || window;
+  const vw = Number(win?.innerWidth);
   const { top, bottom } = chromeInsets(e, doc);
+  if (!(vw > 0) || !(bottom > 0)) return null;
   if (bottom <= top) return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
-  return { top, bottom, left: 0, right: win.innerWidth, width: win.innerWidth, height: bottom - top };
+  return { top, bottom, left: 0, right: vw, width: vw, height: bottom - top };
 }
 __name(getFullViewportRect, "getFullViewportRect");
+function shouldIgnoreTopbar(active, doc, topbarZ) {
+  if (!active) return false;
+  if (active.closest?.(".rm-topbar")) return true;
+  if (topLayerAncestor(active)) return true;
+  if (isDemoElement(active)) return true;
+  if (active.closest?.(ABOVE_TOPBAR_SELECTOR)) return true;
+  if (topbarZ > 0) {
+    const win = doc?.defaultView || globalThis;
+    if (stackingZIndex(active, doc, win) > topbarZ) return true;
+  }
+  return false;
+}
+__name(shouldIgnoreTopbar, "shouldIgnoreTopbar");
 // A fixed container ends the walk. Scrollers inside it, including a page
 // card body on a fullscreen board, are recorded on the way there.
-function resolveClipChain(el2) {
+function resolveClipChain(el2, fallbackDoc) {
   const chain = [];
   try {
-    const doc = el2.ownerDocument;
+    const doc = el2.ownerDocument || fallbackDoc;
     const win = doc.defaultView || window;
     let curPos = win.getComputedStyle(el2).position;
     if (curPos === "fixed") return chain;
@@ -1408,25 +1375,29 @@ function resolveClipChain(el2) {
   return chain;
 }
 __name(resolveClipChain, "resolveClipChain");
-function getCaretClipRect(e, doc) {
-  const active = doc && doc.activeElement;
-  if (!active || active === doc.body) return null;
+function getCaretClipRect(e, doc, targetEl) {
+  const active = targetEl || (doc && doc.activeElement);
+  if (!active || active === doc?.body) return null;
+  const win = doc.defaultView || window;
+  const vw = Number(win?.innerWidth);
+  const { top: chromeTop, bottom: chromeBottom, topbarZ } = chromeInsets(e, doc);
+  if (!(vw > 0) || !(chromeBottom > 0)) return null;
   if (e._clipChainFor !== active) {
     e._clipChainFor = active;
-    e._clipChain = resolveClipChain(active);
+    e._clipChain = resolveClipChain(active, doc);
+    e._clipIgnoreTopbar = shouldIgnoreTopbar(active, doc, topbarZ);
   }
   const chain = e._clipChain;
+  const ignoreTopbar = !!e._clipIgnoreTopbar;
   // A preview sits on a panel: its caret and effects stay inside its own box.
-  const demo = !!active.classList?.contains("cs-demo");
-  if (!demo && (!chain || !chain.length)) return null;
-  const win = doc.defaultView || window;
-  const { top: chromeTop, bottom: chromeBottom } = chromeInsets(e, doc);
-  let top = chromeTop;
+  const demo = isDemoElement(active);
+  if (!demo && !ignoreTopbar && (!chain || !chain.length)) return null;
+  let top = ignoreTopbar ? 0 : chromeTop;
   let left = 0;
   let bottom = chromeBottom;
-  let right = win.innerWidth;
-  for (const el2 of demo ? [...(chain || []), active] : chain) {
-    if (!el2.isConnected) {
+  let right = vw;
+  for (const el2 of demo ? [...(chain || []), active] : (chain || [])) {
+    if (el2.isConnected === false) {
       e._clipChainFor = null;
       return null;
     }
@@ -1440,9 +1411,9 @@ function getCaretClipRect(e, doc) {
   return { top, bottom, left, right, width: right - left, height: bottom - top };
 }
 __name(getCaretClipRect, "getCaretClipRect");
-function currentClipRect(e) {
+function currentClipRect(e, targetEl) {
   const doc = e._doc || document;
-  return getCaretClipRect(e, doc) || getFullViewportRect(e, doc);
+  return getCaretClipRect(e, doc, targetEl) || getFullViewportRect(e, doc);
 }
 __name(currentClipRect, "currentClipRect");
 function installWakeListeners(e) {
@@ -1462,7 +1433,7 @@ function installWakeListeners(e) {
       e.kickShake();
     }
     if (ev.key === "Enter") e._enterPending = performance.now();
-    const isPasswordField = String(document.activeElement?.type || "").toLowerCase() === "password";
+    const isPasswordField = String(doc.activeElement?.type || "").toLowerCase() === "password";
     if (typeof ev.key === "string" && ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !isPasswordField) {
       e._lastPrintableKey = ev.key;
     }
@@ -2586,7 +2557,6 @@ var CursorEngine = class {
   frame() {
     const focused = this.windowFocused();
     if (!focused) {
-      releaseHostCaret(this);
       if (this.ctx && this.canvas && !this._suspendCleared) {
         const win = this.canvas.ownerDocument.defaultView || window;
         this.ctx.clearRect(0, 0, win.innerWidth, win.innerHeight);
@@ -2608,9 +2578,6 @@ var CursorEngine = class {
     }
     this.refreshSelectionState();
     this.updateActivePoint();
-    const host = (this.canvas && this.canvas.ownerDocument || this._doc || document).activeElement;
-    syncHostCaret(this, host);
-    syncDemoLayer(this, host);
     this._rowType = this.lastActive && this.lastActive.rowType || "text";
     this.updateSmoothCursor();
     this.updateGhost();
@@ -2731,8 +2698,11 @@ var CursorEngine = class {
     }
     this._detach = [];
     closeAudio(this);
-    releaseHostCaret(this);
     destroyCanvas(this);
+  }
+  /** Clip rect the canvas wrapper paints inside for the focused field. */
+  getClipRect(targetEl) {
+    return currentClipRect(this, targetEl);
   }
   /** Re-measure after a viewport change. */
   resize() {
@@ -2748,6 +2718,6 @@ export {
   getCaretClipRect,
   nextSchedule,
   blinkWakeMs,
-  isTextCaretHost,
+  isTextTarget as isTextCaretHost,
   hexToRgba,
 };

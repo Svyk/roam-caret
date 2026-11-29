@@ -18,7 +18,8 @@ const SETTLE_STABLE_FRAMES = 4;
 const SETTLE_MAX_MS = 1000;
 // Keys that commonly move a focused field without typing into it.
 const MOVING_KEYS = new Set(["Alt", "Control", "Meta", "Enter", "Escape"]);
-const BASE_Z_INDEX = 40;
+export const BASE_Z_INDEX = 40;
+const TOP_LAYER_SELECTORS = ["dialog:modal", ":popover-open", ":fullscreen"];
 // Plexus dispatches this on pan and zoom. The board moves by transform, so
 // no scroll event follows. Not a window global.
 export const CAMERA_EVENT = "plexus-diagram:camera";
@@ -28,43 +29,67 @@ const SELECTION_BG = "--cs-selection";
 const SELECTION_TEXT = "--cs-selection-text";
 const STUDIO_SELECTOR = ".cs-studio";
 export const STUDIO_OPEN_CLASS = "cs-studio-open";
-// Roam's Settings dialog, Roam Depot tabs included.
-const PANEL_SELECTOR = `${STUDIO_SELECTOR}, .rm-settings, .rm-modal-dialog--settings`;
 // Blueprint sets this on <body> only while a modal with a backdrop is open,
 // so it says a modal is open, never that a field sits inside one.
 const MODAL_OPEN_CLASS = "bp3-overlay-open";
 const IN_MODAL_SELECTOR = `.bp3-overlay-content, .bp3-dialog, ${IN_PALETTE_SELECTOR}`;
 
 function isDemo(el) {
-  return String(el?.className || "").split(/\s+/).includes("cs-demo");
+  return !!el?.classList?.contains?.("cs-demo")
+    || String(el?.className || "").split(/\s+/).includes("cs-demo");
 }
 
-// Any text field: block textareas, the command palette, Find or Create, the
-// previews. No layout read here; paint() rejects a zero-size box against the
-// box the measure already read.
+function matchesSafe(node, selector) {
+  if (typeof node?.matches !== "function") return false;
+  try {
+    return !!node.matches(selector);
+  } catch {
+    return false;
+  }
+}
+
+// Nearest ancestor (or the host itself) sitting in the browser's top layer.
+// Walks past <body> up to <html> so :fullscreen on documentElement is caught.
+export function topLayerAncestor(el) {
+  let node = el;
+  let guard = 0;
+  while (node && guard++ < 256) {
+    for (const selector of TOP_LAYER_SELECTORS) {
+      if (matchesSafe(node, selector)) return node;
+    }
+    node = node.parentElement || (node.parentNode?.nodeType === 1 ? node.parentNode : null);
+  }
+  return null;
+}
+
+// Any text field: block textareas, the command palette, Find or Create,
+// Settings, Roam Depot, the Studio, other extensions' dialogs and panels.
+// No layout read here; paint() rejects a zero-size box against the measure.
 export function isCaretHost(el) {
   if (!isTextTarget(el) || isPasswordField(el)) return false;
   if (isSkippedHost(el)) return false;
-  // In the Studio and Roam's Settings dialog only the preview is a writing
-  // surface. Number, colour and name fields keep the browser caret.
-  if (typeof el.closest === "function" && el.closest(PANEL_SELECTOR) && !isDemo(el)) return false;
   return true;
 }
 
 // The Studio and a Blueprint modal (Roam's Settings, the palette) cover the
 // page. A field still focused under one would paint on the panel, so only a
-// field inside the open panel draws. Body classes only: no query per key.
-export function coveredByPanel(el, doc) {
+// field inside the open panel — or in the top layer above it — draws.
+// Body classes only on the hot path: no query per key.
+export function coveredByPanel(el, doc, inTopLayer) {
   const classes = doc?.body?.classList;
   if (!classes) return false;
-  if (classes.contains(STUDIO_OPEN_CLASS)) return !el.closest?.(STUDIO_SELECTOR);
-  if (classes.contains(MODAL_OPEN_CLASS)) return !el.closest?.(IN_MODAL_SELECTOR);
-  return false;
+  const studioOpen = classes.contains(STUDIO_OPEN_CLASS);
+  const modalOpen = classes.contains(MODAL_OPEN_CLASS);
+  if (!studioOpen && !modalOpen) return false;
+  const top = inTopLayer !== undefined ? !!inTopLayer : !!topLayerAncestor(el);
+  if (top) return false;
+  if (studioOpen) return !el.closest?.(STUDIO_SELECTOR);
+  return !el.closest?.(IN_MODAL_SELECTOR);
 }
 
 // Highest numeric z-index on a positioned node from the host up to <body>.
-// The command-palette portal is 1000, so a caret left at 40 paints behind it.
-function stackingZIndex(el, doc, win) {
+// The command-palette and Depot portals are 1000, so a caret left at 40 paints behind them.
+export function stackingZIndex(el, doc, win) {
   if (typeof win?.getComputedStyle !== "function") return 0;
   let top = 0;
   try {
@@ -82,6 +107,81 @@ function stackingZIndex(el, doc, win) {
     return 0;
   }
   return top;
+}
+
+export function resolveHostLayer(el, doc, win, cachedTopLayer) {
+  const demo = isDemo(el);
+  const topLayer = cachedTopLayer !== undefined ? cachedTopLayer : topLayerAncestor(el);
+  const top = stackingZIndex(el, doc, win);
+  let zIndex = top >= BASE_Z_INDEX ? top + 1 : BASE_Z_INDEX;
+  if (demo) zIndex = Math.max(zIndex, DEMO_Z_INDEX);
+  return { zIndex, demo, topLayer };
+}
+
+// Promotes our own overlay into the top layer via popover="manual" so it
+// stacks above an already-open modal <dialog>, :popover-open, or :fullscreen.
+// Never appends anything into another extension's dialog.
+function createTopLayerPromoter(getElement) {
+  let promotedEl = null;
+  let forAncestor = null;
+
+  const demote = () => {
+    const el = promotedEl || getElement();
+    if (promotedEl) {
+      try {
+        el?.hidePopover?.();
+      } catch {
+      }
+      try {
+        el?.removeAttribute?.("popover");
+      } catch {
+      }
+    }
+    promotedEl = null;
+    forAncestor = null;
+  };
+
+  const sync = (topLayerNode) => {
+    const el = getElement();
+    if (!el) {
+      demote();
+      return false;
+    }
+    if (!topLayerNode) {
+      if (promotedEl) demote();
+      return true;
+    }
+    if (promotedEl === el && forAncestor === topLayerNode) return true;
+    if (promotedEl) demote();
+    if (typeof el.showPopover !== "function") return false;
+    try {
+      el.setAttribute("popover", "manual");
+      el.showPopover();
+      promotedEl = el;
+      forAncestor = topLayerNode;
+      return true;
+    } catch {
+      try {
+        el.hidePopover?.();
+      } catch {
+      }
+      try {
+        el.removeAttribute?.("popover");
+      } catch {
+      }
+      promotedEl = null;
+      forAncestor = null;
+      return false;
+    }
+  };
+
+  return {
+    sync,
+    demote,
+    get promoted() {
+      return !!promotedEl;
+    },
+  };
 }
 
 // A plain Line is the browser's own caret, recoloured: no overlay, no mirror,
@@ -370,23 +470,19 @@ export function installNativeCaret({ doc, win, getSettings } = {}) {
   return { refresh, dispose };
 }
 
-export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTiming } = {}) {
+// A px length on the mirror is layout px. On screen it takes the board scale.
+// Scale 1 keeps the original string so an unscaled field writes nothing new.
+function scaleCssLength(value, scale) {
+  const text = value == null ? "" : String(value);
+  if (!(scale > 0) || scale === 1 || !text.endsWith("px")) return text;
+  const n = Number.parseFloat(text);
+  return Number.isFinite(n) ? `${n * scale}px` : text;
+}
+
+export function createLitePainter({ doc, win, lifecycle, reducedMotion: initialReducedMotion = false } = {}) {
   const documentRef = doc || globalThis.document;
   const windowRef = win || documentRef?.defaultView || globalThis;
-  let settings = typeof getSettings === "function" ? getSettings() || {} : {};
-  let active = null;
-  let disposed = false;
-  let lastEl = null;
-  let lastSig = "";
-  let frame = 0;
-  let framePing = false;
-  let dirty = false;
-  // One document query per focus change, never per key.
-  const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
-  let paletteOpen = readPaletteOpen();
-
-  const perf = windowRef?.performance || globalThis.performance;
-  const now = typeof perf?.now === "function" ? () => perf.now() : null;
+  let reducedMotion = !!initialReducedMotion;
 
   const overlay = documentRef.createElement("div");
   overlay.className = "cs-lite-caret";
@@ -411,23 +507,7 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
   if (lifecycle?.node) lifecycle.node(overlay, parent);
   else parent.append(overlay);
 
-  const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
-  let reducedMotion = !!motionQuery?.matches;
-
-  const computeSig = (el) => {
-    if (!el) return "";
-    return [el.value?.length, el.selectionStart, el.selectionEnd].join("\0");
-  };
-
-  const rememberTarget = (el) => {
-    lastEl = el;
-    lastSig = computeSig(el);
-  };
-
-  const readSettings = () => {
-    if (typeof getSettings === "function") settings = getSettings() || {};
-    return settings;
-  };
+  const topLayer = createTopLayerPromoter(() => overlay);
 
   const styleCache = {
     display: "none",
@@ -464,87 +544,7 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
   let glyphText = "";
   let glyphColorKey = "";
   let glyphColor = "";
-
-  // The browser caret on the host is transparent only while the overlay shows.
-  let nativeHiddenEl = null;
-  let nativePrev = null;
-
-  const restoreNativeCaret = () => {
-    const el = nativeHiddenEl;
-    if (!el) return;
-    const prev = nativePrev;
-    nativeHiddenEl = null;
-    nativePrev = null;
-    try {
-      if (prev) el.style.setProperty("caret-color", prev.value, prev.priority);
-      else el.style.removeProperty("caret-color");
-    } catch {
-    }
-  };
-
-  const hideNativeCaret = (el) => {
-    const want = settings.hideNativeCaret !== false;
-    if (want && el === nativeHiddenEl) return;
-    restoreNativeCaret();
-    if (!want) return;
-    try {
-      const st = el.style;
-      const value = st.getPropertyValue("caret-color");
-      nativePrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
-      st.setProperty("caret-color", "transparent", "important");
-      nativeHiddenEl = el;
-    } catch {
-      nativePrev = null;
-    }
-  };
-
-  const selection = createSelectionPainter();
-
-  const hide = () => {
-    writeStyle("display", "none");
-    stopBlink();
-    restoreNativeCaret();
-  };
-
-  const caretColor = () => (isRoamDark(documentRef) ? settings.colorDark || "" : settings.colorLight || "");
-
-  const selectionColor = (color) => {
-    const opacity = opacityOf(settings);
-    return color && opacity < 1 ? hexToRgba(color, opacity) : color;
-  };
-
-  // Palette membership, read once per focused host. A DOM query, no style
-  // read, so a block behind the palette is never measured.
-  let paletteFor = null;
-  let layerInPalette = false;
-  const resolvePalette = (el) => {
-    if (el === paletteFor) return;
-    paletteFor = el;
-    layerInPalette = !!el.closest?.(IN_PALETTE_SELECTOR);
-  };
-
-  // Stacking, read once per focused host after the measure's layout, so the
-  // ancestor style reads are clean.
-  let layerFor = null;
-  let layerZ = String(BASE_Z_INDEX);
-  const resolveLayer = (el) => {
-    if (el === layerFor) return;
-    layerFor = el;
-    const top = stackingZIndex(el, documentRef, windowRef);
-    let z = top >= BASE_Z_INDEX ? top + 1 : BASE_Z_INDEX;
-    if (isDemo(el)) z = Math.max(z, DEMO_Z_INDEX);
-    layerZ = String(z);
-  };
-
   let demoLayer = false;
-  const setLayer = (el) => {
-    const demo = isDemo(el);
-    if (demo !== demoLayer) {
-      demoLayer = demo;
-      overlay.classList.toggle(DEMO_CLASS, demo);
-    }
-    writeStyle("zIndex", layerZ);
-  };
 
   // One Animation handle for the blink. Restarting it is a currentTime write:
   // no getAnimations() style flush, no offsetWidth reflow.
@@ -563,8 +563,8 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     }
   };
 
-  const syncBlink = (ping) => {
-    if (!canAnimate || !settings.blinkingEnabled || reducedMotion) {
+  const syncBlink = (ping, settings) => {
+    if (!canAnimate || !settings?.blinkingEnabled || reducedMotion) {
       stopBlink();
       return;
     }
@@ -607,32 +607,19 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     if (blinkOn && blinkAnim) blinkAnim.currentTime = 0;
   };
 
-  let clipFor = null;
-  let clipChain = [];
-  const outsideClip = (el, rect) => {
-    if (el !== clipFor) {
-      clipFor = el;
-      clipChain = resolveClipChain(el, documentRef, windowRef);
+  // First paint after focus lands in a card. Ordinary fields already blink.
+  const pulseCard = (el) => {
+    if (reducedMotion || !canAnimate || !el?.closest?.(".pxd-root")) return;
+    try {
+      overlay.animate(
+        [{ filter: "brightness(1.8)" }, { filter: "brightness(1)" }],
+        { duration: 420, easing: "ease-out" },
+      );
+    } catch {
     }
-    for (const node of clipChain) {
-      if (node.isConnected === false) {
-        clipFor = null;
-        return false;
-      }
-      const b = node.getBoundingClientRect();
-      if (
-        rect.x < b.left - 1 ||
-        rect.x > b.right + 1 ||
-        rect.y < b.top - 1 ||
-        rect.y + rect.height > b.bottom + 1
-      ) {
-        return true;
-      }
-    }
-    return false;
   };
 
-  const paintGlyph = (rect, cursorStyle, color, height) => {
+  const paintGlyph = (rect, cursorStyle, color, height, settings) => {
     const show = cursorStyle === "Box" && !settings.boxHollow && !!settings.showChar && !!rect.glyph;
     if (!show) {
       writeGlyph("display", "none");
@@ -665,15 +652,6 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     );
   };
 
-  // A px length on the mirror is layout px. On screen it takes the board scale.
-  // Scale 1 keeps the original string so an unscaled field writes nothing new.
-  const scaleCssLength = (value, scale) => {
-    const text = value == null ? "" : String(value);
-    if (!(scale > 0) || scale === 1 || !text.endsWith("px")) return text;
-    const n = Number.parseFloat(text);
-    return Number.isFinite(n) ? `${n * scale}px` : text;
-  };
-
   // The glow string is built once per colour, not once per key.
   let glowColor = "";
   let glowShadow = "";
@@ -685,21 +663,17 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     return glowShadow;
   };
 
-  // Every read happens before the first write here: the measurer produced
-  // the one layout, and the clip rects and stacking walk read against it.
-  const paint = (rect, el, color) => {
-    const box = rect?.box;
-    if (
-      !rect ||
-      !rect.visible ||
-      (box && !(box.width > 0 && box.height > 0)) ||
-      caretOutsideTextarea(rect, isDemo(el)) ||
-      outsideClip(el, rect)
-    ) {
+  const hide = () => {
+    writeStyle("display", "none");
+    stopBlink();
+    topLayer.demote();
+  };
+
+  const show = (rect, el, color, layer, settings, opts = {}) => {
+    if (!topLayer.sync(layer?.topLayer || null)) {
       hide();
       return false;
     }
-    resolveLayer(el);
 
     const cursorStyle = settings.cursorStyle || "Box";
     let x = rect.x;
@@ -749,9 +723,263 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     writeStyle("height", `${height}px`);
     writeStyle("opacity", opacity < 1 ? String(opacity) : "");
     writeStyle("boxShadow", settings.glow ? glowFor(color) : "");
-    setLayer(el);
-    paintGlyph(rect, cursorStyle, color, height);
+
+    const demo = !!layer?.demo;
+    if (demo !== demoLayer) {
+      demoLayer = demo;
+      overlay.classList.toggle(DEMO_CLASS, demo);
+    }
+    writeStyle("zIndex", String(layer?.zIndex ?? BASE_Z_INDEX));
+
+    paintGlyph(rect, cursorStyle, color, height, settings);
+    syncBlink(!!opts.ping, settings);
+    if (opts.focusPulse) pulseCard(el);
     return true;
+  };
+
+  const onMotionChange = (nextReduced, settings) => {
+    reducedMotion = !!nextReduced;
+    if (styleCache.display !== "none") syncBlink(true, settings);
+    else stopBlink();
+  };
+
+  const dispose = () => {
+    try {
+      blinkAnim?.cancel();
+    } catch {
+    }
+    blinkAnim = null;
+    blinkOn = false;
+    topLayer.demote();
+    overlay.remove();
+  };
+
+  return {
+    show,
+    hide,
+    restartBlink,
+    onMotionChange,
+    dispose,
+    get overlay() {
+      return overlay;
+    },
+  };
+}
+
+export function createCanvasPainter({ measurer, getEngine } = {}) {
+  let lastWrap = null;
+  let lastZ = "";
+  let lastTarget = null;
+  const getWrap = () => (typeof getEngine === "function" ? getEngine()?.canvasWrapper : null) || null;
+  const topLayer = createTopLayerPromoter(getWrap);
+
+  const writeZ = (wrap, zIndex) => {
+    if (!wrap) return false;
+    const next = String(zIndex);
+    if (wrap === lastWrap && next === lastZ) return false;
+    lastWrap = wrap;
+    lastZ = next;
+    try {
+      wrap.style.zIndex = next;
+    } catch {
+    }
+    return true;
+  };
+
+  const hide = () => {
+    measurer?.clear?.();
+    topLayer.demote();
+    const wrap = getWrap();
+    if (wrap) writeZ(wrap, BASE_Z_INDEX);
+    lastTarget = null;
+  };
+
+  const show = (rect, el, _color, layer) => {
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    const wrap = engine?.canvasWrapper || null;
+    if (!engine || !wrap || wrap.isConnected === false) {
+      measurer?.clear?.();
+      topLayer.demote();
+      return false;
+    }
+    if (typeof engine.windowFocused === "function" && !engine.windowFocused()) {
+      measurer?.clear?.();
+      topLayer.demote();
+      return false;
+    }
+    if (el !== lastTarget || topLayer.promoted !== !!layer?.topLayer) {
+      lastTarget = el;
+      if ("_clipChainFor" in engine) engine._clipChainFor = null;
+    }
+    const clip = typeof engine.getClipRect === "function" ? engine.getClipRect(el) : null;
+    if (clip) {
+      if (
+        clip.width <= 0 ||
+        clip.height <= 0 ||
+        rect.x < clip.left - 1 ||
+        rect.x > clip.right + 1 ||
+        rect.y < clip.top - 1 ||
+        rect.y + rect.height > clip.bottom + 1
+      ) {
+        measurer?.clear?.();
+        topLayer.demote();
+        return false;
+      }
+    }
+    const wasPromoted = topLayer.promoted;
+    if (!topLayer.sync(layer?.topLayer || null)) {
+      measurer?.clear?.();
+      return false;
+    }
+    const zChanged = writeZ(wrap, layer?.zIndex ?? BASE_Z_INDEX);
+    if (zChanged || wasPromoted !== topLayer.promoted) {
+      engine.markActivity?.();
+    }
+    return true;
+  };
+
+  const dispose = () => {
+    hide();
+    lastWrap = null;
+    lastZ = "";
+  };
+
+  return {
+    show,
+    hide,
+    dispose,
+  };
+}
+
+export function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, painter } = {}) {
+  const documentRef = doc || globalThis.document;
+  const windowRef = win || documentRef?.defaultView || globalThis;
+  let settings = typeof getSettings === "function" ? getSettings() || {} : {};
+  let active = null;
+  let disposed = false;
+  let lastEl = null;
+  let lastSig = "";
+  let frame = 0;
+  let framePing = false;
+  let dirty = false;
+  let focusPulse = false;
+  // One document query per focus change, never per key.
+  const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
+  let paletteOpen = readPaletteOpen();
+
+  const perf = windowRef?.performance || globalThis.performance;
+  const now = typeof perf?.now === "function" ? () => perf.now() : null;
+
+  const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
+
+  const computeSig = (el) => {
+    if (!el) return "";
+    return [el.value?.length, el.selectionStart, el.selectionEnd].join("\0");
+  };
+
+  const rememberTarget = (el) => {
+    lastEl = el;
+    lastSig = computeSig(el);
+  };
+
+  const readSettings = () => {
+    if (typeof getSettings === "function") settings = getSettings() || {};
+    return settings;
+  };
+
+  // The browser caret on the host is transparent only while the custom caret paints.
+  let nativeHiddenEl = null;
+  let nativePrev = null;
+
+  const restoreNativeCaret = () => {
+    const el = nativeHiddenEl;
+    if (!el) return;
+    const prev = nativePrev;
+    nativeHiddenEl = null;
+    nativePrev = null;
+    try {
+      if (prev) el.style.setProperty("caret-color", prev.value, prev.priority);
+      else el.style.removeProperty("caret-color");
+    } catch {
+    }
+  };
+
+  const hideNativeCaret = (el) => {
+    const want = settings.hideNativeCaret !== false;
+    if (want && el === nativeHiddenEl) return;
+    restoreNativeCaret();
+    if (!want) return;
+    try {
+      const st = el.style;
+      const value = st.getPropertyValue("caret-color");
+      nativePrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
+      st.setProperty("caret-color", "transparent", "important");
+      nativeHiddenEl = el;
+    } catch {
+      nativePrev = null;
+    }
+  };
+
+  const selection = createSelectionPainter();
+
+  const hide = () => {
+    painter.hide();
+    restoreNativeCaret();
+  };
+
+  const caretColor = () => (isRoamDark(documentRef) ? settings.colorDark || "" : settings.colorLight || "");
+
+  const selectionColor = (color) => {
+    const opacity = opacityOf(settings);
+    return color && opacity < 1 ? hexToRgba(color, opacity) : color;
+  };
+
+  // Palette and top-layer membership, read once per focused host (no style read,
+  // so a block covered by a panel or palette is never measured).
+  let contextFor = null;
+  let layerInPalette = false;
+  let layerTop = null;
+  const resolveHostContext = (el) => {
+    if (el === contextFor) return;
+    contextFor = el;
+    layerInPalette = !!el.closest?.(IN_PALETTE_SELECTOR);
+    layerTop = topLayerAncestor(el);
+  };
+
+  // Stacking, read once per focused host after the measure's layout, so the
+  // ancestor style reads are clean.
+  let layerFor = null;
+  let cachedLayer = { zIndex: BASE_Z_INDEX, demo: false, topLayer: null };
+  const resolveLayer = (el) => {
+    if (el === layerFor) return cachedLayer;
+    layerFor = el;
+    cachedLayer = resolveHostLayer(el, documentRef, windowRef, layerTop);
+    return cachedLayer;
+  };
+
+  let clipFor = null;
+  let clipChain = [];
+  const outsideClip = (el, rect) => {
+    if (el !== clipFor) {
+      clipFor = el;
+      clipChain = resolveClipChain(el, documentRef, windowRef);
+    }
+    for (const node of clipChain) {
+      if (node.isConnected === false) {
+        clipFor = null;
+        return false;
+      }
+      const b = node.getBoundingClientRect();
+      if (
+        rect.x < b.left - 1 ||
+        rect.x > b.right + 1 ||
+        rect.y < b.top - 1 ||
+        rect.y + rect.height > b.bottom + 1
+      ) {
+        return true;
+      }
+    }
+    return false;
   };
 
   let composing = false;
@@ -812,11 +1040,21 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     followedBox = null;
   };
 
+  const resetHostCaches = () => {
+    contextFor = null;
+    layerInPalette = false;
+    layerTop = null;
+    layerFor = null;
+    clipFor = null;
+    clipChain = [];
+  };
+
   const release = () => {
     active = null;
     lastEl = null;
     lastSig = "";
     focusPulse = false;
+    resetHostCaches();
     follow(null);
     stopSettle();
     hide();
@@ -825,7 +1063,7 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
   };
 
   // Strict read-then-write: the mirror write and its one layout, every
-  // geometry read, then the overlay, native-caret and selection writes.
+  // geometry read, then the painter, native-caret and selection writes.
   const measureAndApply = (el, ping) => {
     if (disposed) return;
     const t0 = recordTiming && now ? now() : null;
@@ -841,7 +1079,8 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
       rememberTarget(target);
       return;
     }
-    if (coveredByPanel(target, documentRef)) {
+    resolveHostContext(target);
+    if (coveredByPanel(target, documentRef, layerTop)) {
       follow(null);
       stopSettle();
       hide();
@@ -851,16 +1090,18 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     const color = caretColor();
     if (hasRangeSelection(target)) {
       stopSettle();
-      hide();
-      const last = measurer.latest?.();
-      selection.paint(target, selectionColor(color), last?.el === target ? last.color || "" : "");
-      rememberTarget(target);
-      return;
+      if (!settings.selectionColorEnabled) {
+        hide();
+        const last = measurer.latest?.();
+        selection.paint(target, selectionColor(color), last?.el === target ? last.color || "" : "");
+        rememberTarget(target);
+        return;
+      }
     }
-    resolvePalette(target);
     // With the palette open, only its own field gets a caret: nothing on the
     // dimmed page behind it.
     if (paletteOpen && !layerInPalette) {
+      stopSettle();
       hide();
       rememberTarget(target);
       return;
@@ -869,29 +1110,27 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     follow(target);
     const rect = measurer.measure(target);
     followedBox = rect?.box || null;
-    if (paint(rect, target, color)) {
-      syncBlink(ping);
-      pulseCard(target);
-      hideNativeCaret(target);
+    const box = rect?.box;
+    if (
+      !rect ||
+      !rect.visible ||
+      (box && !(box.width > 0 && box.height > 0)) ||
+      caretOutsideTextarea(rect, isDemo(target)) ||
+      outsideClip(target, rect)
+    ) {
+      hide();
+    } else {
+      const layer = resolveLayer(target);
+      if (painter.show(rect, target, color, layer, settings, { ping, focusPulse })) {
+        focusPulse = false;
+        hideNativeCaret(target);
+      } else {
+        hide();
+      }
     }
     selection.paint(target, selectionColor(color), rect?.color || "");
     rememberTarget(target);
     if (t0 != null) recordTiming(now() - t0);
-  };
-
-  // First paint after focus lands in a card. Ordinary fields already blink.
-  let focusPulse = false;
-  const pulseCard = (el) => {
-    if (!focusPulse) return;
-    focusPulse = false;
-    if (reducedMotion || !canAnimate || !el?.closest?.(".pxd-root")) return;
-    try {
-      overlay.animate(
-        [{ filter: "brightness(1.8)" }, { filter: "brightness(1)" }],
-        { duration: 420, easing: "ease-out" },
-      );
-    } catch {
-    }
   };
 
   // Caret events only mark the frame dirty. One rAF measures the focused host
@@ -940,8 +1179,7 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     const target = event?.target;
     composing = false;
     restoreComposeCaret();
-    layerFor = null;
-    paletteFor = null;
+    resetHostCaches();
     paletteOpen = readPaletteOpen();
     if (!target || !isCaretHost(target)) {
       release();
@@ -957,7 +1195,9 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     composing = false;
     restoreComposeCaret();
     if (target && target === nativeHiddenEl) restoreNativeCaret();
-    const next = event?.relatedTarget || documentRef.activeElement;
+    // If focusout fires before activeElement updates and relatedTarget is null,
+    // target is the blurring node, not the next focused host.
+    const next = event?.relatedTarget ?? (documentRef.activeElement !== target ? documentRef.activeElement : null);
     if (target && target === selection.host && next !== target) selection.clear();
     if (next && next.isConnected !== false && isCaretHost(next)) return;
     paletteOpen = readPaletteOpen();
@@ -1088,7 +1328,7 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     }
     const target = documentRef.activeElement;
     if (target === lastEl && computeSig(target) === lastSig) {
-      if (event?.type === "mouseup" && target === active) restartBlink();
+      if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }
     schedule(true);
@@ -1101,7 +1341,7 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     if (disposed) return;
     const target = documentRef.activeElement || active;
     if (!target || !isCaretHost(target)) return;
-    if (paletteOpen && !(target === paletteFor && layerInPalette)) return;
+    if (paletteOpen && !(target === contextFor && layerInPalette)) return;
     // Only remeasure when the scrolled surface can move the caret: window,
     // document, visualViewport, or an ancestor of the active textarea.
     // Sidebar / autocomplete / unrelated overflow scrolls are ignored.
@@ -1147,13 +1387,13 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
   };
 
   const onMotionChange = () => {
-    reducedMotion = !!motionQuery?.matches;
-    syncBlink(true);
+    painter.onMotionChange?.(!!motionQuery?.matches, readSettings());
   };
 
-  // Settings change: measure now, in place of any frame already queued.
+  // Settings change or external overlay toggle: measure now, in place of any queued frame.
   const refresh = () => {
     cancelFrame();
+    resetHostCaches();
     measureAndApply(documentRef.activeElement, true);
   };
 
@@ -1181,6 +1421,10 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
       }
       if (active && active.isConnected === false) {
         release();
+        return;
+      }
+      if (followed && coveredByPanel(followed, documentRef, layerTop)) {
+        measureAndApply(followed, false);
         return;
       }
       if (followed) settle();
@@ -1246,17 +1490,13 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     }
     resizeObserver = null;
     followed = null;
+    followedFlow = null;
     followedBox = null;
     try {
       portalObserver?.disconnect();
     } catch {
     }
     portalObserver = null;
-    try {
-      blinkAnim?.cancel();
-    } catch {
-    }
-    blinkAnim = null;
     for (const [type, fn, capture] of docListeners) {
       documentRef.removeEventListener(type, fn, capture);
     }
@@ -1271,20 +1511,58 @@ export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, r
     restoreNativeCaret();
     restoreComposeCaret();
     selection.clear();
-    overlay.remove();
+    painter.dispose();
     active = null;
-    layerFor = null;
-    paletteFor = null;
+    resetHostCaches();
   };
 
   return {
     refresh,
     dispose,
-    get overlay() {
-      return overlay;
-    },
     get active() {
       return active;
     },
   };
+}
+
+export function installLiteCaret({ doc, win, measurer, lifecycle, getSettings, recordTiming } = {}) {
+  const documentRef = doc || globalThis.document;
+  const windowRef = win || documentRef?.defaultView || globalThis;
+  const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
+  const painter = createLitePainter({
+    doc: documentRef,
+    win: windowRef,
+    lifecycle,
+    reducedMotion: !!motionQuery?.matches,
+  });
+  const follower = installCaretFollower({
+    doc: documentRef,
+    win: windowRef,
+    measurer,
+    getSettings,
+    recordTiming,
+    painter,
+  });
+  return {
+    refresh: follower.refresh,
+    dispose: follower.dispose,
+    get overlay() {
+      return painter.overlay;
+    },
+    get active() {
+      return follower.active;
+    },
+  };
+}
+
+export function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, getEngine } = {}) {
+  const painter = createCanvasPainter({ measurer, getEngine });
+  return installCaretFollower({
+    doc,
+    win,
+    measurer,
+    getSettings,
+    recordTiming,
+    painter,
+  });
 }

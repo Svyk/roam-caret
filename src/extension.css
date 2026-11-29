@@ -90,6 +90,36 @@ body.cs-active .svy-caret-overlay-ui {
 .cs-lite-caret.cs-lite-demo { z-index: 10003; }
 .cs-lite-glyph { display: none; text-align: center; white-space: pre; pointer-events: none; }
 
+/* Top-layer promotion via popover="manual" for fields inside modal dialogs,
+   open popovers, or fullscreen elements. Reset UA [popover] defaults so the
+   overlay stays at its viewport coordinates with no centring or fill. */
+.cs-lite-caret[popover] {
+  inset: auto;
+  top: 0;
+  left: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background-color: transparent;
+  color: inherit;
+}
+
+.cs-cursor-wrap[popover] {
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  background-color: transparent;
+  color: inherit;
+}
+
+.cs-lite-caret[popover]::backdrop,
+.cs-cursor-wrap[popover]::backdrop {
+  display: none;
+}
+
 /* Text selected in the focused caret field uses the caret colour. The class
    and both properties sit on that one field while it has focus. */
 .cs-sel::selection { background: var(--cs-selection); color: var(--cs-selection-text); }
