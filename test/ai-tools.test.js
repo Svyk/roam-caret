@@ -1024,3 +1024,66 @@ test("F3: tool write lands immediately, concurrent _set/_setLive survive, failed
   assert.equal(panelCreates, 0, "no depot panel rebuild after unload");
   assert.equal(setCallsAfterUnload, 0, "no settings mirror or style-name write after unload");
 });
+
+test("F10 & F11: ambiguous case-only saved styles return ambiguous-style (exact match still wins); did_you_mean handles colour and __proto__ is unknown-setting", async () => {
+  // F11: colour -> colorDark / colorLight
+  const colourSug = suggestLookKeys("colour");
+  assert.ok(colourSug.includes("colorDark"), `colour suggests colorDark (${colourSug})`);
+  assert.ok(colourSug.includes("colorLight"), `colour suggests colorLight (${colourSug})`);
+  assert.equal(suggestLookKeys("colour_dark")[0], "colorDark");
+
+  await withRuntime(async ({ runtime, tools }) => {
+    // F11: __proto__ inside look or top-level is unknown-setting, not nothing-to-do.
+    const protoLook = await tools.caret_set_look.execute(JSON.parse('{"look":{"__proto__":1}}'));
+    assert.equal(protoLook.ok, false);
+    assert.equal(protoLook.code, "unknown-setting");
+    assert.deepEqual(protoLook.unknown, ["__proto__"]);
+    assert.ok(Array.isArray(protoLook.did_you_mean["__proto__"]));
+
+    const protoTop = await tools.caret_set_look.execute(JSON.parse('{"__proto__":1}'));
+    assert.equal(protoTop.ok, false);
+    assert.equal(protoTop.code, "unknown-setting");
+    assert.deepEqual(protoTop.unknown, ["__proto__"]);
+
+    // F10: 0.8 storage with two case-variant saved styles ("Neon" and "neon").
+    runtime._settings = {
+      ...runtime._settings,
+      presets: {
+        Neon: { ...DEFAULTS, cursorStyle: "Beam" },
+        neon: { ...DEFAULTS, cursorStyle: "Underline" },
+      },
+    };
+
+    // Ambiguous replace_saved (no exact match, 2 case-insensitive matches) -> ambiguous-style with matches.
+    const ambReplace = await tools.caret_set_look.execute({
+      look: { cursorStyle: "Box" },
+      save_as: "NEON",
+      replace_saved: true,
+    });
+    assert.equal(ambReplace.ok, false);
+    assert.equal(ambReplace.code, "ambiguous-style");
+    assert.deepEqual(ambReplace.matches, ["Neon", "neon"]);
+
+    // Ambiguous delete -> ambiguous-style with matches.
+    const ambDel = await tools.caret_delete_style.execute({ name: "NEON" });
+    assert.equal(ambDel.ok, false);
+    assert.equal(ambDel.code, "ambiguous-style");
+    assert.deepEqual(ambDel.matches, ["Neon", "neon"]);
+
+    // Exact match on replace_saved replaces only that exact style.
+    const exactReplace = await tools.caret_set_look.execute({
+      look: { cursorStyle: "Box" },
+      save_as: "Neon",
+      replace_saved: true,
+    });
+    assert.equal(exactReplace.ok, true);
+    assert.equal(runtime._settings.presets.Neon.cursorStyle, "Box");
+    assert.equal(runtime._settings.presets.neon.cursorStyle, "Underline");
+
+    // Exact match on delete deletes only that exact style.
+    const exactDel = await tools.caret_delete_style.execute({ name: "Neon" });
+    assert.equal(exactDel.ok, true);
+    assert.equal(exactDel.deleted, "Neon");
+    assert.deepEqual(exactDel.styles.saved, ["neon"]);
+  });
+});

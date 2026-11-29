@@ -69,7 +69,7 @@ Roam Caret publishes four tools on `window.RoamExtensionTools["roam-caret"]` (na
 
 Top-level look keys from 0.7 still work in `caret_set_look`.
 
-Changing the caret is a writing tool, and Tool Hub keeps writing tools off for a newly seen extension. In Tool Hub's settings, switch on **Roam Caret — allow writing tools**. The built-in chat still asks before each change unless you allow Roam Caret for that chat.
+Changing the caret is a writing tool, and Tool Hub keeps writing tools off for a newly seen extension. In Tool Hub's settings, switch on **Roam Caret (text cursor) — allow writing tools**. The built-in chat still asks before each change unless you allow Roam Caret for that chat, and deleting a stored style always asks for confirmation.
 
 Try: "Make my caret a thin teal beam with a soft glow, then save it as Teal."
 

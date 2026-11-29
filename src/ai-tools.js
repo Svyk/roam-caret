@@ -322,7 +322,7 @@ function editDistance(a, b) {
 
 export function suggestLookKeys(rawKey) {
   const raw = String(rawKey || "").toLowerCase();
-  const norm = raw.replace(/[_-\s]+/g, "");
+  const norm = raw.replace(/[_-\s]+/g, "").replace(/colour/g, "color");
   if (!norm) return [];
   const exact = [];
   const sub = [];
@@ -446,15 +446,24 @@ function formatInvalidErrors(errors) {
   return `Invalid value for ${first.key}: expected ${first.expected}.${tail}`;
 }
 
-function findSavedCaseInsensitive(presets, name) {
-  if (!presets || !name) return null;
-  if (hasOwn(presets, name)) return name;
-  const lower = name.toLowerCase();
-  for (const key of Object.keys(presets)) {
-    if (key.toLowerCase() === lower) return key;
-  }
-  return null;
+function matchSavedStyle(presets, name) {
+  if (!presets || !name) return { match: null, matches: [] };
+  if (hasOwn(presets, name)) return { match: name, matches: [name] };
+  const lower = String(name).toLowerCase();
+  const hits = Object.keys(presets).filter((k) => k.toLowerCase() === lower);
+  if (hits.length === 1) return { match: hits[0], matches: hits };
+  return { match: null, matches: hits };
 }
+
+const SET_LOOK_CONTROL_KEYS = new Set([
+  "look",
+  "style",
+  "from_default",
+  "save_as",
+  "replace_saved",
+  "enabled",
+  "undo",
+]);
 
 function findBuiltinCaseInsensitive(name) {
   if (!name) return null;
@@ -598,7 +607,7 @@ function createSetLookTool(runtime) {
         if (typeof args !== "object" || Array.isArray(args)) {
           return { ok: false, code: "invalid-arguments", error: "Arguments must be an object." };
         }
-        const { look, style, from_default, save_as, replace_saved, enabled, undo, ...topRest } = args;
+        const { look, style, from_default, save_as, replace_saved, enabled, undo } = args;
 
         const typeErrors = [];
         if (undo !== undefined && typeof undo !== "boolean") {
@@ -630,12 +639,14 @@ function createSetLookTool(runtime) {
           typeErrors.push({ key: "save_as", value: save_as, expected: `a style name of 1 to ${MAX_STYLE_NAME} characters` });
         }
 
-        // Merge `look` with legacy top-level look keys; reject differing values for the same key.
-        const lookPatch = {};
+        // Merge `look` with legacy top-level look keys into a null-prototype object
+        // so caller-supplied keys like "__proto__" stay unknown settings.
+        const lookPatch = Object.create(null);
         if (look && typeof look === "object" && !Array.isArray(look)) {
           for (const [k, v] of Object.entries(look)) lookPatch[k] = v;
         }
-        for (const [k, v] of Object.entries(topRest)) {
+        for (const [k, v] of Object.entries(args)) {
+          if (SET_LOOK_CONTROL_KEYS.has(k)) continue;
           if (hasOwn(lookPatch, k) && !Object.is(lookPatch[k], v)) {
             typeErrors.push({ key: k, value: v, expected: "one value (given in both look and top level)" });
           } else {
@@ -717,7 +728,7 @@ function createSetLookTool(runtime) {
 
         const checked = validateLookPatch(lookPatch);
         if (checked.unknown.length) {
-          const did_you_mean = {};
+          const did_you_mean = Object.create(null);
           for (const key of checked.unknown) did_you_mean[key] = suggestLookKeys(key);
           return {
             ok: false,
@@ -753,12 +764,21 @@ function createSetLookTool(runtime) {
             const problem = runtime.styleSaveProblem(name);
             if (problem) return { ok: false, code: "cannot-save-style", error: problem };
             // The Save button overwrites because the user typed the name. An agent may have picked it.
-            const existing = findSavedCaseInsensitive(before.presets, name);
-            if (existing && replace_saved !== true) {
+            const { match: existing, matches } = matchSavedStyle(before.presets, name);
+            if (matches.length > 0 && replace_saved !== true) {
+              const label = existing || matches[0];
               return {
                 ok: false,
                 code: "style-exists",
-                error: `A saved style named "${existing}" already exists. Choose another name, or pass replace_saved true to replace it.`,
+                error: `A saved style named "${label}" already exists. Choose another name, or pass replace_saved true to replace it.`,
+              };
+            }
+            if (!existing && matches.length > 1) {
+              return {
+                ok: false,
+                code: "ambiguous-style",
+                matches,
+                error: `More than one stored style matches "${name}" (${matches.join(", ")}). Pass the exact name to replace it.`,
               };
             }
           }
@@ -923,15 +943,16 @@ function createDeleteStyleTool(runtime) {
         const run = async () => {
           const before = runtime.lookState().settings;
           const presets = before.presets || {};
-          let matched = null;
-          if (hasOwn(presets, trimmed)) {
-            matched = trimmed;
-          } else {
-            const lower = trimmed.toLowerCase();
-            const hits = Object.keys(presets).filter((k) => k.toLowerCase() === lower);
-            if (hits.length === 1) matched = hits[0];
-          }
+          const { match: matched, matches } = matchSavedStyle(presets, trimmed);
           if (!matched) {
+            if (matches.length > 1) {
+              return {
+                ok: false,
+                code: "ambiguous-style",
+                matches,
+                error: `More than one stored style matches "${trimmed}" (${matches.join(", ")}). Pass the exact name to delete it.`,
+              };
+            }
             const builtin = findBuiltinCaseInsensitive(trimmed);
             if (builtin) {
               return {
