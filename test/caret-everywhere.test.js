@@ -2618,3 +2618,251 @@ test("F6 canvas range selection: reads measurer.latest() before hide() so --cs-s
 
   follower.dispose();
 });
+
+test("N1 range selection: clears followed so unmounting the previous field or body mutations keep selection styling and active, and collapsing selection restores the caret (lite and canvas)", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS, hideNativeCaret: true }) })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS, smoothEnabled: true, hideNativeCaret: true }), getEngine: () => engine });
+
+    // 1. Focus blockA so followed === blockA.
+    const blockA = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    env.doc.activeElement = blockA;
+    env.fireDoc("focusin", { target: blockA });
+    raf.drain();
+    assert.equal(ctrl.active, blockA);
+
+    // 2. Focus inputB whose text is already selected (0..5).
+    const inputB = makeField({ tagName: "INPUT", type: "text", parent: env.body, doc: env.doc });
+    inputB.selectionStart = 0;
+    inputB.selectionEnd = 5;
+    env.doc.activeElement = inputB;
+    env.fireDoc("focusout", { target: blockA, relatedTarget: inputB });
+    env.fireDoc("focusin", { target: inputB });
+    raf.flush();
+
+    assert.equal(inputB.classList.contains("cs-sel"), true, `${mode}: inputB gets selection class`);
+    assert.notEqual(inputB.style.getPropertyValue("--cs-selection"), "", `${mode}: inputB gets --cs-selection`);
+    assert.equal(ctrl.active, inputB);
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none");
+    else assert.equal(measurer.latest(), null);
+
+    // 3. Roam unmounts blockA; ResizeObserver fires for the disconnected previous field.
+    blockA.isConnected = false;
+    env.resizeObservers[0].fire(blockA, 0, 0);
+
+    assert.equal(inputB.classList.contains("cs-sel"), true, `${mode}: selection class on inputB survives blockA unmount`);
+    assert.notEqual(inputB.style.getPropertyValue("--cs-selection"), "", `${mode}: --cs-selection on inputB survives blockA unmount`);
+    assert.notEqual(inputB.style.getPropertyValue("--cs-selection-text"), "", `${mode}: --cs-selection-text on inputB survives blockA unmount`);
+    assert.equal(ctrl.active, inputB, `${mode}: active stays on inputB after blockA unmount`);
+
+    // 4. Collapsing the selection in inputB brings the caret back.
+    inputB.selectionStart = 5;
+    inputB.selectionEnd = 5;
+    env.fireDoc("selectionchange", { target: inputB });
+    raf.flush();
+    if (mode === "lite") assert.notEqual(ctrl.overlay.style.display, "none", `${mode}: caret returns when selection collapses`);
+    else assert.notEqual(measurer.latest(), null, `${mode}: canvas caret returns when selection collapses`);
+    assert.equal(inputB.style.getPropertyValue("caret-color"), "transparent");
+
+    // 5. Connected previous field + Blueprint modal input with range selection + body class mutation.
+    const blockC = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    env.doc.activeElement = blockC;
+    env.fireDoc("focusout", { target: inputB, relatedTarget: blockC });
+    env.fireDoc("focusin", { target: blockC });
+    raf.drain();
+
+    const dialog = makeChainNode({ className: "bp3-dialog", parent: env.body });
+    const modalInput = makeField({ parent: dialog, doc: env.doc });
+    modalInput.selectionStart = 0;
+    modalInput.selectionEnd = 5;
+    env.body.classList.add("bp3-overlay-open");
+    env.doc.activeElement = modalInput;
+    env.fireDoc("focusout", { target: blockC, relatedTarget: modalInput });
+    env.fireDoc("focusin", { target: modalInput });
+    raf.flush();
+    assert.equal(ctrl.active, modalInput);
+
+    const bodyObserver = env.observers.find((o) => o.targets.some((t) => t.target === env.body));
+    bodyObserver.cb([{ type: "attributes", target: env.body, attributeName: "class" }]);
+    assert.equal(ctrl.active, modalInput, `${mode}: portalObserver does not clobber active to stale followed field`);
+
+    ctrl.dispose();
+  }
+});
+
+test("N2 portalObserver: resolves host context before coveredByPanel and acts on followed only when it is activeElement (lite and canvas)", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    let nowMs = 100;
+    env.win.performance = { now: () => nowMs };
+    const raf = rafQueue(env.win);
+    let inObserver = false;
+    let syncMeasuresInObserver = 0;
+    const measurer = makeMeasurer(env, {
+      onMeasure: () => { if (inObserver) syncMeasuresInObserver += 1; },
+    });
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS, hideNativeCaret: true }) })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS, smoothEnabled: true, hideNativeCaret: true }), getEngine: () => engine });
+
+    const bodyObserver = env.observers.find((o) => o.targets.some((t) => t.target === env.body));
+
+    // N2a: top-layer dialog field blocked by lingering palette while Settings keeps bp3-overlay-open on body.
+    env.body.classList.add("bp3-overlay-open");
+    const palette = makeChainNode({ className: "rm-command-palette", parent: env.body });
+    env.doc.setCommandPalette(palette);
+
+    const strataDialog = makeChainNode({
+      tagName: "DIALOG",
+      className: "strata-root",
+      parent: env.body,
+      matches: (sel) => sel === "dialog:modal",
+    });
+    const innerPopover = env.doc.createElement("div");
+    innerPopover.setAttribute("popover", "auto");
+    innerPopover.parentElement = strataDialog;
+    innerPopover.parentNode = strataDialog;
+    const strataInput = makeField({ parent: strataDialog, doc: env.doc });
+
+    env.doc.activeElement = strataInput;
+    env.fireDoc("focusin", { target: strataInput });
+    nowMs += 16;
+    raf.flush();
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none");
+    else assert.equal(measurer.latest(), null);
+
+    // Expire settle while still blocked by palette.
+    nowMs += 1200;
+    raf.flush();
+    assert.equal(raf.frames.length, 0);
+
+    // Inner popover toggles -> resetHostCaches() sets layerTop = null and schedules one non-settle rAF.
+    env.fireDoc("toggle", { target: innerPopover, bubbles: false });
+    // Before rAF, palette disappears while bp3-overlay-open remains on body (Settings underneath).
+    env.doc.setCommandPalette(null);
+    bodyObserver.cb([{ type: "attributes", target: env.body, attributeName: "class" }]);
+    nowMs += 16;
+    raf.flush();
+
+    if (mode === "lite") assert.notEqual(ctrl.overlay.style.display, "none", `${mode}: recovers top-layer dialog caret`);
+    else assert.notEqual(measurer.latest(), null, `${mode}: recovers canvas top-layer dialog caret`);
+    assert.equal(raf.frames.length, 1, `${mode}: portalObserver resolved layerTop and started settle on body class change`);
+    assert.equal(raf.drain(), 4, `${mode}: settles after 4 stable frames`);
+
+    // N2b: painted top-layer field over bp3-overlay-open after resetHostCaches() gets no sync measure in portalObserver.
+    env.fireDoc("toggle", { target: innerPopover, bubbles: false });
+    inObserver = true;
+    bodyObserver.cb([{ type: "attributes", target: env.body, attributeName: "class" }]);
+    inObserver = false;
+    assert.equal(syncMeasuresInObserver, 0, `${mode}: no synchronous measure inside portalObserver for top-layer field`);
+    raf.drain();
+
+    // N2c: synchronous focus move block -> palInput in same commit as palette mount does not clobber active.
+    env.body.classList.remove("bp3-overlay-open");
+    const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    env.doc.activeElement = block;
+    env.fireDoc("focusout", { target: strataInput, relatedTarget: block });
+    env.fireDoc("focusin", { target: block });
+    raf.drain();
+    assert.equal(ctrl.active, block);
+
+    const palInput = makeField({ parent: palette, doc: env.doc });
+    env.doc.setCommandPalette(palette);
+    env.body.classList.add("bp3-overlay-open");
+    env.doc.activeElement = palInput;
+    env.fireDoc("focusout", { target: block, relatedTarget: palInput });
+    env.fireDoc("focusin", { target: palInput });
+    assert.equal(ctrl.active, palInput);
+
+    bodyObserver.cb([
+      { addedNodes: [palette], removedNodes: [] },
+      { type: "attributes", target: env.body, attributeName: "class" },
+    ]);
+    assert.equal(ctrl.active, palInput, `${mode}: portalObserver ignores stale followed when focus already moved`);
+
+    ctrl.dispose();
+  }
+});
+
+test("N3 window blur: cover recovery and refresh stay hidden while blurred without caching lastSig, window focus or disabling hideOnWindowBlur restores caret, and desktop app workaround stays intact (lite and canvas)", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    let nowMs = 100;
+    env.win.performance = { now: () => nowMs };
+    const raf = rafQueue(env.win);
+    let docHasFocus = true;
+    env.doc.hasFocus = () => docHasFocus;
+    let measures = 0;
+    const measurer = makeMeasurer(env, { onMeasure: () => { measures += 1; } });
+    const settings = { ...DEFAULTS, hideNativeCaret: true, hideOnWindowBlur: true, smoothEnabled: mode === "canvas" };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+
+    // 1. Focus block while covered by bp3-overlay-open (settle active).
+    env.body.classList.add("bp3-overlay-open");
+    const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    nowMs += 16;
+    raf.flush();
+    assert.equal(measures, 0);
+
+    // 2. Window blurs while cover is still closing.
+    docHasFocus = false;
+    env.fireWin("blur");
+
+    // 3. Cover finishes closing while window is still blurred -> settle recovery must NOT paint.
+    env.body.classList.remove("bp3-overlay-open");
+    nowMs += 16;
+    raf.flush();
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none", `${mode}: stays hidden after cover closes while blurred`);
+    else assert.equal(measurer.latest(), null, `${mode}: canvas stays hidden after cover closes while blurred`);
+    assert.equal(block.style.getPropertyValue("caret-color"), "", `${mode}: no native hide or fallback override while blurred`);
+    assert.equal(raf.frames.length, 0, `${mode}: settle stops while blurred`);
+    assert.equal(measures, 0, `${mode}: does not measure while blurred`);
+
+    // 4. refresh() while blurred also stays hidden and does not cache lastSig.
+    ctrl.refresh();
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none", `${mode}: refresh stays hidden while blurred`);
+    else assert.equal(measurer.latest(), null, `${mode}: canvas refresh stays hidden while blurred`);
+    assert.equal(measures, 0);
+
+    // 5. Window focus restores the caret without skipping on a cached signature.
+    docHasFocus = true;
+    env.fireWin("focus");
+    nowMs += 16;
+    raf.flush();
+    if (mode === "lite") assert.notEqual(ctrl.overlay.style.display, "none", `${mode}: window focus paints caret`);
+    else assert.notEqual(measurer.latest(), null, `${mode}: window focus paints canvas caret`);
+    assert.equal(block.style.getPropertyValue("caret-color"), "transparent");
+
+    // 6. Turning hideOnWindowBlur off while blurred and calling refresh() paints immediately.
+    docHasFocus = false;
+    env.fireWin("blur");
+    settings.hideOnWindowBlur = false;
+    if (engine) engine.settings.hideOnWindowBlur = false;
+    ctrl.refresh();
+    if (mode === "lite") assert.notEqual(ctrl.overlay.style.display, "none", `${mode}: disabling hideOnWindowBlur paints on refresh`);
+    else assert.notEqual(measurer.latest(), null, `${mode}: disabling hideOnWindowBlur paints canvas on refresh`);
+
+    // 7. Electron desktop app workaround: document.hasFocus() === false while visible & not blurred still paints.
+    settings.hideOnWindowBlur = true;
+    if (engine) engine.settings.hideOnWindowBlur = true;
+    env.fireWin("focus");
+    env.body.classList.add("is-desktop-app");
+    docHasFocus = false;
+    ctrl.refresh();
+    if (mode === "lite") assert.notEqual(ctrl.overlay.style.display, "none", `${mode}: desktop app paints despite doc.hasFocus() === false`);
+    else assert.notEqual(measurer.latest(), null, `${mode}: desktop app canvas paints despite doc.hasFocus() === false`);
+
+    ctrl.dispose();
+  }
+});
