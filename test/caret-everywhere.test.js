@@ -3192,3 +3192,52 @@ test("Part B2: occlusion guard checks elementFromPoint on field's root once per 
     ctrl.dispose();
   }
 });
+
+test("D2: stackingZIndex counts static flex/grid items with z-index in lite, canvas, and shouldIgnoreTopbar, and ignores static non-flex/grid items", () => {
+  for (const display of ["flex", "inline-flex", "grid", "inline-grid"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    const container = makeChainNode({ className: "ext-layout", parent: env.body });
+    const item = makeChainNode({ className: "ext-panel", parent: container });
+    env.styles.set(container, { display, position: "static", zIndex: "auto", overflowX: "visible", overflowY: "visible" });
+    env.styles.set(item, { display: "block", position: "static", zIndex: "500", overflowX: "visible", overflowY: "visible" });
+    const input = makeField({ parent: item, doc: env.doc, box: { left: 20, top: 10, width: 200, height: 24 } });
+
+    // Lite mode raises overlay to 501.
+    const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS }) });
+    env.doc.activeElement = input;
+    env.fireDoc("focusin", { target: input });
+    raf.flush();
+    assert.equal(lite.overlay.style.zIndex, "501", `${display}: lite overlay raised above static flex/grid item`);
+    lite.dispose();
+
+    // Canvas mode raises wrapper to 501 and ignores topbar (z-index 10 < 500).
+    const topbar = makeChainNode({
+      className: "rm-topbar",
+      parent: env.body,
+      box: { left: 0, top: 0, width: 800, height: 45 },
+    });
+    env.styles.set(topbar, { position: "fixed", zIndex: "10", overflowX: "visible", overflowY: "visible" });
+    env.doc.setTopbar(topbar);
+    const engine = new CursorEngine({ settings: { ...DEFAULTS, smoothEnabled: true }, doc: env.doc, measurer });
+    const clip = getCaretClipRect(engine, env.doc, input);
+    assert.equal(clip.top, 0, `${display}: canvas ignores topbar when static flex/grid item z-index exceeds topbar`);
+  }
+
+  // Static item inside display:block does NOT count z-index.
+  const env = createFakeEnv();
+  const raf = rafQueue(env.win);
+  const measurer = makeMeasurer(env);
+  const blockContainer = makeChainNode({ className: "plain-block", parent: env.body });
+  const staticChild = makeChainNode({ className: "ignored-z", parent: blockContainer });
+  env.styles.set(blockContainer, { display: "block", position: "static", zIndex: "auto", overflowX: "visible", overflowY: "visible" });
+  env.styles.set(staticChild, { display: "block", position: "static", zIndex: "500", overflowX: "visible", overflowY: "visible" });
+  const input = makeField({ parent: staticChild, doc: env.doc });
+  const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS }) });
+  env.doc.activeElement = input;
+  env.fireDoc("focusin", { target: input });
+  raf.flush();
+  assert.equal(lite.overlay.style.zIndex, "40", "static non-flex/grid z-index is ignored");
+  lite.dispose();
+});

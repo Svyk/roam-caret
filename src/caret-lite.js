@@ -111,21 +111,29 @@ export function coveredByPanel(el, doc, topLayerNode) {
   return !el.closest?.(IN_MODAL_SELECTOR);
 }
 
-// Highest numeric z-index on a positioned node from the host up to <body>.
-// The command-palette and Depot portals are 1000, so a caret left at 40 paints behind them.
+const FLEX_OR_GRID_DISPLAY = new Set(["flex", "inline-flex", "grid", "inline-grid"]);
+
+// Highest numeric z-index on a positioned node or flex/grid item from the host
+// up to <body>. The command-palette and Depot portals are 1000, so a caret
+// left at 40 paints behind them.
 export function stackingZIndex(el, doc, win) {
   if (typeof win?.getComputedStyle !== "function") return 0;
   let top = 0;
   try {
     let node = el;
     let guard = 0;
+    let curStyle = node && node !== doc?.body && node !== doc?.documentElement ? win.getComputedStyle(node) : null;
     while (node && node !== doc?.body && node !== doc?.documentElement && guard++ < 256) {
-      const st = win.getComputedStyle(node);
-      if (st.position && st.position !== "static") {
-        const z = Number.parseInt(st.zIndex, 10);
-        if (z > top) top = z;
+      const parent = node.parentElement;
+      const parentStyle = parent && parent !== doc?.documentElement ? win.getComputedStyle(parent) : null;
+      const z = Number.parseInt(curStyle?.zIndex, 10);
+      if (z > top) {
+        const positioned = !!(curStyle?.position && curStyle.position !== "static");
+        const flexOrGridItem = !!(parentStyle?.display && FLEX_OR_GRID_DISPLAY.has(parentStyle.display));
+        if (positioned || flexOrGridItem) top = z;
       }
-      node = node.parentElement;
+      node = parent;
+      curStyle = parentStyle;
     }
   } catch {
     return 0;

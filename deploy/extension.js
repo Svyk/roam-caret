@@ -2102,13 +2102,18 @@ function stackingZIndex(el, doc, win) {
   try {
     let node = el;
     let guard = 0;
+    let curStyle = node && node !== doc?.body && node !== doc?.documentElement ? win.getComputedStyle(node) : null;
     while (node && node !== doc?.body && node !== doc?.documentElement && guard++ < 256) {
-      const st = win.getComputedStyle(node);
-      if (st.position && st.position !== "static") {
-        const z = Number.parseInt(st.zIndex, 10);
-        if (z > top) top = z;
+      const parent = node.parentElement;
+      const parentStyle = parent && parent !== doc?.documentElement ? win.getComputedStyle(parent) : null;
+      const z = Number.parseInt(curStyle?.zIndex, 10);
+      if (z > top) {
+        const positioned = !!(curStyle?.position && curStyle.position !== "static");
+        const flexOrGridItem = !!(parentStyle?.display && FLEX_OR_GRID_DISPLAY.has(parentStyle.display));
+        if (positioned || flexOrGridItem) top = z;
       }
-      node = node.parentElement;
+      node = parent;
+      curStyle = parentStyle;
     }
   } catch {
     return 0;
@@ -3723,7 +3728,7 @@ function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, get
     painter
   });
 }
-var COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR;
+var COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY;
 var init_caret_lite = __esm({
   "src/caret-lite.js"() {
     init_caret_measure();
@@ -3750,6 +3755,7 @@ var init_caret_lite = __esm({
     STUDIO_OPEN_CLASS = "cs-studio-open";
     MODAL_OPEN_CLASS = "bp3-overlay-open";
     IN_MODAL_SELECTOR = `.bp3-overlay-content, .bp3-dialog, ${IN_PALETTE_SELECTOR}`;
+    FLEX_OR_GRID_DISPLAY = /* @__PURE__ */ new Set(["flex", "inline-flex", "grid", "inline-grid"]);
   }
 });
 
