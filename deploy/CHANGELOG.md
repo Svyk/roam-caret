@@ -11,24 +11,28 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 - Occlusion guard: checks whether the caret point is covered by another element on the page (sticky bars, panels, dialogs) and hides the custom caret until uncovered.
 
 ### Changed
-- Selection colour now applies to selected text in browser-caret, lite, and canvas modes without switching to the canvas engine, honours caret opacity, and updates live on light/dark theme changes.
-- Studio preview group stays pinned at the top of the drawer while scrolling (unpins on viewports under 560 px tall, preview height capped at 33 vh).
+- Selection colour now applies to selected text in browser-caret, lite, and canvas modes without switching to the canvas engine, honours caret opacity (blending semi-transparent highlights over the theme surface for readable text contrast), falls back to the gradient's first stop when Gradient is on, and updates live on light/dark theme changes.
+- Studio preview group stays pinned at full panel width at the top of the drawer while scrolling (unpins on viewports under 560 px tall, preview height capped at 33 vh).
 - AI tools reshaped for Tool Hub discovery: registered as `Roam Caret (text cursor)`, compact schemas with settings grouped inside `look` (top-level keys from 0.7 still accepted), and a concise guide.
 - Retired the inert Row tint (`rowTypeTint` / `rowTypeTintAmount`) setting from the canvas switch, Studio, and AI tools while keeping saved styles compatible.
 
 ### Fixed
-- Aligned text (`text-align: center`, `right`, `justify`) and `word-spacing`: the caret mirror now copies both and keeps line text after the caret for non-start alignment so the caret lands on the insertion point.
+- Aligned text (`text-align: center`, `right`, `justify`) and `word-spacing`: the caret mirror now matches the field's content width across `border-box`, `content-box`, side borders, and vertical scrollbar gutters, and measures non-start-aligned text inside an unsplit text node via `Range` so wrapped lines never split mid-word or drop end-of-line carets onto a phantom row.
+- Per-key typing overhead: caret-host checks use property reads once per update with root and context cached on focus, the outcome recorder allocates nothing when unchanged, and canvas mode reuses the frame's clip reading across 120 Hz and `selectionchange` wakes.
 - Fields inside static flex or grid items with `z-index` now raise the caret above the item instead of painting behind it.
 - Caret at the exact right or bottom edge of a text box now uses the actual right and bottom borders with half-pixel edge tolerance so wrapped end-of-line carets stay visible.
-- Read-only and disabled fields are no longer treated as caret hosts.
+- Read-only and disabled fields are no longer treated as caret hosts, and a field that unlocks from read-only while focused repaints on the next click even at the same offset.
 - Plain Line with default `showChar` on now reaches browser-caret mode without running the overlay per key.
 - Glow now draws in canvas mode whenever `glow` is on, matching lite mode; `smear` on a Beam no longer switches to the canvas engine.
 - Idle Stardust and Idle fade now start at their delay even when blinking is off.
 - Torch stops its loop once settled with nothing pulsing; `.rm-topbar` is cached instead of queried on a timer; wheel, scroll, and pointer events with no active caret no longer spin the canvas loop.
 - Canvas mode now draws each keystroke in the same frame it is measured (still one measure per key and at most one draw per frame) and shares one clip-chain read within the frame.
 - Typing effects (sound, combo, speed demon, pop letters, thunderstrike) fire only for real typing keys inside a caret host, not with Cmd/Ctrl held, during IME composition, or outside a field; `_lastPrintableKey` clears on focus change and expires quickly.
-- `save_as` refuses `__proto__`, `constructor`, and `prototype`, applies look and style atomically on storage failure, serializes concurrent calls, matches style names case-insensitively, and enforces the 48-character limit by Unicode code points; all tool `execute` calls accept `null` or no argument and carry an `error` message on failure.
-- Studio now shows/hides gradient stops 3–4 immediately when stop count changes, updates slider value labels live while dragging, syncs colour swatches on valid hex entry, normalises and persists half-typed numbers on close, and ignores Escape during IME composition.
+- AI tool writes (`caret_set_look` and `caret_delete_style`) land in memory immediately without overwriting concurrent Studio edits, roll back only untouched keys from a failed write without advancing undo or leaving a stale style name, and do nothing if storage resolves after unload.
+- `save_as` and `caret_delete_style` handle 0.8 case-variant duplicate styles by picking an exact match first or returning `ambiguous-style` with `matches`; `save_as` refuses `__proto__`, `constructor`, and `prototype`, serializes concurrent calls, and enforces the 48-character limit by Unicode code points; `did_you_mean` treats `colour` as `color` and caller patches use null-prototype objects; all tool `execute` calls accept `null` or no argument and carry an `error` message on failure.
+- `caret_diagnose` reports freshly focused fields before their first measure as `"Not measured yet."` and reports the actually running engine after a canvas engine failure.
+- Turning Roam Caret off (`enabled: false`) now disposes the measurer mirror and disconnects its theme observer; turning it back on restores both.
+- Studio now shows/hides gradient stops 3–4 immediately when stop count changes, updates slider value labels live while dragging, syncs colour swatches on valid hex entry, clears the active style name on live edits before Escape, normalises and persists half-typed numbers on close, and ignores Escape during IME composition.
 - `importShareCode` refuses cleanly at the 60-style limit instead of dropping or evicting styles, and `uniquePresetName` avoids reserved names.
 - `diagnoseCaret` cleans up its observer and keydown listener on unload or re-run; top-layer dialog fields are exempt from command-palette blocking; followers created mid-composition recognize `input` with `isComposing`; Open settings skips its delayed toast after unload; and fire-and-forget settings writes log failures once.
 

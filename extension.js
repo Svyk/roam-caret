@@ -2329,7 +2329,7 @@ function createOutcomeRecorder() {
     if (activeEl !== void 0) {
       const activeId = idOf(activeEl);
       if (activeId !== lastElId) {
-        if (activeEl && activeEl.isConnected !== false && isCaretHost(activeEl)) {
+        if (activeEl && isCaretHost(activeEl)) {
           const field = describeField(activeEl, doc);
           nowOut = { field, caret: "browser", reason: DIAG_REASONS.NOT_MEASURED };
           nowInChat = field ? isChatField(activeEl) : false;
