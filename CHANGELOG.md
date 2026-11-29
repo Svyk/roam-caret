@@ -4,6 +4,32 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-29
+
+### Changed
+- The caret draws in every text field: blocks, the command palette, Find or Create, Roam Depot's search, the text fields in Roam's Settings and in the Studio, and other extensions' panels and dialogs. Password fields and Roam Grid keep the browser caret, and so do number and email fields, which the caret cannot measure. This reverses 0.6.3, which kept Settings and Studio fields on the browser caret.
+- Lite mode and canvas mode follow the focused field with the same code. Canvas mode had its own shorter version, which is why several fixes below only applied to one mode. Typing 40 characters in canvas mode now measures the caret 40 times; 0.7.1 measured 94 times.
+- In canvas mode a text selection hides the caret, as in lite mode and as the browser does, and the selected text takes the caret colour. 0.7.1 kept drawing the caret at the start of the selection.
+- The browser caret is hidden on block textareas only. The old rule also matched every rendered block, so a field shown inside a block inherited a hidden browser caret.
+
+### Fixed
+- No caret in a field inside a modal dialog, such as the Strata search panel. A modal `<dialog>`, an open popover and a fullscreen element sit in the browser's top layer, above every z-index, so the caret drew underneath while the field's own caret was hidden. While such a field has focus the caret now joins the top layer through the Popover API, and it is put back above the dialog if the dialog closes and reopens.
+- Canvas mode: after Cmd-P the caret sat about 46 px off the palette's search box until a key was pressed. It was measured once, on the first frame of the palette's zoom-in. 0.6.4 fixed this for lite mode only. The ghost caret now moves with the field too, instead of sliding in from where the field started.
+- Canvas mode: the caret was hidden behind Roam Depot's browse dialog and any other dialog on a layer above 40; nothing was drawn in the top bar's Find or Create, or in the top 45 px of another extension's panel; and the palette, dialogs and Find or Create showed the browser caret beside the custom one.
+- After Cmd-P then Escape, the block had no caret until the next key or click, and a field opened by a palette command got no custom caret. The "palette is open" flag was never cleared: Roam mounts the palette inside `#rm-modal-portal` and the code watched `<body>`'s own children. In 0.7.1 this affected lite mode.
+- A caret hidden because a dialog or the Studio covers its field comes back by itself when the cover goes away.
+- A field keeps its browser caret whenever the custom caret cannot be drawn there. Before, a block or a preview could be left with no caret of any kind.
+- The Studio preview shows the browser caret as well when "Hide Roam's native caret" is off.
+- Canvas mode: the last caret stayed on the page after its field was removed while it had focus, for example when a dialog closed.
+- Changing the look several times at once could leave the canvas engine running with nothing following the field.
+- A settings change in the middle of an accent or IME composition left two carets, and an inline `caret-color` on the field after it lost focus.
+- Canvas mode: effects from a preview scrolled out of view no longer draw across the dialog.
+- A settings change while Roam is in the background no longer draws the caret in the unfocused window. A real key or click always brings it back, so a missed focus event cannot leave a block without a caret.
+- Selection colour on a newly focused field no longer drops when the previous block's editor is removed.
+
+### Known
+- The "Selection colour" effect does not activate for a selection inside a text field: the browser reports such a selection as empty to the check the effect uses. Not new in this release.
+
 ## [0.7.1] - 2026-11-28
 
 ### Fixed

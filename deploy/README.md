@@ -46,9 +46,15 @@ Directly under **Look** on the Roam Caret tab:
 
 **Copy share code** copies the current style's name and its look, nothing else. **Import** adds the code's name to Styles and selects it.
 
-In Roam Depot and in the Studio only the preview draws the custom caret. Name, number and colour fields there keep the browser caret.
+## Where the caret draws
 
-While a caret field has focus, selected text is highlighted in the caret colour.
+Every text field: blocks, the command palette, Find or Create, Roam Depot's search, the text fields in Roam's Settings and in the Studio, and other extensions' panels and dialogs.
+
+- A field inside a modal `<dialog>`, an open popover or a fullscreen element is in the browser's top layer, above every z-index. While such a field has focus the caret joins the top layer through the Popover API, so it shows above the dialog. Nothing is added inside the other extension's dialog.
+- Password fields and Roam Grid (`.rg-root`) keep the browser caret. So do number and email fields and contenteditable editors, which the caret cannot measure.
+- A field keeps its browser caret whenever the custom caret cannot be drawn there. The browser caret is hidden only while the custom one is painted.
+- A field covered by the Studio or by a Roam dialog draws nothing, and with the command palette open only its own search box does. The caret comes back by itself when the cover goes away.
+- A text selection hides the caret, as the browser does, and the selected text takes the caret colour.
 
 ## AI tools
 
