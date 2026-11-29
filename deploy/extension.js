@@ -1072,7 +1072,7 @@ function renderStudio(root, ctl) {
     row(button("Random look", () => ctl.randomize()), button("Reset to defaults", () => ctl.resetLook()))
   ];
   const built = [
-    group("Preview", [h("div", { class: "cs-studio-preview" }, demo, note("Nothing typed here is saved."))]),
+    h("div", { class: "cs-studio-group cs-studio-preview" }, h("h4", { class: "bp3-heading" }, "Preview"), demo, note("Nothing typed here is saved.")),
     group("Caret", caretBody),
     group("Colour", colorBody),
     group("Blinking", blinkBody),
@@ -1104,15 +1104,16 @@ var init_studio = __esm({
     init_cursor_smith();
     STUDIO_CSS = `.cs-studio-overlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:flex-start;justify-content:center;padding:24px 16px;overflow:auto;background:rgba(16,22,26,.55);color-scheme:light}
 .bp3-dark .cs-studio-overlay,.rm-dark-theme .cs-studio-overlay,.bt-theme-dark .cs-studio-overlay,.roam-body.dark .cs-studio-overlay{color-scheme:dark}
-.cs-studio{position:relative;z-index:10001;width:min(560px,100%);max-height:calc(100vh - 48px);overflow:auto;box-sizing:border-box;padding:12px 14px 20px;border:1px solid rgba(127,127,127,.22);border-radius:8px;background:Canvas;color:CanvasText;box-shadow:0 12px 40px rgba(0,0,0,.18)}
-.cs-studio-preview{position:sticky;top:0;z-index:1;background:Canvas;padding-bottom:8px}
-.cs-demo{display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:68px;padding:8px 10px;border-radius:6px;border:1px solid rgba(127,127,127,.12);background:rgba(127,127,127,.06);color:inherit;font:inherit;line-height:1.5}
+.cs-studio{position:relative;z-index:10001;width:min(560px,100%);max-height:calc(100vh - 48px);overflow:auto;box-sizing:border-box;padding:0 14px 20px;border:1px solid rgba(127,127,127,.22);border-radius:8px;background:Canvas;color:CanvasText;box-shadow:0 12px 40px rgba(0,0,0,.18)}
+.cs-studio-preview{position:sticky;top:0;z-index:2;margin:0 -14px 10px;padding:12px 26px 10px;border-bottom:1px solid rgba(127,127,127,.22);background:Canvas}
+@media(max-height:559px){.cs-studio-preview{position:static}}
+.cs-demo{display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:68px;max-height:33vh;padding:8px 10px;border-radius:6px;border:1px solid rgba(127,127,127,.12);background:rgba(127,127,127,.06);color:inherit;font:inherit;line-height:1.5}
 .cs-toast{font-size:12px;color:rgba(127,127,127,.8)}
 .cs-studio-overlay>.cs-toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:10002;padding:6px 10px;border-radius:6px;background:Canvas;border:1px solid rgba(127,127,127,.22)}
 .cs-studio-row{margin:6px 0}
 .cs-studio-group{margin:10px 0;padding:10px 12px}
 .cs-studio-group h4{margin:0 0 8px;font-size:13px}
-.cs-studio-row p{margin:4px 0;font-size:11px;opacity:.65}`;
+.cs-studio-row p,.cs-studio-preview p{margin:4px 0;font-size:11px;opacity:.65}`;
     RERENDER_KEYS = /* @__PURE__ */ new Set([
       "cursorStyle",
       "gradientEnabled",
@@ -2205,6 +2206,45 @@ function caretOutsideTextarea(rect, strict) {
   const low = strict ? rect.y + (rect.height || 0) : rect.y;
   return rect.x < box.left - margin || rect.x > right + margin || rect.y < box.top - margin || low > bottom + margin;
 }
+function clampInside(value, min, max) {
+  const lo = min + 1;
+  const hi = max - 1;
+  if (lo > hi) return (min + max) / 2;
+  return Math.min(hi, Math.max(lo, value));
+}
+function caretProbePoint(rect) {
+  let x = rect.x + (rect.width || 0) / 2;
+  let y = rect.y + (rect.height || 0) / 2;
+  const box = rect.box;
+  if (box) {
+    const right = box.right ?? box.left + box.width;
+    const bottom = box.bottom ?? box.top + box.height;
+    x = clampInside(x, box.left, right);
+    y = clampInside(y, box.top, bottom);
+  }
+  return { x, y };
+}
+function isOccludedAtPoint(el, x, y, fallbackDoc) {
+  let root = null;
+  try {
+    root = typeof el?.getRootNode === "function" ? el.getRootNode() : null;
+  } catch {
+    root = null;
+  }
+  const hitRoot = typeof root?.elementFromPoint === "function" ? root : typeof fallbackDoc?.elementFromPoint === "function" ? fallbackDoc : null;
+  if (!hitRoot) return false;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return true;
+  let hit;
+  try {
+    hit = hitRoot.elementFromPoint(x, y);
+  } catch {
+    return false;
+  }
+  if (!hit) return true;
+  if (hit === el) return false;
+  if (typeof el.contains === "function" && el.contains(hit)) return false;
+  return true;
+}
 function resolveClipChain(el, doc, win) {
   const chain = [];
   if (typeof win?.getComputedStyle !== "function") return chain;
@@ -2772,6 +2812,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let paletteOpen = readPaletteOpen();
   let paletteTrustQuery = true;
   let blockedTarget = null;
+  let occluded = false;
+  let occludedPoint = null;
   let measuredColorEl = null;
   let measuredColor = "";
   const perf = windowRef?.performance || globalThis.performance;
@@ -2964,6 +3006,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     measuredColor = "";
     focusPulse = false;
     blockedTarget = null;
+    occluded = false;
+    occludedPoint = null;
     resetHostCaches();
     follow(null);
     stopSettle();
@@ -3036,7 +3080,18 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     const box = rect?.box;
     let painted = false;
-    if (!rect || !rect.visible || box && !(box.width > 0 && box.height > 0) || caretOutsideTextarea(rect, isDemo(target)) || outsideClip(target, rect)) {
+    let hidden = !rect || !rect.visible || box && !(box.width > 0 && box.height > 0) || caretOutsideTextarea(rect, isDemo(target)) || outsideClip(target, rect);
+    if (!hidden) {
+      const pt = caretProbePoint(rect);
+      const hitCovered = isOccludedAtPoint(target, pt.x, pt.y, documentRef);
+      occluded = hitCovered;
+      occludedPoint = hitCovered ? pt : null;
+      if (hitCovered) hidden = true;
+    } else {
+      occluded = false;
+      occludedPoint = null;
+    }
+    if (hidden) {
       if (shouldShowFallbackCaret(target)) {
         hide({ keepFallbackFor: target });
         showFallbackCaret(target);
@@ -3198,6 +3253,11 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     if (sameBox(followed.getBoundingClientRect(), followedBox)) {
+      if (occluded && occludedPoint && !isOccludedAtPoint(followed, occludedPoint.x, occludedPoint.y, documentRef)) {
+        settleStable = 0;
+        measureAndApply(followed, false);
+        return;
+      }
       settleStable += 1;
       return;
     }
@@ -3315,9 +3375,11 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (event.type === "close" && String(source.tagName || "").toUpperCase() !== "DIALOG") return;
     const affectsLayer = layerTop && (source === layerTop || source.contains?.(layerTop) || layerTop.contains?.(source));
     const affectsActive = active && (source === active || source.contains?.(active));
-    if (!affectsLayer && !affectsActive) return;
-    painter.demoteTopLayer?.();
-    resetHostCaches();
+    if (!affectsLayer && !affectsActive && !occluded) return;
+    if (affectsLayer || affectsActive) {
+      painter.demoteTopLayer?.();
+      resetHostCaches();
+    }
     if (!composing && active && active.isConnected !== false) schedule(false);
   };
   const onWindowBlur = () => {
@@ -3390,8 +3452,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
           continue;
         }
         const removed = record.removedNodes || [];
-        if (removed.length > 0) childRemoved = true;
         for (const node of removed) {
+          if (!painter.ownsElement?.(node)) childRemoved = true;
           if (node === observedModalPortal) observedModalPortal = null;
           if (containsPalette(node)) {
             paletteOpen = paletteTrustQuery ? readPaletteOpen() : false;
@@ -3399,8 +3461,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
           }
         }
         const added = record.addedNodes || [];
-        if (added.length > 0) childAdded = true;
         for (const node of added) {
+          if (!painter.ownsElement?.(node)) childAdded = true;
           if (node?.id === MODAL_PORTAL_ID) attachModalPortal(node);
           if (hasCommandPaletteElement(node)) {
             paletteOpen = true;
@@ -3456,7 +3518,13 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       const darkNow = isRoamDark(documentRef);
       const themeChanged = themeAttrChanged && darkNow !== lastDark;
       if (themeChanged) lastDark = darkNow;
-      if (followedFocused && (childAdded || childRemoved)) settle();
+      if (followedFocused && (childAdded || childRemoved)) {
+        if (!composing && !paletteChanged) schedule(false);
+        settle();
+      }
+      if (followedFocused && occluded && bodyClassChanged && !composing && !paletteChanged) {
+        schedule(false);
+      }
       if (paletteChanged) {
         const target = documentRef.activeElement;
         if (!composing && target && isCaretHost(target)) schedule(true);
@@ -3563,6 +3631,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     portalObserver = null;
     observedModalPortal = null;
     blockedTarget = null;
+    occluded = false;
+    occludedPoint = null;
     measuredColorEl = null;
     measuredColor = "";
     windowBlurred = false;

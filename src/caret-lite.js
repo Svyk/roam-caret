@@ -282,6 +282,55 @@ function caretOutsideTextarea(rect, strict) {
   );
 }
 
+function clampInside(value, min, max) {
+  const lo = min + 1;
+  const hi = max - 1;
+  if (lo > hi) return (min + max) / 2;
+  return Math.min(hi, Math.max(lo, value));
+}
+
+function caretProbePoint(rect) {
+  let x = rect.x + (rect.width || 0) / 2;
+  let y = rect.y + (rect.height || 0) / 2;
+  const box = rect.box;
+  if (box) {
+    const right = box.right ?? box.left + box.width;
+    const bottom = box.bottom ?? box.top + box.height;
+    x = clampInside(x, box.left, right);
+    y = clampInside(y, box.top, bottom);
+  }
+  return { x, y };
+}
+
+// One hit-test per caret update, on the field's own root (Document or ShadowRoot).
+// Treated as covered when the top element is neither the field nor inside it,
+// or when the point falls outside the viewport (null).
+function isOccludedAtPoint(el, x, y, fallbackDoc) {
+  let root = null;
+  try {
+    root = typeof el?.getRootNode === "function" ? el.getRootNode() : null;
+  } catch {
+    root = null;
+  }
+  const hitRoot = typeof root?.elementFromPoint === "function"
+    ? root
+    : typeof fallbackDoc?.elementFromPoint === "function"
+      ? fallbackDoc
+      : null;
+  if (!hitRoot) return false;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return true;
+  let hit;
+  try {
+    hit = hitRoot.elementFromPoint(x, y);
+  } catch {
+    return false;
+  }
+  if (!hit) return true;
+  if (hit === el) return false;
+  if (typeof el.contains === "function" && el.contains(hit)) return false;
+  return true;
+}
+
 // Same walk as the canvas engine's resolveClipChain: every overflow ancestor
 // that can clip the textarea. A fixed container (a fullscreen .pxd-root)
 // ends the walk — ancestors outside it do not clip — but scrollers inside
@@ -938,6 +987,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   let paletteOpen = readPaletteOpen();
   let paletteTrustQuery = true;
   let blockedTarget = null;
+  let occluded = false;
+  let occludedPoint = null;
   let measuredColorEl = null;
   let measuredColor = "";
 
@@ -1180,6 +1231,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     measuredColor = "";
     focusPulse = false;
     blockedTarget = null;
+    occluded = false;
+    occludedPoint = null;
     resetHostCaches();
     follow(null);
     stopSettle();
@@ -1259,13 +1312,23 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
     const box = rect?.box;
     let painted = false;
-    if (
+    let hidden =
       !rect ||
       !rect.visible ||
       (box && !(box.width > 0 && box.height > 0)) ||
       caretOutsideTextarea(rect, isDemo(target)) ||
-      outsideClip(target, rect)
-    ) {
+      outsideClip(target, rect);
+    if (!hidden) {
+      const pt = caretProbePoint(rect);
+      const hitCovered = isOccludedAtPoint(target, pt.x, pt.y, documentRef);
+      occluded = hitCovered;
+      occludedPoint = hitCovered ? pt : null;
+      if (hitCovered) hidden = true;
+    } else {
+      occluded = false;
+      occludedPoint = null;
+    }
+    if (hidden) {
       if (shouldShowFallbackCaret(target)) {
         hide({ keepFallbackFor: target });
         showFallbackCaret(target);
@@ -1455,6 +1518,11 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       return;
     }
     if (sameBox(followed.getBoundingClientRect(), followedBox)) {
+      if (occluded && occludedPoint && !isOccludedAtPoint(followed, occludedPoint.x, occludedPoint.y, documentRef)) {
+        settleStable = 0;
+        measureAndApply(followed, false);
+        return;
+      }
       settleStable += 1;
       return;
     }
@@ -1607,9 +1675,11 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (event.type === "close" && String(source.tagName || "").toUpperCase() !== "DIALOG") return;
     const affectsLayer = layerTop && (source === layerTop || source.contains?.(layerTop) || layerTop.contains?.(source));
     const affectsActive = active && (source === active || source.contains?.(active));
-    if (!affectsLayer && !affectsActive) return;
-    painter.demoteTopLayer?.();
-    resetHostCaches();
+    if (!affectsLayer && !affectsActive && !occluded) return;
+    if (affectsLayer || affectsActive) {
+      painter.demoteTopLayer?.();
+      resetHostCaches();
+    }
     if (!composing && active && active.isConnected !== false) schedule(false);
   };
 
@@ -1693,8 +1763,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
           continue;
         }
         const removed = record.removedNodes || [];
-        if (removed.length > 0) childRemoved = true;
         for (const node of removed) {
+          if (!painter.ownsElement?.(node)) childRemoved = true;
           if (node === observedModalPortal) observedModalPortal = null;
           if (containsPalette(node)) {
             paletteOpen = paletteTrustQuery ? readPaletteOpen() : false;
@@ -1702,8 +1772,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
           }
         }
         const added = record.addedNodes || [];
-        if (added.length > 0) childAdded = true;
         for (const node of added) {
+          if (!painter.ownsElement?.(node)) childAdded = true;
           if (node?.id === MODAL_PORTAL_ID) attachModalPortal(node);
           if (hasCommandPaletteElement(node)) {
             paletteOpen = true;
@@ -1759,7 +1829,13 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       const darkNow = isRoamDark(documentRef);
       const themeChanged = themeAttrChanged && darkNow !== lastDark;
       if (themeChanged) lastDark = darkNow;
-      if (followedFocused && (childAdded || childRemoved)) settle();
+      if (followedFocused && (childAdded || childRemoved)) {
+        if (!composing && !paletteChanged) schedule(false);
+        settle();
+      }
+      if (followedFocused && occluded && bodyClassChanged && !composing && !paletteChanged) {
+        schedule(false);
+      }
       if (paletteChanged) {
         const target = documentRef.activeElement;
         if (!composing && target && isCaretHost(target)) schedule(true);
@@ -1874,6 +1950,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     portalObserver = null;
     observedModalPortal = null;
     blockedTarget = null;
+    occluded = false;
+    occludedPoint = null;
     measuredColorEl = null;
     measuredColor = "";
     windowBlurred = false;

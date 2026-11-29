@@ -512,3 +512,21 @@ test("text and caret in the preview survive a toggle that rerenders", () => {
     assert.deepEqual([next.selectionStart, next.selectionEnd], [2, 4]);
   });
 });
+
+test("Part B1: Preview group card itself is sticky direct child of Studio, opaque, unpins under 560px, and caps resize height", () => {
+  withFakeDoc((doc) => {
+    const root = doc.createElement("div");
+    renderStudio(root, makeCtl());
+    const first = root.children[0];
+    assert.ok(first, "Preview group is the first direct child of .cs-studio");
+    assert.ok(first.className.split(/\s+/).includes("cs-studio-preview"), "Preview group card carries cs-studio-preview");
+    assert.equal(first.children[0].tagName, "H4");
+    assert.equal(first.children[0].children[0].textContent, "Preview");
+    assert.equal(first.children[1].tagName, "TEXTAREA");
+    assert.equal(first.children[1].className, "cs-demo");
+    assert.equal(first.children[2].tagName, "P");
+  });
+  assert.match(STUDIO_CSS, /\.cs-studio-preview\{[^}]*position:sticky;top:0;[^}]*background:Canvas/);
+  assert.match(STUDIO_CSS, /@media\(max-height:559px\)\{\.cs-studio-preview\{position:static\}\}/);
+  assert.match(STUDIO_CSS, /\.cs-demo\{[^}]*max-height:33vh/);
+});

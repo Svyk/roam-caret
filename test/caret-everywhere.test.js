@@ -3009,3 +3009,186 @@ test("Part A: selectionColorEnabled applies selection colour (with opacity) in n
     ctrl.dispose();
   }
 });
+
+test("Part B2: occlusion guard checks elementFromPoint on field's root once per update, falls back when covered, recovers without a key, and skips probe when blocked", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    const settings = { ...DEFAULTS, hideNativeCaret: true, hideOnWindowBlur: true, smoothEnabled: mode === "canvas" };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+    const shown = () => (mode === "lite" ? ctrl.overlay.style.display !== "none" : measurer.latest() !== null);
+
+    let hitResult = null;
+    const probeCalls = [];
+    env.doc.elementFromPoint = (x, y) => {
+      probeCalls.push({ x, y });
+      return hitResult;
+    };
+
+    const block = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: env.body,
+      doc: env.doc,
+      box: { left: 100, top: 200, width: 300, height: 30 },
+    });
+    const childOfBlock = { nodeType: 1, parentNode: block, parentElement: block };
+    block.contains = (node) => node === block || node === childOfBlock;
+    const cover = makeChainNode({ className: "cs-studio-preview", parent: env.body });
+
+    // 1. elementFromPoint returns the field -> painted, exactly 1 probe call.
+    hitResult = block;
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    raf.flush();
+    assert.equal(shown(), true, `${mode}: paints when elementFromPoint returns field`);
+    assert.equal(probeCalls.length, 1, `${mode}: exactly one elementFromPoint per update`);
+    assert.equal(block.style.getPropertyValue("caret-color"), "transparent");
+
+    // 2. elementFromPoint returns a child of the field -> painted.
+    probeCalls.length = 0;
+    hitResult = childOfBlock;
+    ctrl.refresh();
+    assert.equal(shown(), true, `${mode}: paints when elementFromPoint returns a child of the field`);
+    assert.equal(probeCalls.length, 1);
+
+    // 3. elementFromPoint returns another element -> not painted, fallback caret shown.
+    probeCalls.length = 0;
+    hitResult = cover;
+    ctrl.refresh();
+    assert.equal(shown(), false, `${mode}: hidden when covered by another element`);
+    assert.equal(block.style.getPropertyValue("caret-color"), "auto", `${mode}: fallback caret shown when covered`);
+    assert.equal(probeCalls.length, 1);
+
+    // 4. elementFromPoint returns null (outside viewport) -> treated as covered, fallback caret shown.
+    probeCalls.length = 0;
+    hitResult = null;
+    ctrl.refresh();
+    assert.equal(shown(), false, `${mode}: null treated as covered`);
+    assert.equal(block.style.getPropertyValue("caret-color"), "auto");
+    assert.equal(probeCalls.length, 1);
+
+    // 5. Recovery when scrolled out from under the cover (no key press needed).
+    probeCalls.length = 0;
+    hitResult = block;
+    env.fireWin("scroll", { target: env.doc });
+    raf.flush();
+    assert.equal(shown(), true, `${mode}: recovers on scroll without a key press`);
+    assert.equal(block.style.getPropertyValue("caret-color"), "transparent", `${mode}: fallback caret removed when uncovered`);
+    assert.equal(probeCalls.length, 1);
+
+    // 6. Recovery when a cover mounted on body is removed (no key press needed).
+    hitResult = cover;
+    ctrl.refresh();
+    assert.equal(shown(), false);
+    assert.equal(block.style.getPropertyValue("caret-color"), "auto");
+    probeCalls.length = 0;
+    hitResult = block;
+    const bodyObserver = env.observers.find((o) => o.targets.some((t) => t.target === env.body));
+    bodyObserver.cb([{ addedNodes: [], removedNodes: [cover] }]);
+    raf.flush();
+    assert.equal(shown(), true, `${mode}: recovers when cover is removed from body without a key press`);
+    assert.equal(block.style.getPropertyValue("caret-color"), "transparent");
+    assert.equal(probeCalls.length, 1);
+
+    // 7. No elementFromPoint reading when blocked for another reason:
+    // (a) covered by panel (Studio open)
+    probeCalls.length = 0;
+    env.body.classList.add("cs-studio-open");
+    ctrl.refresh();
+    assert.equal(probeCalls.length, 0, `${mode}: no probe when covered by panel`);
+    env.body.classList.remove("cs-studio-open");
+
+    // (b) command palette open
+    const palette = makeChainNode({ className: "rm-command-palette", parent: env.body });
+    env.doc.setCommandPalette(palette);
+    probeCalls.length = 0;
+    ctrl.refresh();
+    assert.equal(probeCalls.length, 0, `${mode}: no probe when command palette is open`);
+    env.doc.setCommandPalette(null);
+
+    // (c) range selection
+    block.selectionStart = 1;
+    block.selectionEnd = 3;
+    probeCalls.length = 0;
+    ctrl.refresh();
+    assert.equal(probeCalls.length, 0, `${mode}: no probe during range selection`);
+    block.selectionStart = 1;
+    block.selectionEnd = 1;
+
+    // (d) composition
+    env.fireDoc("compositionstart", { target: block });
+    probeCalls.length = 0;
+    env.fireDoc("input", { target: block });
+    raf.flush();
+    assert.equal(probeCalls.length, 0, `${mode}: no probe during composition`);
+    env.fireDoc("compositionend", { target: block });
+    raf.flush();
+
+    // (e) window in background
+    env.fireWin("blur");
+    probeCalls.length = 0;
+    ctrl.refresh();
+    assert.equal(probeCalls.length, 0, `${mode}: no probe while window is blurred`);
+    env.fireWin("focus");
+    raf.flush();
+
+    // 8. Shadow root: uses field.getRootNode().elementFromPoint, not document.elementFromPoint, and clamps probe 1px inside box.
+    const shadowCalls = [];
+    const shadowRoot = {
+      elementFromPoint(x, y) {
+        shadowCalls.push({ x, y });
+        return shadowField;
+      },
+    };
+    const shadowField = makeField({
+      tagName: "INPUT",
+      parent: env.body,
+      doc: env.doc,
+      box: { left: 50, top: 80, width: 100, height: 24 },
+    });
+    shadowField.getRootNode = () => shadowRoot;
+    const origMeasure = measurer.measure.bind(measurer);
+    measurer.measure = (el) => {
+      const r = origMeasure(el);
+      if (el === shadowField) return { ...r, x: 50, y: 80, width: 0, height: 0 };
+      return r;
+    };
+    probeCalls.length = 0;
+    env.doc.activeElement = shadowField;
+    env.fireDoc("focusin", { target: shadowField });
+    raf.flush();
+    assert.equal(shown(), true, `${mode}: shadow root field paints when shadowRoot.elementFromPoint returns field`);
+    assert.equal(probeCalls.length, 0, `${mode}: document.elementFromPoint not called for shadow-root field`);
+    assert.equal(shadowCalls.length, 1);
+    assert.deepEqual(shadowCalls[0], { x: 51, y: 81 }, `${mode}: probe point clamped 1px inside field box`);
+
+    // 9. Studio colour field scrolled under pinned preview + Studio preview itself.
+    measurer.measure = origMeasure;
+    const studio = makeChainNode({ className: "cs-studio", parent: env.body });
+    const previewCard = makeChainNode({ className: "cs-studio-preview", parent: studio });
+    const previewDemo = makeField({ tagName: "TEXTAREA", className: "cs-demo", parent: previewCard, doc: env.doc });
+    const hexField = makeField({ tagName: "INPUT", parent: studio, doc: env.doc });
+    env.body.classList.add("cs-studio-open");
+
+    hitResult = previewDemo;
+    env.doc.activeElement = previewDemo;
+    env.fireDoc("focusin", { target: previewDemo });
+    raf.flush();
+    assert.equal(shown(), true, `${mode}: Studio preview paints when uncovered`);
+
+    // Focus hexField scrolled under previewCard -> elementFromPoint hits previewCard -> hidden.
+    hitResult = previewCard;
+    env.doc.activeElement = hexField;
+    env.fireDoc("focusin", { target: hexField });
+    raf.flush();
+    assert.equal(shown(), false, `${mode}: Studio hex field scrolled under pinned preview does not paint over preview`);
+    assert.equal(hexField.style.getPropertyValue("caret-color"), "", `${mode}: hex field keeps browser caret`);
+
+    ctrl.dispose();
+  }
+});
