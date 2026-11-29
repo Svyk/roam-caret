@@ -1418,6 +1418,7 @@ function installWakeListeners(e) {
   const win = doc.defaultView || window;
   const onActivity = /* @__PURE__ */ __name(() => e.markActivity(), "onActivity");
   const onCaretActivity = /* @__PURE__ */ __name(() => {
+    e._frameClip = undefined;
     if (e.lastActive || e.measurer?.latest?.()) {
       e.markActivity();
     } else if (e.torchEngineActive) {
@@ -1431,6 +1432,7 @@ function installWakeListeners(e) {
     e.wakeTorch();
   }, "onMouseMove");
   const onFocusChange = /* @__PURE__ */ __name(() => {
+    e._keyHost = null;
     e._lastPrintableKey = "";
     e._lastPrintableKeyT = 0;
     e._lastPrintableKeyEl = null;
@@ -1440,7 +1442,16 @@ function installWakeListeners(e) {
   }, "onFocusChange");
   const onKeyDown = /* @__PURE__ */ __name((ev) => {
     const host = doc.activeElement;
-    const inHost = isCaretHost(host);
+    let inHost;
+    if (host && host === e._keyHost) {
+      inHost = isTextTarget(host);
+    } else if (isCaretHost(host)) {
+      e._keyHost = host;
+      inHost = true;
+    } else {
+      e._keyHost = null;
+      inHost = false;
+    }
     if (inHost || e.lastActive) e.markActivity();
     else if (e.torchEngineActive) e.wakeTorch();
     if (!inHost) return;
@@ -1882,6 +1893,8 @@ var CursorEngine = class {
     this._beforeFrame = null;
     this._inFrame = false;
     this._frameClip = undefined;
+    this._frameClipAt = 0;
+    this._keyHost = null;
     this._detach = [];
   }
   /** Optional pre-frame hook (canvas follower flushes pending measure before draw). */
@@ -2594,7 +2607,8 @@ var CursorEngine = class {
       if (!this.active) return;
       if ((this._canvasGear || "hot") === "hot") {
         const n = performance.now();
-        if (n - (this._lastHotFrameT || 0) < 14) {
+        const followerDirty = !!this._beforeFrame?.hasPending?.();
+        if (!followerDirty && n - (this._lastHotFrameT || 0) < 14) {
           this.canvasRaf = requestAnimationFrame(tick);
           return;
         }
@@ -2639,7 +2653,11 @@ var CursorEngine = class {
     this._suspendCleared = false;
     ensureCanvas(this);
     this._inFrame = true;
-    this._frameClip = undefined;
+    // Reuse a clip freshly read by the follower's flush right before this frame
+    // (e.g. selectionchange wake or settle); drop anything older than one frame.
+    if (this._frameClip !== undefined && performance.now() - (this._frameClipAt || 0) > 20) {
+      this._frameClip = undefined;
+    }
     try {
       this._beforeFrame?.();
       const r = this._frameClip !== undefined ? this._frameClip : currentClipRect(this);
@@ -2763,6 +2781,8 @@ var CursorEngine = class {
     this._beforeFrame = null;
     this._inFrame = false;
     this._frameClip = undefined;
+    this._frameClipAt = 0;
+    this._keyHost = null;
     stopTorch(this);
     for (const detach of this._detach) {
       try {

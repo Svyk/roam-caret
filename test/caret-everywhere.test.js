@@ -3228,9 +3228,18 @@ test("D2: stackingZIndex counts static flex/grid items with z-index in lite, can
 test("D4: readonly and disabled fields are not caret hosts, and a field becoming readonly while focused stops painting and restores caret-color and selection", () => {
   assert.equal(isTextTarget({ tagName: "INPUT", type: "text", readOnly: true }), false);
   assert.equal(isTextTarget({ tagName: "INPUT", type: "text", disabled: true }), false);
-  assert.equal(isTextTarget({ tagName: "TEXTAREA", hasAttribute: (a) => a === "readonly" }), false);
-  assert.equal(isTextTarget({ tagName: "TEXTAREA", hasAttribute: (a) => a === "disabled" }), false);
-  assert.equal(isTextTarget({ tagName: "INPUT", type: "text", matches: (s) => s === ":disabled" }), false);
+  assert.equal(isTextTarget({ tagName: "TEXTAREA", readOnly: true }), false);
+  assert.equal(isTextTarget({ tagName: "TEXTAREA", disabled: true }), false);
+  // Property-only check on the hot path: never calls hasAttribute or matches.
+  let domQueries = 0;
+  assert.equal(isTextTarget({
+    tagName: "TEXTAREA",
+    readOnly: false,
+    disabled: false,
+    hasAttribute: () => { domQueries += 1; return false; },
+    matches: () => { domQueries += 1; return false; },
+  }), true);
+  assert.equal(domQueries, 0, "isTextTarget uses property reads, never hasAttribute or matches");
 
   for (const mode of ["native", "lite", "canvas"]) {
     const env = createFakeEnv();
@@ -3288,6 +3297,7 @@ test("D10: canvas mode draws a keystroke in the same frame as the measure with 1
   // Strict FIFO rAF queue shared by both windowRef (follower) and globalThis (CursorEngine).
   let nextId = 1;
   const queue = new Map();
+  const cancelled = new Set();
   const enqueue = (fn) => {
     const id = nextId++;
     queue.set(id, fn);
@@ -3295,13 +3305,15 @@ test("D10: canvas mode draws a keystroke in the same frame as the measure with 1
   };
   const cancel = (id) => {
     queue.delete(id);
+    cancelled.add(id);
   };
-  const runOneFrame = () => {
-    nowMs += 16;
+  const runOneFrame = (stepMs = 16) => {
+    nowMs += stepMs;
     const entries = [...queue.entries()];
     queue.clear();
+    cancelled.clear();
     for (const [id, fn] of entries) {
-      if (!queue.has(id)) fn();
+      if (!cancelled.has(id)) fn();
     }
   };
 
@@ -3444,6 +3456,38 @@ test("D10: canvas mode draws a keystroke in the same frame as the measure with 1
     assert.equal(drawnX.length, 1, "parked wake: 1 draw");
     assert.equal(drawnX[0], 136, "parked wake: drawn x matches measured x in the same frame");
     assert.equal(scrollerReads, 1, "parked wake: 1 scroller clip read");
+
+    // F8 (120 Hz): a keystroke arriving 8.33ms after the previous hot frame still draws
+    // on Vsync 1 with 1 measure and 1 scroller clip read (no double clip read on Vsync 2).
+    measureCount = 0;
+    scrollerReads = 0;
+    drawnX.length = 0;
+    env.fireWin("keydown", { key: "d", target: block });
+    block.value = "abcd";
+    block.selectionStart = 4;
+    block.selectionEnd = 4;
+    env.fireDoc("input", { target: block });
+    runOneFrame(8.33);
+    assert.equal(measureCount, 1, "120 Hz vsync 1: 1 measure");
+    assert.equal(drawnX[0], 148, "120 Hz vsync 1: drawn x matches measured x immediately");
+    assert.equal(scrollerReads, 1, "120 Hz vsync 1: 1 scroller clip read");
+    runOneFrame(8.34);
+    assert.equal(scrollerReads, 1, "120 Hz vsync 2: no redundant scroller clip read");
+
+    // F8 (selectionchange wake from parked): even when follower flushes ahead of engine.frame(),
+    // engine reuses _frameClip instead of reading the clip chain a second time.
+    nowMs += 2000;
+    runOneFrame();
+    runOneFrame();
+    assert.equal(engine._parked, true, "engine parked again");
+    measureCount = 0;
+    scrollerReads = 0;
+    block.selectionStart = 1;
+    block.selectionEnd = 1;
+    env.fireDoc("selectionchange", {});
+    runOneFrame();
+    assert.equal(measureCount, 1, "selectionchange wake: 1 measure");
+    assert.equal(scrollerReads, 1, "selectionchange wake: 1 scroller clip read");
 
     follower.dispose();
     engine.stop();
@@ -3609,4 +3653,177 @@ test("C6 diagnostics: outcome recorder tracks up to 8 distinct field outcomes an
 
     ctrl.dispose();
   }
+});
+
+test("H2: per-key DOM call counts stay within budget in browser, lite, and canvas modes", () => {
+  const results = {};
+
+  for (const mode of ["browser", "lite", "canvas"]) {
+    const env = createFakeEnv();
+    let nowMs = 1000;
+    const origNow = performance.now;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCaf = globalThis.cancelAnimationFrame;
+
+    let nextId = 1;
+    const queue = new Map();
+    const cancelled = new Set();
+    const enqueue = (fn) => { const id = nextId++; queue.set(id, fn); return id; };
+    const cancel = (id) => { queue.delete(id); cancelled.add(id); };
+    const runFrame = () => {
+      nowMs += 16;
+      const entries = [...queue.entries()];
+      queue.clear();
+      cancelled.clear();
+      for (const [id, fn] of entries) {
+        if (!cancelled.has(id)) fn();
+      }
+    };
+    env.win.requestAnimationFrame = enqueue;
+    env.win.cancelAnimationFrame = cancel;
+    env.win.performance = { now: () => nowMs };
+    globalThis.requestAnimationFrame = enqueue;
+    globalThis.cancelAnimationFrame = cancel;
+    performance.now = () => nowMs;
+
+    try {
+      const counts = {
+        hasAttribute: 0,
+        matches: 0,
+        getAttribute: 0,
+        closest: 0,
+        elementFromPoint: 0,
+        getRootNode: 0,
+        getBoundingClientRect: 0,
+      };
+      const instrument = (node) => {
+        if (!node || typeof node !== "object") return node;
+        for (const fnName of ["hasAttribute", "matches", "getAttribute", "closest", "getRootNode", "getBoundingClientRect"]) {
+          const orig = typeof node[fnName] === "function" ? node[fnName].bind(node) : null;
+          node[fnName] = (...args) => {
+            counts[fnName] += 1;
+            return orig ? orig(...args) : (fnName === "getRootNode" ? env.doc : fnName === "getBoundingClientRect" ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 } : null);
+          };
+        }
+        return node;
+      };
+      const origCreate = env.doc.createElement.bind(env.doc);
+      env.doc.createElement = (tag) => instrument(origCreate(tag));
+
+      // Plain dialog textarea (matches the live benchmark: .bp3-dialog with bp3-overlay-open on body).
+      env.body.classList.add("bp3-overlay-open");
+      const dialog = instrument(makeChainNode({
+        className: "bp3-dialog",
+        parent: env.body,
+        box: { left: 200, top: 100, right: 700, bottom: 500, width: 500, height: 400 },
+      }));
+      env.styles.set(dialog, { position: "relative", zIndex: "1000", overflowX: "auto", overflowY: "auto" });
+      const field = instrument(makeField({
+        tagName: "TEXTAREA",
+        parent: dialog,
+        doc: env.doc,
+        box: { left: 220, top: 140, width: 460, height: 120 },
+      }));
+      field.value = "hello";
+      field.selectionStart = 5;
+      field.selectionEnd = 5;
+      env.doc.elementFromPoint = () => {
+        counts.elementFromPoint += 1;
+        return field;
+      };
+
+      const measurer = createCaretMeasurer({ doc: env.doc, win: env.win });
+      const settings = mode === "browser"
+        ? { ...DEFAULTS, cursorStyle: "Line", glow: false }
+        : mode === "lite"
+          ? { ...DEFAULTS, cursorStyle: "Box", glow: true }
+          : { ...DEFAULTS, cursorStyle: "Box", smoothEnabled: true, blinkingEnabled: false };
+
+      let engine = null;
+      let ctrl;
+      if (mode === "browser") {
+        ctrl = installNativeCaret({ doc: env.doc, win: env.win, getSettings: () => settings });
+      } else if (mode === "lite") {
+        ctrl = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+      } else {
+        engine = new CursorEngine({ settings, doc: env.doc, measurer });
+        engine.start();
+        ctrl = installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+      }
+
+      // Focus and let settle finish.
+      env.doc.activeElement = field;
+      env.fireDoc("focusin", { target: field });
+      for (let i = 0; i < 6; i += 1) runFrame();
+
+      // Reset counts, then simulate one full keystroke (keydown -> input -> selectionchange -> rAF -> keyup).
+      for (const k of Object.keys(counts)) counts[k] = 0;
+      env.fireWin("keydown", { key: "a", target: field });
+      field.value = "helloa";
+      field.selectionStart = 6;
+      field.selectionEnd = 6;
+      env.fireDoc("input", { target: field, isTrusted: true });
+      env.fireDoc("selectionchange", {});
+      runFrame();
+      env.fireDoc("keyup", { key: "a", target: field, isTrusted: true });
+
+      results[mode] = { ...counts };
+
+      assert.equal(counts.hasAttribute, 0, `${mode}: hasAttribute must be 0`);
+      assert.equal(counts.matches, 0, `${mode}: matches must be 0`);
+      assert.ok(counts.getAttribute <= 2, `${mode}: getAttribute (${counts.getAttribute}) <= 2`);
+      assert.ok(counts.closest <= 4, `${mode}: closest (${counts.closest}) <= 4`);
+      assert.equal(counts.getRootNode, 0, `${mode}: getRootNode must be 0 per key`);
+      if (mode === "browser") {
+        assert.equal(counts.elementFromPoint, 0, "browser: elementFromPoint must be 0");
+        assert.equal(counts.getBoundingClientRect, 0, "browser: getBoundingClientRect must be 0");
+      } else if (mode === "lite") {
+        assert.equal(counts.elementFromPoint, 1, "lite: elementFromPoint must be 1");
+        assert.ok(counts.getBoundingClientRect <= 2, `lite: getBoundingClientRect (${counts.getBoundingClientRect}) <= 2`);
+      } else {
+        assert.equal(counts.elementFromPoint, 1, "canvas: elementFromPoint must be 1");
+        assert.ok(counts.getBoundingClientRect <= 6, `canvas: getBoundingClientRect (${counts.getBoundingClientRect}) <= 6`);
+      }
+
+      ctrl.dispose();
+      engine?.stop();
+      measurer.dispose();
+    } finally {
+      performance.now = origNow;
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCaf;
+    }
+  }
+  assert.ok(results.lite && results.canvas && results.browser);
+});
+
+test("F5: a block that becomes readonly while focused and later unlocks repaints on click at the same offset", () => {
+  const env = createFakeEnv();
+  const raf = rafQueue(env.win);
+  const measurer = makeMeasurer(env);
+  const settings = { ...DEFAULTS, hideNativeCaret: true };
+  const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+
+  const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+  block.value = "hello";
+  block.selectionStart = 2;
+  block.selectionEnd = 2;
+  env.doc.activeElement = block;
+  env.fireDoc("focusin", { target: block });
+  raf.flush();
+  assert.notEqual(lite.overlay.style.display, "none", "initial editable block paints");
+
+  // Lock readonly while focused -> hides custom caret and does NOT remember target.
+  block.readOnly = true;
+  lite.refresh();
+  assert.equal(lite.overlay.style.display, "none", "readonly hides custom caret");
+
+  // Unlock readonly while still focused and click at the exact same offset -> must repaint!
+  block.readOnly = false;
+  env.fireDoc("mouseup", { target: block, isTrusted: true });
+  raf.flush();
+  assert.notEqual(lite.overlay.style.display, "none", "unlocked block repaints on click at same offset");
+  assert.equal(block.style.getPropertyValue("caret-color"), "transparent", "native caret hidden only while custom caret paints");
+
+  lite.dispose();
 });

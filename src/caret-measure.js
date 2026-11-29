@@ -162,28 +162,14 @@ export const MIRROR_PROPERTIES = Object.freeze([
   "direction",
 ]);
 
-function isNonEditableControl(element) {
-  if (element.readOnly === true || element.disabled === true) return true;
-  if (typeof element.hasAttribute === "function") {
-    if (element.hasAttribute("readonly") || element.hasAttribute("disabled")) return true;
-  }
-  if (typeof element.matches === "function") {
-    try {
-      if (element.matches(":disabled")) return true;
-    } catch {
-    }
-  }
-  return false;
-}
-
 export function isTextTarget(element) {
   if (!element || !element.tagName) return false;
-  if (isNonEditableControl(element)) return false;
+  if (element.readOnly === true || element.disabled === true) return false;
   if (element.tagName === "TEXTAREA") return true;
   if (element.tagName !== "INPUT") return false;
-  const raw = element.getAttribute?.("type") ?? element.type ?? "text";
-  const type = (String(raw || "") || "text").toLowerCase();
-  return ["text", "search", "url", "tel"].includes(type);
+  const raw = element.type || element.getAttribute?.("type") || "text";
+  const type = String(raw).toLowerCase();
+  return type === "text" || type === "search" || type === "url" || type === "tel";
 }
 
 export function isSkippedHost(el) {
@@ -321,12 +307,12 @@ function inlineProp(el, name) {
   return st[camel] || "";
 }
 
+const NO_ANCESTOR_SCALE = Object.freeze({ sx: 1, sy: 1, known: false });
+
 // Inline transforms only: Plexus writes the world and the editor that way.
 // No computed style, so a keystroke does not restyle the board.
-function plexusScale(el) {
-  const world = el?.closest?.(".pxd-world") || null;
-  const editor = el?.closest?.(".pxd-item__editor") || null;
-  if (!world && !editor) return { sx: 1, sy: 1, known: false };
+function plexusScaleFrom(world, editor) {
+  if (!world && !editor) return NO_ANCESTOR_SCALE;
   let sx = 1;
   let sy = 1;
   for (const node of [editor, world]) {
@@ -411,8 +397,12 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   const windowRef = win || documentRef?.defaultView || globalThis;
   const subscribers = new Set();
   let cachedEl = null;
-  let cachedFont = "";
-  let cachedSize = null;
+  let cachedFontSize = "";
+  let cachedLineHeight = "";
+  let cachedOffsetW = -1;
+  let cachedClientW = -1;
+  let cachedWorld = null;
+  let cachedEditor = null;
   let metrics = null;
   let latestRect = null;
   let markerHeight = "";
@@ -478,8 +468,12 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
 
   const invalidate = () => {
     cachedEl = null;
-    cachedFont = "";
-    cachedSize = null;
+    cachedFontSize = "";
+    cachedLineHeight = "";
+    cachedOffsetW = -1;
+    cachedClientW = -1;
+    cachedWorld = null;
+    cachedEditor = null;
     metrics = null;
   };
 
@@ -554,6 +548,8 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     if (computedStyle.wordBreak) style.wordBreak = computedStyle.wordBreak;
     metrics.singleLine = el.tagName === "INPUT";
     style.whiteSpace = metrics.singleLine ? "pre" : "pre-wrap";
+    cachedWorld = el?.closest?.(".pxd-world") || null;
+    cachedEditor = el?.closest?.(".pxd-item__editor") || null;
     cachedEl = el;
   };
 
@@ -564,17 +560,20 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     marker.style.height = nextMarkerHeight;
   };
 
-  const measure = (el) => {
+  const measure = (el, opts) => {
     if (disposed) return null;
-    if (!isTextTarget(el) || isSkippedHost(el)) return null;
+    if (!opts?.verified && (!isTextTarget(el) || isSkippedHost(el))) return null;
 
     // Inline font and line-height are a style-attribute read, not a layout.
     // A counter-scaled card changes them without changing width.
-    const fontStamp = `${inlineProp(el, "font-size")}|${inlineProp(el, "line-height")}`;
-    if (el !== cachedEl || fontStamp !== cachedFont) {
+    const fontSizeInline = inlineProp(el, "font-size");
+    const lineHeightInline = inlineProp(el, "line-height");
+    if (el !== cachedEl || fontSizeInline !== cachedFontSize || lineHeightInline !== cachedLineHeight) {
       applyHostStyle(el);
-      cachedFont = fontStamp;
-      cachedSize = null;
+      cachedFontSize = fontSizeInline;
+      cachedLineHeight = lineHeightInline;
+      cachedOffsetW = -1;
+      cachedClientW = -1;
     }
 
     const value = el.value ?? "";
@@ -660,14 +659,17 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     // style again and reads the mirror once more, so a resize rewraps in this frame.
     let geom = readGeom();
     // Width or scrollbar gutter rewraps the mirror. Height alone does not.
-    const sizeStamp = `${Math.round(geom.offsetW)}x${Math.round(geom.clientW)}`;
-    if (cachedSize != null && sizeStamp !== cachedSize) {
+    const nextOffsetW = Math.round(geom.offsetW);
+    const nextClientW = Math.round(geom.clientW);
+    if (cachedOffsetW >= 0 && (nextOffsetW !== cachedOffsetW || nextClientW !== cachedClientW)) {
       applyHostStyle(el);
-      cachedFont = fontStamp;
+      cachedFontSize = fontSizeInline;
+      cachedLineHeight = lineHeightInline;
       syncMarkerHeight();
       geom = readGeom();
     }
-    cachedSize = `${Math.round(geom.offsetW)}x${Math.round(geom.clientW)}`;
+    cachedOffsetW = Math.round(geom.offsetW);
+    cachedClientW = Math.round(geom.clientW);
 
     const contentRight = geom.lineClient > 0
       ? geom.lineOrigin + geom.lineClient
@@ -692,7 +694,11 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
           direction: metrics.direction,
         });
     const line = caretLine(metrics, geom.offsetH);
-    const ancestor = plexusScale(el);
+    if ((cachedWorld && cachedWorld.isConnected === false) || (cachedEditor && cachedEditor.isConnected === false)) {
+      cachedWorld = el?.closest?.(".pxd-world") || null;
+      cachedEditor = el?.closest?.(".pxd-item__editor") || null;
+    }
+    const ancestor = plexusScaleFrom(cachedWorld, cachedEditor);
     const rect = {
       ...projectCaretRect({
         box: geom.box,
@@ -757,6 +763,8 @@ export function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       disposed = true;
       subscribers.clear();
       cachedEl = null;
+      cachedWorld = null;
+      cachedEditor = null;
       metrics = null;
       latestRect = null;
       caretRange = null;

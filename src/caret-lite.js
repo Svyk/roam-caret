@@ -10,12 +10,7 @@ function isPasswordField(el) {
 }
 
 function isReadOnlyOrDisabledField(el) {
-  if (!el) return false;
-  if (el.readOnly === true || el.disabled === true) return true;
-  if (typeof el.hasAttribute === "function") {
-    if (el.hasAttribute("readonly") || el.hasAttribute("disabled")) return true;
-  }
-  return matchesSafe(el, ":disabled");
+  return !!el && (el.readOnly === true || el.disabled === true);
 }
 
 export const DIAG_REASONS = Object.freeze({
@@ -120,8 +115,9 @@ export function classifyNonHost(el, doc) {
 export function createOutcomeRecorder() {
   const elIds = new WeakMap();
   let nextId = 1;
-  let lastSig = "";
   let lastElId = 0;
+  let lastCaret = "";
+  let lastReason = "";
   let current = null;
   const recent = [];
 
@@ -137,10 +133,10 @@ export function createOutcomeRecorder() {
 
   const record = (el, caret, reason, doc) => {
     const id = idOf(el);
-    const sig = `${id}|${caret}|${reason}`;
-    if (sig === lastSig) return;
-    lastSig = sig;
+    if (id === lastElId && caret === lastCaret && reason === lastReason) return;
     lastElId = id;
+    lastCaret = caret;
+    lastReason = reason;
     const field = describeField(el, doc);
     const inChat = field ? isChatField(el) : false;
     const at = Date.now();
@@ -249,9 +245,7 @@ export function topLayerAncestor(el) {
 // Settings, Roam Depot, the Studio, other extensions' dialogs and panels.
 // No layout read here; paint() rejects a zero-size box against the measure.
 export function isCaretHost(el) {
-  if (!isTextTarget(el) || isPasswordField(el)) return false;
-  if (isSkippedHost(el)) return false;
-  return true;
+  return isTextTarget(el) && !isSkippedHost(el);
 }
 
 // Hosts whose browser caret is hidden by extension.css whenever body carries
@@ -275,6 +269,17 @@ function hasPopoverAttribute(node) {
   if (typeof node.hasAttribute === "function") return !!node.hasAttribute("popover");
   if (typeof node.getAttribute === "function") return node.getAttribute("popover") !== null;
   return typeof node.popover === "string";
+}
+
+function isCoveredByPanelCached(doc, topLayerNode, inStudio, inModal) {
+  const classes = doc?.body?.classList;
+  if (!classes) return false;
+  const studioOpen = classes.contains(STUDIO_OPEN_CLASS);
+  const modalOpen = classes.contains(MODAL_OPEN_CLASS);
+  if (!studioOpen && !modalOpen) return false;
+  if (isInnerTopLayer(topLayerNode, doc)) return false;
+  if (studioOpen) return !inStudio;
+  return !inModal;
 }
 
 // The Studio and a Blueprint modal (Roam's Settings, the palette) cover the
@@ -431,16 +436,24 @@ function withOpacity(color, settings) {
   return opacity < 1 ? hexToRgba(color, opacity) : color;
 }
 
+function caretHexForTheme(settings, dark) {
+  return dark ? settings?.colorDark || "" : settings?.colorLight || "";
+}
+
 function caretHexFor(settings, doc) {
-  return isRoamDark(doc) ? settings?.colorDark || "" : settings?.colorLight || "";
+  return caretHexForTheme(settings, isRoamDark(doc));
+}
+
+function selectionHighlightColorForTheme(settings, dark) {
+  const caretHex = caretHexForTheme(settings, dark);
+  const hex = settings?.selectionColorEnabled
+    ? (dark ? settings?.selectionColorDark || caretHex : settings?.selectionColorLight || caretHex)
+    : caretHex;
+  return withOpacity(hex, settings);
 }
 
 function selectionHighlightColor(settings, doc) {
-  const caretHex = caretHexFor(settings, doc);
-  const hex = settings?.selectionColorEnabled
-    ? (isRoamDark(doc) ? settings?.selectionColorDark || caretHex : settings?.selectionColorLight || caretHex)
-    : caretHex;
-  return withOpacity(hex, settings);
+  return selectionHighlightColorForTheme(settings, isRoamDark(doc));
 }
 
 function hasCommandPaletteElement(node) {
@@ -478,34 +491,22 @@ function clampInside(value, min, max) {
   return Math.min(hi, Math.max(lo, value));
 }
 
-function caretProbePoint(rect) {
-  let x = rect.x + (rect.width || 0) / 2;
-  let y = rect.y + (rect.height || 0) / 2;
-  const box = rect.box;
-  if (box) {
-    const right = box.right ?? box.left + box.width;
-    const bottom = box.bottom ?? box.top + box.height;
-    x = clampInside(x, box.left, right);
-    y = clampInside(y, box.top, bottom);
-  }
-  return { x, y };
-}
-
-// One hit-test per caret update, on the field's own root (Document or ShadowRoot).
-// Treated as covered when the top element is neither the field nor inside it,
-// or when the point falls outside the viewport (null).
-function isOccludedAtPoint(el, x, y, fallbackDoc) {
+function resolveHitRoot(el, fallbackDoc) {
   let root = null;
   try {
     root = typeof el?.getRootNode === "function" ? el.getRootNode() : null;
   } catch {
     root = null;
   }
-  const hitRoot = typeof root?.elementFromPoint === "function"
-    ? root
-    : typeof fallbackDoc?.elementFromPoint === "function"
-      ? fallbackDoc
-      : null;
+  if (typeof root?.elementFromPoint === "function") return root;
+  return typeof fallbackDoc?.elementFromPoint === "function" ? fallbackDoc : null;
+}
+
+// One hit-test per caret update, on the field's own root (Document or ShadowRoot)
+// resolved once when the field is focused.
+// Treated as covered when the top element is neither the field nor inside it,
+// or when the point falls outside the viewport (null).
+function isOccludedAtPoint(el, x, y, hitRoot) {
   if (!hitRoot) return false;
   if (!Number.isFinite(x) || !Number.isFinite(y)) return true;
   let hit;
@@ -631,13 +632,15 @@ function sameSize(a, b) {
 // colour change, never per key, and cleared on blur and unload.
 function createSelectionPainter() {
   let host = null;
-  let key = "";
+  let lastColor = "";
+  let lastTextColor = "";
 
   const clear = () => {
     const el = host;
     if (!el) return;
     host = null;
-    key = "";
+    lastColor = "";
+    lastTextColor = "";
     try {
       el.classList?.remove(SELECTION_CLASS);
       el.style.removeProperty(SELECTION_BG);
@@ -651,15 +654,15 @@ function createSelectionPainter() {
       clear();
       return;
     }
-    const next = `${color}|${textColor}`;
-    if (el === host && next === key) return;
+    if (el === host && color === lastColor && textColor === lastTextColor) return;
     if (host && host !== el) clear();
     try {
       el.style.setProperty(SELECTION_BG, color);
       el.style.setProperty(SELECTION_TEXT, glyphColorOn(color, textColor));
       el.classList?.add(SELECTION_CLASS);
       host = el;
-      key = next;
+      lastColor = color;
+      lastTextColor = textColor;
     } catch {
     }
   };
@@ -1117,7 +1120,10 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
       if ("_clipChainFor" in engine) engine._clipChainFor = null;
     }
     const clip = engine.getClipRect(el);
-    if (engine._inFrame || engine.canvasRaf) engine._frameClip = clip;
+    if (engine._inFrame || engine.canvasRaf) {
+      engine._frameClip = clip;
+      engine._frameClipAt = typeof performance?.now === "function" ? performance.now() : Date.now();
+    }
     return clip;
   };
 
@@ -1209,6 +1215,8 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
   };
 }
 
+const VERIFIED_MEASURE_OPTS = Object.freeze({ verified: true });
+
 export function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, painter, recorder } = {}) {
   const documentRef = doc || globalThis.document;
   const windowRef = win || documentRef?.defaultView || globalThis;
@@ -1217,7 +1225,9 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   let active = null;
   let disposed = false;
   let lastEl = null;
-  let lastSig = "";
+  let lastLen = -1;
+  let lastStart = -1;
+  let lastEnd = -1;
   let frame = 0;
   let framePing = false;
   let dirty = false;
@@ -1232,25 +1242,30 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   let occludedPoint = null;
   let measuredColorEl = null;
   let measuredColor = "";
+  const showOpts = { ping: false, focusPulse: false, clip: undefined };
 
   const perf = windowRef?.performance || globalThis.performance;
   const now = typeof perf?.now === "function" ? () => perf.now() : null;
 
   const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
 
-  const computeSig = (el) => {
-    if (!el) return "";
-    return [el.value?.length, el.selectionStart, el.selectionEnd].join("\0");
-  };
-
   const rememberTarget = (el) => {
     lastEl = el;
-    lastSig = computeSig(el);
+    lastLen = el?.value?.length ?? -1;
+    lastStart = el?.selectionStart ?? -1;
+    lastEnd = el?.selectionEnd ?? -1;
   };
+
+  const sameTargetSig = (el) =>
+    (el?.value?.length ?? -1) === lastLen
+    && (el?.selectionStart ?? -1) === lastStart
+    && (el?.selectionEnd ?? -1) === lastEnd;
 
   const clearRemembered = () => {
     lastEl = null;
-    lastSig = "";
+    lastLen = -1;
+    lastStart = -1;
+    lastEnd = -1;
   };
 
   const readSettings = () => {
@@ -1349,16 +1364,23 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     return isInnerTopLayer(top, documentRef) ? top : null;
   };
 
-  // Palette and top-layer membership, read once per focused host (no style read,
-  // so a block covered by a panel or palette is never measured).
+  // Palette, panel, top-layer, and hit-root membership, read once per
+  // focused host (no style read, so a block covered by a panel or palette is
+  // never measured, and keystrokes do zero getRootNode calls).
   let contextFor = null;
   let layerInPalette = false;
+  let layerInStudio = false;
+  let layerInModal = false;
   let layerTop = null;
+  let layerHitRoot = null;
   const resolveHostContext = (el) => {
     if (el === contextFor) return;
     contextFor = el;
     layerInPalette = !!el.closest?.(IN_PALETTE_SELECTOR);
+    layerInStudio = !!el.closest?.(STUDIO_SELECTOR);
+    layerInModal = layerInPalette || !!el.closest?.(IN_MODAL_SELECTOR);
     layerTop = innerTopLayer(el);
+    layerHitRoot = resolveHitRoot(el, documentRef);
   };
 
   // Stacking, read once per focused host after the measure's layout, so the
@@ -1458,7 +1480,10 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   const resetHostCaches = () => {
     contextFor = null;
     layerInPalette = false;
+    layerInStudio = false;
+    layerInModal = false;
     layerTop = null;
+    layerHitRoot = null;
     layerFor = null;
     clipFor = null;
     clipChain = [];
@@ -1497,14 +1522,14 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       stopSettle();
       hide();
       selection.clear();
-      rememberTarget(target);
+      clearRemembered();
       outcomes.recordNonHost(target && target.isConnected !== false ? target : null, documentRef);
       return;
     }
     resolveHostContext(target);
     // Hidden because covered by a panel/modal or because the command palette
     // is open: one recoverable state. Keep settle alive and never cache lastSig.
-    const covered = coveredByPanel(target, documentRef, layerTop);
+    const covered = isCoveredByPanelCached(documentRef, layerTop, layerInStudio, layerInModal);
     let blockedByPalette = false;
     if (!covered && !layerTop && paletteOpen && !layerInPalette) {
       if (paletteTrustQuery) paletteOpen = readPaletteOpen();
@@ -1519,9 +1544,10 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       outcomes.record(target, "none", covered ? DIAG_REASONS.COVERED_PANEL : DIAG_REASONS.PALETTE_OPEN, documentRef);
       return;
     }
-    const color = caretColor();
-    const selColor = selectionColor();
-    lastDark = isRoamDark(documentRef);
+    const dark = isRoamDark(documentRef);
+    lastDark = dark;
+    const color = caretHexForTheme(settings, dark);
+    const selColor = selectionHighlightColorForTheme(settings, dark);
     if (hasRangeSelection(target)) {
       active = target;
       blockedTarget = null;
@@ -1549,7 +1575,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     blockedTarget = null;
     active = target;
     follow(target);
-    const rect = measurer.measure(target);
+    const rect = measurer.measure(target, VERIFIED_MEASURE_OPTS);
     followedBox = rect?.box || null;
     if (rect?.color) {
       measuredColorEl = target;
@@ -1571,10 +1597,17 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
     let hitCovered = false;
     if (!hidden) {
-      const pt = caretProbePoint(rect);
-      hitCovered = isOccludedAtPoint(target, pt.x, pt.y, documentRef);
+      let probeX = rect.x + (rect.width || 0) / 2;
+      let probeY = rect.y + (rect.height || 0) / 2;
+      if (box) {
+        const right = box.right ?? box.left + box.width;
+        const bottom = box.bottom ?? box.top + box.height;
+        probeX = clampInside(probeX, box.left, right);
+        probeY = clampInside(probeY, box.top, bottom);
+      }
+      hitCovered = isOccludedAtPoint(target, probeX, probeY, layerHitRoot);
       occluded = hitCovered;
-      occludedPoint = hitCovered ? pt : null;
+      occludedPoint = hitCovered ? { x: probeX, y: probeY } : null;
       if (hitCovered) hidden = true;
     } else {
       occluded = false;
@@ -1593,7 +1626,10 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       }
     } else {
       const layer = resolveLayer(target);
-      if (painter.show(rect, target, color, layer, settings, { ping, focusPulse, clip: clipRect })) {
+      showOpts.ping = ping;
+      showOpts.focusPulse = focusPulse;
+      showOpts.clip = clipRect;
+      if (painter.show(rect, target, color, layer, settings, showOpts)) {
         painted = true;
         focusPulse = false;
         restoreFallbackCaret();
@@ -1660,6 +1696,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
     flush();
   };
+  flushPending.hasPending = () => !disposed && !!frame && dirty;
 
   painter.bindBeforeFrame?.(flushPending);
 
@@ -1791,7 +1828,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         return;
       }
       resolveHostContext(target);
-      if (coveredByPanel(target, documentRef, layerTop)) return;
+      if (isCoveredByPanelCached(documentRef, layerTop, layerInStudio, layerInModal)) return;
       if (!layerTop && paletteOpen && !layerInPalette) {
         if (paletteTrustQuery) paletteOpen = readPaletteOpen();
         if (paletteOpen) return;
@@ -1810,7 +1847,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       return;
     }
     if (sameBox(followed.getBoundingClientRect(), followedBox)) {
-      if (occluded && occludedPoint && !isOccludedAtPoint(followed, occludedPoint.x, occludedPoint.y, documentRef)) {
+      if (occluded && occludedPoint && !isOccludedAtPoint(followed, occludedPoint.x, occludedPoint.y, layerHitRoot || resolveHitRoot(followed, documentRef))) {
         settleStable = 0;
         measureAndApply(followed, false);
         return;
@@ -1904,7 +1941,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       return;
     }
     const target = documentRef.activeElement;
-    if (target === lastEl && isCaretHost(target) && computeSig(target) === lastSig && !blockedTarget) {
+    if (target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
       if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }

@@ -1623,27 +1623,14 @@ function endOfLineMarker({
   }
   return { left, top };
 }
-function isNonEditableControl(element) {
-  if (element.readOnly === true || element.disabled === true) return true;
-  if (typeof element.hasAttribute === "function") {
-    if (element.hasAttribute("readonly") || element.hasAttribute("disabled")) return true;
-  }
-  if (typeof element.matches === "function") {
-    try {
-      if (element.matches(":disabled")) return true;
-    } catch {
-    }
-  }
-  return false;
-}
 function isTextTarget(element) {
   if (!element || !element.tagName) return false;
-  if (isNonEditableControl(element)) return false;
+  if (element.readOnly === true || element.disabled === true) return false;
   if (element.tagName === "TEXTAREA") return true;
   if (element.tagName !== "INPUT") return false;
-  const raw = element.getAttribute?.("type") ?? element.type ?? "text";
-  const type = (String(raw || "") || "text").toLowerCase();
-  return ["text", "search", "url", "tel"].includes(type);
+  const raw = element.type || element.getAttribute?.("type") || "text";
+  const type = String(raw).toLowerCase();
+  return type === "text" || type === "search" || type === "url" || type === "tel";
 }
 function isSkippedHost(el) {
   return !!el?.closest?.(SKIP_HOST_SELECTOR);
@@ -1760,10 +1747,8 @@ function inlineProp(el, name) {
   const camel = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
   return st[camel] || "";
 }
-function plexusScale(el) {
-  const world = el?.closest?.(".pxd-world") || null;
-  const editor = el?.closest?.(".pxd-item__editor") || null;
-  if (!world && !editor) return { sx: 1, sy: 1, known: false };
+function plexusScaleFrom(world, editor) {
+  if (!world && !editor) return NO_ANCESTOR_SCALE;
   let sx = 1;
   let sy = 1;
   for (const node of [editor, world]) {
@@ -1839,8 +1824,12 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   const windowRef = win || documentRef?.defaultView || globalThis;
   const subscribers = /* @__PURE__ */ new Set();
   let cachedEl = null;
-  let cachedFont = "";
-  let cachedSize = null;
+  let cachedFontSize = "";
+  let cachedLineHeight = "";
+  let cachedOffsetW = -1;
+  let cachedClientW = -1;
+  let cachedWorld = null;
+  let cachedEditor = null;
   let metrics = null;
   let latestRect = null;
   let markerHeight = "";
@@ -1893,8 +1882,12 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
   else parent.append(mirror);
   const invalidate = () => {
     cachedEl = null;
-    cachedFont = "";
-    cachedSize = null;
+    cachedFontSize = "";
+    cachedLineHeight = "";
+    cachedOffsetW = -1;
+    cachedClientW = -1;
+    cachedWorld = null;
+    cachedEditor = null;
     metrics = null;
   };
   const themeListeners = [];
@@ -1952,6 +1945,8 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     if (computedStyle.wordBreak) style.wordBreak = computedStyle.wordBreak;
     metrics.singleLine = el.tagName === "INPUT";
     style.whiteSpace = metrics.singleLine ? "pre" : "pre-wrap";
+    cachedWorld = el?.closest?.(".pxd-world") || null;
+    cachedEditor = el?.closest?.(".pxd-item__editor") || null;
     cachedEl = el;
   };
   const syncMarkerHeight = () => {
@@ -1960,14 +1955,17 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     markerHeight = nextMarkerHeight;
     marker.style.height = nextMarkerHeight;
   };
-  const measure = (el) => {
+  const measure = (el, opts) => {
     if (disposed) return null;
-    if (!isTextTarget(el) || isSkippedHost(el)) return null;
-    const fontStamp = `${inlineProp(el, "font-size")}|${inlineProp(el, "line-height")}`;
-    if (el !== cachedEl || fontStamp !== cachedFont) {
+    if (!opts?.verified && (!isTextTarget(el) || isSkippedHost(el))) return null;
+    const fontSizeInline = inlineProp(el, "font-size");
+    const lineHeightInline = inlineProp(el, "line-height");
+    if (el !== cachedEl || fontSizeInline !== cachedFontSize || lineHeightInline !== cachedLineHeight) {
       applyHostStyle(el);
-      cachedFont = fontStamp;
-      cachedSize = null;
+      cachedFontSize = fontSizeInline;
+      cachedLineHeight = lineHeightInline;
+      cachedOffsetW = -1;
+      cachedClientW = -1;
     }
     const value = el.value ?? "";
     const start = Math.min(el.selectionStart ?? value.length, value.length);
@@ -2041,14 +2039,17 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       };
     };
     let geom = readGeom();
-    const sizeStamp = `${Math.round(geom.offsetW)}x${Math.round(geom.clientW)}`;
-    if (cachedSize != null && sizeStamp !== cachedSize) {
+    const nextOffsetW = Math.round(geom.offsetW);
+    const nextClientW = Math.round(geom.clientW);
+    if (cachedOffsetW >= 0 && (nextOffsetW !== cachedOffsetW || nextClientW !== cachedClientW)) {
       applyHostStyle(el);
-      cachedFont = fontStamp;
+      cachedFontSize = fontSizeInline;
+      cachedLineHeight = lineHeightInline;
       syncMarkerHeight();
       geom = readGeom();
     }
-    cachedSize = `${Math.round(geom.offsetW)}x${Math.round(geom.clientW)}`;
+    cachedOffsetW = Math.round(geom.offsetW);
+    cachedClientW = Math.round(geom.clientW);
     const contentRight = geom.lineClient > 0 ? geom.lineOrigin + geom.lineClient : geom.offsetW - metrics.borderLeft - metrics.borderRight - metrics.padRight - (metrics.gutter || 0);
     const placed = geom.usedRange ? {
       left: !metrics.singleLine && Number.isFinite(contentRight) ? Math.min(geom.rawLeft, contentRight) : geom.rawLeft,
@@ -2066,7 +2067,11 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       direction: metrics.direction
     });
     const line = caretLine(metrics, geom.offsetH);
-    const ancestor = plexusScale(el);
+    if (cachedWorld && cachedWorld.isConnected === false || cachedEditor && cachedEditor.isConnected === false) {
+      cachedWorld = el?.closest?.(".pxd-world") || null;
+      cachedEditor = el?.closest?.(".pxd-item__editor") || null;
+    }
+    const ancestor = plexusScaleFrom(cachedWorld, cachedEditor);
     const rect = {
       ...projectCaretRect({
         box: geom.box,
@@ -2130,6 +2135,8 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
       disposed = true;
       subscribers.clear();
       cachedEl = null;
+      cachedWorld = null;
+      cachedEditor = null;
       metrics = null;
       latestRect = null;
       caretRange = null;
@@ -2149,7 +2156,7 @@ function createCaretMeasurer({ doc, win, lifecycle } = {}) {
     }
   };
 }
-var MARKER_CHAR, INPUT_LINE_EM, INPUT_TEXT_EM, SKIP_HOST_SELECTOR, MIRROR_PROPERTIES;
+var MARKER_CHAR, INPUT_LINE_EM, INPUT_TEXT_EM, SKIP_HOST_SELECTOR, MIRROR_PROPERTIES, NO_ANCESTOR_SCALE;
 var init_caret_measure = __esm({
   "src/caret-measure.js"() {
     MARKER_CHAR = "​";
@@ -2181,6 +2188,7 @@ var init_caret_measure = __esm({
       "tabSize",
       "direction"
     ]);
+    NO_ANCESTOR_SCALE = Object.freeze({ sx: 1, sy: 1, known: false });
   }
 });
 
@@ -2203,12 +2211,7 @@ function isPasswordField(el) {
   return type === "password";
 }
 function isReadOnlyOrDisabledField(el) {
-  if (!el) return false;
-  if (el.readOnly === true || el.disabled === true) return true;
-  if (typeof el.hasAttribute === "function") {
-    if (el.hasAttribute("readonly") || el.hasAttribute("disabled")) return true;
-  }
-  return matchesSafe(el, ":disabled");
+  return !!el && (el.readOnly === true || el.disabled === true);
 }
 function isContentEditableField(el) {
   if (!el) return false;
@@ -2278,8 +2281,9 @@ function classifyNonHost(el, doc) {
 function createOutcomeRecorder() {
   const elIds = /* @__PURE__ */ new WeakMap();
   let nextId = 1;
-  let lastSig = "";
   let lastElId = 0;
+  let lastCaret = "";
+  let lastReason = "";
   let current = null;
   const recent = [];
   const idOf = (el) => {
@@ -2293,10 +2297,10 @@ function createOutcomeRecorder() {
   };
   const record = (el, caret, reason, doc) => {
     const id = idOf(el);
-    const sig = `${id}|${caret}|${reason}`;
-    if (sig === lastSig) return;
-    lastSig = sig;
+    if (id === lastElId && caret === lastCaret && reason === lastReason) return;
     lastElId = id;
+    lastCaret = caret;
+    lastReason = reason;
     const field = describeField(el, doc);
     const inChat = field ? isChatField(el) : false;
     const at = Date.now();
@@ -2366,9 +2370,7 @@ function topLayerAncestor(el) {
   return null;
 }
 function isCaretHost(el) {
-  if (!isTextTarget(el) || isPasswordField(el)) return false;
-  if (isSkippedHost(el)) return false;
-  return true;
+  return isTextTarget(el) && !isSkippedHost(el);
 }
 function hasStylesheetHiddenCaret(el) {
   if (!el || String(el.tagName || "").toUpperCase() !== "TEXTAREA") return false;
@@ -2386,6 +2388,16 @@ function hasPopoverAttribute(node) {
   if (typeof node.hasAttribute === "function") return !!node.hasAttribute("popover");
   if (typeof node.getAttribute === "function") return node.getAttribute("popover") !== null;
   return typeof node.popover === "string";
+}
+function isCoveredByPanelCached(doc, topLayerNode, inStudio, inModal) {
+  const classes = doc?.body?.classList;
+  if (!classes) return false;
+  const studioOpen = classes.contains(STUDIO_OPEN_CLASS);
+  const modalOpen = classes.contains(MODAL_OPEN_CLASS);
+  if (!studioOpen && !modalOpen) return false;
+  if (isInnerTopLayer(topLayerNode, doc)) return false;
+  if (studioOpen) return !inStudio;
+  return !inModal;
 }
 function coveredByPanel(el, doc, topLayerNode) {
   const classes = doc?.body?.classList;
@@ -2507,13 +2519,19 @@ function withOpacity(color, settings) {
   const opacity = opacityOf(settings);
   return opacity < 1 ? hexToRgba(color, opacity) : color;
 }
+function caretHexForTheme(settings, dark) {
+  return dark ? settings?.colorDark || "" : settings?.colorLight || "";
+}
 function caretHexFor(settings, doc) {
-  return isRoamDark(doc) ? settings?.colorDark || "" : settings?.colorLight || "";
+  return caretHexForTheme(settings, isRoamDark(doc));
+}
+function selectionHighlightColorForTheme(settings, dark) {
+  const caretHex = caretHexForTheme(settings, dark);
+  const hex = settings?.selectionColorEnabled ? dark ? settings?.selectionColorDark || caretHex : settings?.selectionColorLight || caretHex : caretHex;
+  return withOpacity(hex, settings);
 }
 function selectionHighlightColor(settings, doc) {
-  const caretHex = caretHexFor(settings, doc);
-  const hex = settings?.selectionColorEnabled ? isRoamDark(doc) ? settings?.selectionColorDark || caretHex : settings?.selectionColorLight || caretHex : caretHex;
-  return withOpacity(hex, settings);
+  return selectionHighlightColorForTheme(settings, isRoamDark(doc));
 }
 function hasCommandPaletteElement(node) {
   if (!node || node.nodeType !== 1) return false;
@@ -2539,26 +2557,17 @@ function clampInside(value, min, max) {
   if (lo > hi) return (min + max) / 2;
   return Math.min(hi, Math.max(lo, value));
 }
-function caretProbePoint(rect) {
-  let x = rect.x + (rect.width || 0) / 2;
-  let y = rect.y + (rect.height || 0) / 2;
-  const box = rect.box;
-  if (box) {
-    const right = box.right ?? box.left + box.width;
-    const bottom = box.bottom ?? box.top + box.height;
-    x = clampInside(x, box.left, right);
-    y = clampInside(y, box.top, bottom);
-  }
-  return { x, y };
-}
-function isOccludedAtPoint(el, x, y, fallbackDoc) {
+function resolveHitRoot(el, fallbackDoc) {
   let root = null;
   try {
     root = typeof el?.getRootNode === "function" ? el.getRootNode() : null;
   } catch {
     root = null;
   }
-  const hitRoot = typeof root?.elementFromPoint === "function" ? root : typeof fallbackDoc?.elementFromPoint === "function" ? fallbackDoc : null;
+  if (typeof root?.elementFromPoint === "function") return root;
+  return typeof fallbackDoc?.elementFromPoint === "function" ? fallbackDoc : null;
+}
+function isOccludedAtPoint(el, x, y, hitRoot) {
   if (!hitRoot) return false;
   if (!Number.isFinite(x) || !Number.isFinite(y)) return true;
   let hit;
@@ -2661,12 +2670,14 @@ function sameSize(a, b) {
 }
 function createSelectionPainter() {
   let host = null;
-  let key = "";
+  let lastColor = "";
+  let lastTextColor = "";
   const clear = () => {
     const el = host;
     if (!el) return;
     host = null;
-    key = "";
+    lastColor = "";
+    lastTextColor = "";
     try {
       el.classList?.remove(SELECTION_CLASS);
       el.style.removeProperty(SELECTION_BG);
@@ -2679,15 +2690,15 @@ function createSelectionPainter() {
       clear();
       return;
     }
-    const next = `${color}|${textColor}`;
-    if (el === host && next === key) return;
+    if (el === host && color === lastColor && textColor === lastTextColor) return;
     if (host && host !== el) clear();
     try {
       el.style.setProperty(SELECTION_BG, color);
       el.style.setProperty(SELECTION_TEXT, glyphColorOn(color, textColor));
       el.classList?.add(SELECTION_CLASS);
       host = el;
-      key = next;
+      lastColor = color;
+      lastTextColor = textColor;
     } catch {
     }
   };
@@ -3084,7 +3095,10 @@ function createCanvasPainter({ measurer, getEngine } = {}) {
       if ("_clipChainFor" in engine) engine._clipChainFor = null;
     }
     const clip = engine.getClipRect(el);
-    if (engine._inFrame || engine.canvasRaf) engine._frameClip = clip;
+    if (engine._inFrame || engine.canvasRaf) {
+      engine._frameClip = clip;
+      engine._frameClipAt = typeof performance?.now === "function" ? performance.now() : Date.now();
+    }
     return clip;
   };
   const hide = () => {
@@ -3173,7 +3187,9 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let active = null;
   let disposed = false;
   let lastEl = null;
-  let lastSig = "";
+  let lastLen = -1;
+  let lastStart = -1;
+  let lastEnd = -1;
   let frame = 0;
   let framePing = false;
   let dirty = false;
@@ -3186,20 +3202,22 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let occludedPoint = null;
   let measuredColorEl = null;
   let measuredColor = "";
+  const showOpts = { ping: false, focusPulse: false, clip: void 0 };
   const perf = windowRef?.performance || globalThis.performance;
   const now = typeof perf?.now === "function" ? () => perf.now() : null;
   const motionQuery = windowRef?.matchMedia?.("(prefers-reduced-motion: reduce)");
-  const computeSig = (el) => {
-    if (!el) return "";
-    return [el.value?.length, el.selectionStart, el.selectionEnd].join("\0");
-  };
   const rememberTarget = (el) => {
     lastEl = el;
-    lastSig = computeSig(el);
+    lastLen = el?.value?.length ?? -1;
+    lastStart = el?.selectionStart ?? -1;
+    lastEnd = el?.selectionEnd ?? -1;
   };
+  const sameTargetSig = (el) => (el?.value?.length ?? -1) === lastLen && (el?.selectionStart ?? -1) === lastStart && (el?.selectionEnd ?? -1) === lastEnd;
   const clearRemembered = () => {
     lastEl = null;
-    lastSig = "";
+    lastLen = -1;
+    lastStart = -1;
+    lastEnd = -1;
   };
   const readSettings = () => {
     if (typeof getSettings === "function") settings = getSettings() || {};
@@ -3279,12 +3297,18 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   };
   let contextFor = null;
   let layerInPalette = false;
+  let layerInStudio = false;
+  let layerInModal = false;
   let layerTop = null;
+  let layerHitRoot = null;
   const resolveHostContext = (el) => {
     if (el === contextFor) return;
     contextFor = el;
     layerInPalette = !!el.closest?.(IN_PALETTE_SELECTOR);
+    layerInStudio = !!el.closest?.(STUDIO_SELECTOR);
+    layerInModal = layerInPalette || !!el.closest?.(IN_MODAL_SELECTOR);
     layerTop = innerTopLayer(el);
+    layerHitRoot = resolveHitRoot(el, documentRef);
   };
   let layerFor = null;
   let cachedLayer = { zIndex: BASE_Z_INDEX, demo: false, topLayer: null };
@@ -3363,7 +3387,10 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const resetHostCaches = () => {
     contextFor = null;
     layerInPalette = false;
+    layerInStudio = false;
+    layerInModal = false;
     layerTop = null;
+    layerHitRoot = null;
     layerFor = null;
     clipFor = null;
     clipChain = [];
@@ -3397,12 +3424,12 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       stopSettle();
       hide();
       selection.clear();
-      rememberTarget(target);
+      clearRemembered();
       outcomes.recordNonHost(target && target.isConnected !== false ? target : null, documentRef);
       return;
     }
     resolveHostContext(target);
-    const covered = coveredByPanel(target, documentRef, layerTop);
+    const covered = isCoveredByPanelCached(documentRef, layerTop, layerInStudio, layerInModal);
     let blockedByPalette = false;
     if (!covered && !layerTop && paletteOpen && !layerInPalette) {
       if (paletteTrustQuery) paletteOpen = readPaletteOpen();
@@ -3417,9 +3444,10 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       outcomes.record(target, "none", covered ? DIAG_REASONS.COVERED_PANEL : DIAG_REASONS.PALETTE_OPEN, documentRef);
       return;
     }
-    const color = caretColor();
-    const selColor = selectionColor();
-    lastDark = isRoamDark(documentRef);
+    const dark = isRoamDark(documentRef);
+    lastDark = dark;
+    const color = caretHexForTheme(settings, dark);
+    const selColor = selectionHighlightColorForTheme(settings, dark);
     if (hasRangeSelection(target)) {
       active = target;
       blockedTarget = null;
@@ -3446,7 +3474,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     blockedTarget = null;
     active = target;
     follow(target);
-    const rect = measurer.measure(target);
+    const rect = measurer.measure(target, VERIFIED_MEASURE_OPTS);
     followedBox = rect?.box || null;
     if (rect?.color) {
       measuredColorEl = target;
@@ -3462,10 +3490,17 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     let hitCovered = false;
     if (!hidden) {
-      const pt = caretProbePoint(rect);
-      hitCovered = isOccludedAtPoint(target, pt.x, pt.y, documentRef);
+      let probeX = rect.x + (rect.width || 0) / 2;
+      let probeY = rect.y + (rect.height || 0) / 2;
+      if (box) {
+        const right = box.right ?? box.left + box.width;
+        const bottom = box.bottom ?? box.top + box.height;
+        probeX = clampInside(probeX, box.left, right);
+        probeY = clampInside(probeY, box.top, bottom);
+      }
+      hitCovered = isOccludedAtPoint(target, probeX, probeY, layerHitRoot);
       occluded = hitCovered;
-      occludedPoint = hitCovered ? pt : null;
+      occludedPoint = hitCovered ? { x: probeX, y: probeY } : null;
       if (hitCovered) hidden = true;
     } else {
       occluded = false;
@@ -3484,7 +3519,10 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       }
     } else {
       const layer = resolveLayer(target);
-      if (painter.show(rect, target, color, layer, settings, { ping, focusPulse, clip: clipRect })) {
+      showOpts.ping = ping;
+      showOpts.focusPulse = focusPulse;
+      showOpts.clip = clipRect;
+      if (painter.show(rect, target, color, layer, settings, showOpts)) {
         painted = true;
         focusPulse = false;
         restoreFallbackCaret();
@@ -3544,6 +3582,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     }
     flush();
   };
+  flushPending.hasPending = () => !disposed && !!frame && dirty;
   painter.bindBeforeFrame?.(flushPending);
   const schedule = (ping) => {
     if (disposed) return;
@@ -3651,7 +3690,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
         return;
       }
       resolveHostContext(target);
-      if (coveredByPanel(target, documentRef, layerTop)) return;
+      if (isCoveredByPanelCached(documentRef, layerTop, layerInStudio, layerInModal)) return;
       if (!layerTop && paletteOpen && !layerInPalette) {
         if (paletteTrustQuery) paletteOpen = readPaletteOpen();
         if (paletteOpen) return;
@@ -3670,7 +3709,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     if (sameBox(followed.getBoundingClientRect(), followedBox)) {
-      if (occluded && occludedPoint && !isOccludedAtPoint(followed, occludedPoint.x, occludedPoint.y, documentRef)) {
+      if (occluded && occludedPoint && !isOccludedAtPoint(followed, occludedPoint.x, occludedPoint.y, layerHitRoot || resolveHitRoot(followed, documentRef))) {
         settleStable = 0;
         measureAndApply(followed, false);
         return;
@@ -3750,7 +3789,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       return;
     }
     const target = documentRef.activeElement;
-    if (target === lastEl && isCaretHost(target) && computeSig(target) === lastSig && !blockedTarget) {
+    if (target === lastEl && isTextTarget(target) && sameTargetSig(target) && !blockedTarget) {
       if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }
@@ -4142,7 +4181,7 @@ function installCanvasCaret({ doc, win, measurer, getSettings, recordTiming, get
     recorder
   });
 }
-var DIAG_REASONS, RECENT_OUTCOMES_MAX, MAX_FIELD_LABEL, CHAT_CONTAINER_SELECTOR, COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY;
+var DIAG_REASONS, RECENT_OUTCOMES_MAX, MAX_FIELD_LABEL, CHAT_CONTAINER_SELECTOR, COMMAND_PALETTE_CLASS, COMMAND_PALETTE_SELECTOR, PALETTE_PORTAL_CLASS, MODAL_PORTAL_ID, IN_PALETTE_SELECTOR, CARET_BOX_MARGIN_PX, SETTLE_STABLE_FRAMES, SETTLE_MAX_MS, MOVING_KEYS, BASE_Z_INDEX, TOP_LAYER_SELECTORS, CAMERA_EVENT, DEMO_CLASS, SELECTION_CLASS, SELECTION_BG, SELECTION_TEXT, STUDIO_SELECTOR, STUDIO_OPEN_CLASS, MODAL_OPEN_CLASS, IN_MODAL_SELECTOR, FLEX_OR_GRID_DISPLAY, VERIFIED_MEASURE_OPTS;
 var init_caret_lite = __esm({
   "src/caret-lite.js"() {
     init_caret_measure();
@@ -4193,6 +4232,7 @@ var init_caret_lite = __esm({
     MODAL_OPEN_CLASS = "bp3-overlay-open";
     IN_MODAL_SELECTOR = `.bp3-overlay-content, .bp3-dialog, ${IN_PALETTE_SELECTOR}`;
     FLEX_OR_GRID_DISPLAY = /* @__PURE__ */ new Set(["flex", "inline-flex", "grid", "inline-grid"]);
+    VERIFIED_MEASURE_OPTS = Object.freeze({ verified: true });
   }
 });
 
@@ -5517,6 +5557,7 @@ function installWakeListeners(e) {
   const win = doc.defaultView || window;
   const onActivity = /* @__PURE__ */ __name2(() => e.markActivity(), "onActivity");
   const onCaretActivity = /* @__PURE__ */ __name2(() => {
+    e._frameClip = void 0;
     if (e.lastActive || e.measurer?.latest?.()) {
       e.markActivity();
     } else if (e.torchEngineActive) {
@@ -5530,6 +5571,7 @@ function installWakeListeners(e) {
     e.wakeTorch();
   }, "onMouseMove");
   const onFocusChange = /* @__PURE__ */ __name2(() => {
+    e._keyHost = null;
     e._lastPrintableKey = "";
     e._lastPrintableKeyT = 0;
     e._lastPrintableKeyEl = null;
@@ -5539,7 +5581,16 @@ function installWakeListeners(e) {
   }, "onFocusChange");
   const onKeyDown = /* @__PURE__ */ __name2((ev) => {
     const host = doc.activeElement;
-    const inHost = isCaretHost(host);
+    let inHost;
+    if (host && host === e._keyHost) {
+      inHost = isTextTarget(host);
+    } else if (isCaretHost(host)) {
+      e._keyHost = host;
+      inHost = true;
+    } else {
+      e._keyHost = null;
+      inHost = false;
+    }
     if (inHost || e.lastActive) e.markActivity();
     else if (e.torchEngineActive) e.wakeTorch();
     if (!inHost) return;
@@ -6066,6 +6117,8 @@ var init_cursor_engine = __esm({
         this._beforeFrame = null;
         this._inFrame = false;
         this._frameClip = void 0;
+        this._frameClipAt = 0;
+        this._keyHost = null;
         this._detach = [];
       }
       /** Optional pre-frame hook (canvas follower flushes pending measure before draw). */
@@ -6769,7 +6822,8 @@ var init_cursor_engine = __esm({
           if (!this.active) return;
           if ((this._canvasGear || "hot") === "hot") {
             const n = performance.now();
-            if (n - (this._lastHotFrameT || 0) < 14) {
+            const followerDirty = !!this._beforeFrame?.hasPending?.();
+            if (!followerDirty && n - (this._lastHotFrameT || 0) < 14) {
               this.canvasRaf = requestAnimationFrame(tick);
               return;
             }
@@ -6814,7 +6868,9 @@ var init_cursor_engine = __esm({
         this._suspendCleared = false;
         ensureCanvas(this);
         this._inFrame = true;
-        this._frameClip = void 0;
+        if (this._frameClip !== void 0 && performance.now() - (this._frameClipAt || 0) > 20) {
+          this._frameClip = void 0;
+        }
         try {
           this._beforeFrame?.();
           const r = this._frameClip !== void 0 ? this._frameClip : currentClipRect(this);
@@ -6938,6 +6994,8 @@ var init_cursor_engine = __esm({
         this._beforeFrame = null;
         this._inFrame = false;
         this._frameClip = void 0;
+        this._frameClipAt = 0;
+        this._keyHost = null;
         stopTorch(this);
         for (const detach of this._detach) {
           try {
