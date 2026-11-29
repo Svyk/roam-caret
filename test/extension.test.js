@@ -1260,6 +1260,51 @@ test("canvas follower coalesces input, selectionchange and keyup into one frame"
   }
 });
 
+test("R2 startEngine race: smear on->off->on and start + suspend/resume in one tick keep _canvasFollower alive", async () => {
+  installMinimalDom();
+  const api = fakeExtensionApi();
+  const cleanup = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
+  const runtime = getRuntime();
+  try {
+    // Sequence 1: smear on -> off -> on before loadCursorEngine settles.
+    runtime._set({ smear: true });
+    const p1 = runtime._engineStart;
+    runtime._set({ smear: false });
+    runtime._set({ smear: true });
+    const p2 = runtime._engineStart;
+    await Promise.all([p1, p2]);
+    assert.equal(runtime._mode, "canvas");
+    assert.ok(runtime._engine, "engine started after smear on->off->on");
+    assert.ok(runtime._canvasFollower, "stale startEngine must not dispose the newer canvas follower");
+
+    // Sequence 2: startEngine -> suspend -> resume in one turn (even when engineModule is cached).
+    runtime.stopEngine();
+    runtime._mode = "lite";
+    runtime._set({ smear: true });
+    const pA = runtime._engineStart;
+    runtime.suspend();
+    runtime.resume();
+    const pB = runtime._engineStart;
+    await Promise.all([pA, pB]);
+    assert.equal(runtime._mode, "canvas");
+    assert.ok(runtime._engine, "engine started after suspend/resume");
+    assert.ok(runtime._canvasFollower, "canvas follower survives suspend/resume race");
+
+    // Sequence 3: two consecutive canvas _set calls while startEngine is in flight.
+    runtime.stopEngine();
+    runtime._mode = "lite";
+    runtime._set({ smear: true });
+    const pX = runtime._engineStart;
+    runtime._set({ ghostEnabled: true });
+    const pY = runtime._engineStart;
+    await Promise.all([pX, pY]);
+    assert.ok(runtime._engine, "engine started after back-to-back canvas _set");
+    assert.ok(runtime._canvasFollower, "canvas follower stays alive after back-to-back _set");
+  } finally {
+    await cleanup();
+  }
+});
+
 test("VERSION matches package.json, so the runtime flag names the running release", async () => {
   const packageMetadata = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(VERSION, packageMetadata.version);

@@ -6,7 +6,9 @@ import { createCaretMeasurer, isTextTarget } from "../src/caret-measure.js";
 import {
   CAMERA_EVENT,
   coveredByPanel,
+  hasStylesheetHiddenCaret,
   installCanvasCaret,
+  installCaretFollower,
   installLiteCaret,
   isCaretHost,
 } from "../src/caret-lite.js";
@@ -57,7 +59,7 @@ function makeStyle(initial = {}, { onWrite } = {}) {
   };
 }
 
-function makePopoverCapable(el, { mode = "ok", log = [] } = {}) {
+function makePopoverCapable(el, { mode = "ok", log = [], topLayerStack = null } = {}) {
   el.attributes = el.attributes || {};
   el.popoverOpen = false;
   el.showPopoverCalls = 0;
@@ -81,13 +83,19 @@ function makePopoverCapable(el, { mode = "ok", log = [] } = {}) {
     log.push(["showPopover"]);
     if (mode === "throw") throw new Error("NotSupportedError");
     if (el.attributes.popover !== "manual") throw new Error("missing popover attribute");
+    if (el.popoverOpen) throw new Error("InvalidStateError: already open");
     el.popoverOpen = true;
+    topLayerStack?.push(el);
   };
   el.hidePopover = () => {
     el.hidePopoverCalls += 1;
     log.push(["hidePopover"]);
     if (!el.popoverOpen) throw new Error("InvalidStateError: not open");
     el.popoverOpen = false;
+    if (topLayerStack) {
+      const idx = topLayerStack.indexOf(el);
+      if (idx >= 0) topLayerStack.splice(idx, 1);
+    }
   };
 }
 
@@ -97,6 +105,7 @@ function createFakeEnv({ innerWidth = 1200, innerHeight = 700, popoverMode = "ok
   const vvListeners = [];
   const observers = [];
   const resizeObservers = [];
+  const topLayerStack = [];
 
   const body = {
     nodeType: 1,
@@ -174,11 +183,18 @@ function createFakeEnv({ innerWidth = 1200, innerHeight = 700, popoverMode = "ok
         moveTo() {},
         lineTo() {},
         closePath() {},
+        quadraticCurveTo() {},
+        roundRect() {},
         fill() {},
         stroke() {},
         fillRect() {},
         strokeRect() {},
         scale() {},
+        translate() {},
+        rotate() {},
+        fillText() {},
+        measureText: () => ({ width: 8, fontBoundingBoxAscent: 11, fontBoundingBoxDescent: 3 }),
+        createLinearGradient: () => ({ addColorStop() {} }),
       }) : undefined,
     };
     Object.defineProperty(el, "className", {
@@ -189,7 +205,7 @@ function createFakeEnv({ innerWidth = 1200, innerHeight = 700, popoverMode = "ok
       },
     });
     if (String(tag).toLowerCase() === "div") {
-      makePopoverCapable(el, { mode: popoverMode, log });
+      makePopoverCapable(el, { mode: popoverMode, log, topLayerStack });
     }
     return el;
   }
@@ -202,18 +218,27 @@ function createFakeEnv({ innerWidth = 1200, innerHeight = 700, popoverMode = "ok
 
   let topbar = null;
   let commandPalette = null;
+  let modalPortal = null;
   const doc = {
     body,
     documentElement,
     activeElement: null,
+    querySelectorCalls: 0,
     createElement,
+    getElementById(id) {
+      if (id === "rm-modal-portal") return modalPortal;
+      return null;
+    },
     querySelector(sel) {
+      this.querySelectorCalls += 1;
       if (sel === ".rm-topbar") return topbar;
       if (sel === ".rm-command-palette") return commandPalette;
+      if (sel === "#rm-modal-portal") return modalPortal;
       return null;
     },
     setTopbar(node) { topbar = node; },
     setCommandPalette(node) { commandPalette = node; },
+    setModalPortal(node) { modalPortal = node; },
     addEventListener: addTo(docListeners),
     removeEventListener: removeFrom(docListeners),
     hasFocus: () => true,
@@ -229,7 +254,16 @@ function createFakeEnv({ innerWidth = 1200, innerHeight = 700, popoverMode = "ok
     innerWidth,
     innerHeight,
     devicePixelRatio: 1,
+    navigator: { userAgent: "" },
     visualViewport,
+    getSelection: () => ({
+      isCollapsed: true,
+      anchorNode: body,
+      anchorOffset: 0,
+      focusNode: body,
+      focusOffset: 0,
+      toString: () => "",
+    }),
     getComputedStyle: (el) => styles.get(el) || {
       position: "static",
       zIndex: "auto",
@@ -278,6 +312,7 @@ function createFakeEnv({ innerWidth = 1200, innerHeight = 700, popoverMode = "ok
     body,
     documentElement,
     styles,
+    topLayerStack,
     docListeners,
     winListeners,
     vvListeners,
@@ -436,11 +471,65 @@ function makeFakeEngine(env, measurer, { popoverMode = "ok", log = [], settings 
   const wrap = env.doc.createElement("div");
   wrap.className = "cs-cursor-wrap";
   wrap.style.zIndex = "40";
-  makePopoverCapable(wrap, { mode: popoverMode, log });
+  makePopoverCapable(wrap, { mode: popoverMode, log, topLayerStack: env.topLayerStack });
   env.body.appendChild(wrap);
   engine.canvasWrapper = wrap;
   engine.active = true;
   return engine;
+}
+
+// Starts a real CursorEngine with deterministic rAF control so tests can drive
+// engine.frame() through its tick loop, including waking from the parked state.
+function withStartedEngine(env, measurer, { settings = {} } = {}, fn) {
+  const savedRaf = globalThis.requestAnimationFrame;
+  const savedCancelRaf = globalThis.cancelAnimationFrame;
+  const savedSetTimeout = globalThis.setTimeout;
+  const savedClearTimeout = globalThis.clearTimeout;
+  const engineFrames = [];
+  let nextId = 1;
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextId++;
+    engineFrames.push({ id, cb });
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    const i = engineFrames.findIndex((item) => item.id === id);
+    if (i >= 0) engineFrames.splice(i, 1);
+  };
+  globalThis.setTimeout = () => nextId++;
+  globalThis.clearTimeout = () => {};
+
+  const engine = new CursorEngine({
+    settings: { ...DEFAULTS, smoothEnabled: true, blinkingEnabled: false, ...settings },
+    doc: env.doc,
+    measurer,
+  });
+  engine.start();
+
+  const stepEngine = () => {
+    engine._lastHotFrameT = 0;
+    const batch = engineFrames.splice(0);
+    for (const item of batch) item.cb();
+    return batch.length;
+  };
+
+  const parkEngine = () => {
+    engine._lastActivityT = performance.now() - 2000;
+    for (let i = 0; i < 10 && !engine._parked; i += 1) {
+      if (!stepEngine()) break;
+    }
+    assert.equal(engine._parked, true, "engine reached parked state");
+  };
+
+  try {
+    return fn({ engine, engineFrames, stepEngine, parkEngine });
+  } finally {
+    engine.stop();
+    globalThis.requestAnimationFrame = savedRaf;
+    globalThis.cancelAnimationFrame = savedCancelRaf;
+    globalThis.setTimeout = savedSetTimeout;
+    globalThis.clearTimeout = savedClearTimeout;
+  }
 }
 
 // --- B1 (Lite): top-layer promotion, call order, fallback, demotion ---
@@ -612,15 +701,44 @@ test("B1 lite: focus leaving a modal dialog to a block demotes the popover and r
   lite.dispose();
 });
 
-test("B1 CSS: extension.css resets UA [popover] defaults on both lite overlay and canvas wrapper", async () => {
+test("B1 CSS: extension.css resets UA [popover] defaults with exact values on both lite overlay and canvas wrapper", async () => {
   const css = await readFile(new URL("../src/extension.css", import.meta.url), "utf8");
-  for (const selector of [".cs-lite-caret[popover]", ".cs-cursor-wrap[popover]"]) {
+  const expected = {
+    ".cs-lite-caret[popover]": [
+      ["inset", "auto"],
+      ["top", "0"],
+      ["left", "0"],
+      ["margin", "0"],
+      ["padding", "0"],
+      ["border", "0"],
+      ["overflow", "visible"],
+      ["background-color", "transparent"],
+      ["color", "inherit"],
+    ],
+    ".cs-cursor-wrap[popover]": [
+      ["inset", "auto"],
+      ["top", "0"],
+      ["left", "0"],
+      ["margin", "0"],
+      ["padding", "0"],
+      ["border", "0"],
+      ["overflow", "hidden"],
+      ["background-color", "transparent"],
+      ["color", "inherit"],
+    ],
+  };
+  for (const [selector, rules] of Object.entries(expected)) {
     const start = css.indexOf(selector);
     assert.ok(start >= 0, `missing rule for ${selector}`);
     const block = css.slice(start, css.indexOf("}", start) + 1);
-    for (const prop of ["inset:", "margin:", "padding:", "border:", "overflow:", "background-color:", "color:"]) {
-      assert.ok(block.includes(prop), `${selector} must reset ${prop}`);
+    for (const [prop, value] of rules) {
+      const re = new RegExp(`${prop}\\s*:\\s*${value}\\s*;`);
+      assert.match(block, re, `${selector} must declare ${prop}: ${value}`);
     }
+    const insetPos = block.search(/inset\s*:\s*auto\s*;/);
+    const topPos = block.search(/top\s*:\s*0\s*;/);
+    const leftPos = block.search(/left\s*:\s*0\s*;/);
+    assert.ok(topPos > insetPos && leftPos > insetPos, `${selector} must declare top: 0 and left: 0 after inset: auto`);
   }
 });
 
@@ -749,62 +867,86 @@ test("B1 canvas: modal dialog without showPopover or when showPopover throws lea
 
 // --- B2 (Canvas): settle loop on animating field with no key event ---
 
-test("B2 canvas: field moving over frames after focus settles on final box with no key event and stops after 4 stable frames", () => {
-  const env = createFakeEnv();
+test("B2 canvas: field moving over frames after focus settles on final box with no key event, wakes parked engine, updates animActive and clip, and stops after 4 stable frames", () => {
+  const env = createFakeEnv({ innerWidth: 1200, innerHeight: 700 });
+  const topbar = makeChainNode({
+    className: "rm-topbar",
+    parent: env.body,
+    box: { left: 0, top: 0, right: 1200, bottom: 45, width: 1200, height: 45 },
+  });
+  env.doc.setTopbar(topbar);
   const raf = rafQueue(env.win);
   let measures = 0;
   const measurer = makeMeasurer(env, { onMeasure: () => { measures += 1; } });
-  const engine = makeFakeEngine(env, measurer);
-  const follower = installCanvasCaret({
-    doc: env.doc,
-    win: env.win,
-    measurer,
-    getSettings: () => ({ ...DEFAULTS, smoothEnabled: true }),
-    getEngine: () => engine,
+
+  withStartedEngine(env, measurer, { settings: { smoothEnabled: true, ghostEnabled: true } }, ({ engine, stepEngine, parkEngine }) => {
+    const follower = installCanvasCaret({
+      doc: env.doc,
+      win: env.win,
+      measurer,
+      getSettings: () => engine.settings,
+      getEngine: () => engine,
+    });
+
+    // Park the started engine first to prove focus wakes it.
+    parkEngine();
+
+    // Exact palette enter animation frames from palette-log.json (0.85 -> overshoot -> settled).
+    const box = { left: 346.2, top: 134.9, width: 508.1, height: 34 };
+    const palette = makeChainNode({ className: "rm-command-palette", parent: env.body });
+    env.doc.setCommandPalette(palette);
+    const search = makeField({ parent: palette, doc: env.doc, box });
+    env.doc.activeElement = search;
+
+    env.fireDoc("focusin", { target: search });
+    raf.flush();
+    assert.equal(measures, 1);
+    assert.equal(engine._parked, false, "measure woke parked engine");
+    assert.ok(stepEngine() > 0, "engine scheduled a tick after wake");
+    assert.equal(engine.animActive.x, 356.2);
+    assert.equal(engine.animActive.top, 142.9);
+    assert.equal(engine.canvasWrapper.style.top, "0px", "palette clip starts at 0");
+    assert.equal(engine.canvasWrapper.style.height, "700px");
+
+    // Frame 2: dialog zooms out to overshoot box (no key event).
+    Object.assign(box, { left: 296.5, top: 97.2, width: 607.4, height: 41 });
+    raf.flush();
+    assert.equal(measures, 2);
+    stepEngine();
+    assert.equal(engine.animActive.x, 306.5);
+    assert.equal(engine.animActive.top, 105.2);
+    assert.equal(engine._ghost.x, 306.5, "R11: ghost shifts with translated box");
+    assert.equal(engine._ghost.top, 105.2);
+
+    // Frame 3: dialog settles on final box (no key event).
+    Object.assign(box, { left: 300.2, top: 100, width: 600, height: 40 });
+    raf.flush();
+    assert.equal(measures, 3);
+    stepEngine();
+    assert.equal(engine.animActive.x, 310.2);
+    assert.equal(engine.animActive.top, 108);
+    assert.equal(engine._ghost.x, 310.2);
+    assert.equal(engine._ghost.top, 108);
+    assert.equal(engine._ghostMoving, false, "R11: ghost does not lag behind a translating box");
+
+    // Next 4 frames: box holds still -> 0 extra measures, then settle loop stops.
+    const stableRounds = raf.drain();
+    assert.equal(stableRounds, 4, "stops after exactly 4 stable frames");
+    assert.equal(measures, 3, "no extra measure while box holds still");
+    assert.equal(raf.frames.length, 0, "idle once settled");
+
+    // Plain typing adds one frame and no settle frames.
+    search.value = "hello!";
+    search.selectionStart = 6;
+    search.selectionEnd = 6;
+    env.fireDoc("input", { target: search });
+    assert.equal(raf.frames.length, 1);
+    raf.flush();
+    assert.equal(measures, 4);
+    assert.equal(raf.frames.length, 0, "plain typing queues no extra settle frame");
+
+    follower.dispose();
   });
-
-  // Exact palette enter animation frames from palette-log.json (0.85 -> overshoot -> settled).
-  const box = { left: 346.2, top: 134.9, width: 508.1, height: 34 };
-  const palette = makeChainNode({ className: "rm-command-palette", parent: env.body });
-  env.doc.setCommandPalette(palette);
-  const search = makeField({ parent: palette, doc: env.doc, box });
-  env.doc.activeElement = search;
-
-  env.fireDoc("focusin", { target: search });
-  raf.flush();
-  assert.equal(measures, 1);
-  assert.equal(caretCoords(engine).x, 356.2);
-
-  // Frame 2: dialog zooms out to overshoot box (no key event).
-  Object.assign(box, { left: 296.5, top: 97.2, width: 607.4, height: 41 });
-  raf.flush();
-  assert.equal(measures, 2);
-  assert.equal(caretCoords(engine).x, 306.5);
-
-  // Frame 3: dialog settles on final box (no key event).
-  Object.assign(box, { left: 300.2, top: 100, width: 600, height: 40 });
-  raf.flush();
-  assert.equal(measures, 3);
-  assert.equal(caretCoords(engine).x, 310.2);
-  assert.equal(caretCoords(engine).top, 108);
-
-  // Next 4 frames: box holds still -> 0 extra measures, then settle loop stops.
-  const stableRounds = raf.drain();
-  assert.equal(stableRounds, 4, "stops after exactly 4 stable frames");
-  assert.equal(measures, 3, "no extra measure while box holds still");
-  assert.equal(raf.frames.length, 0, "idle once settled");
-
-  // Plain typing adds one frame and no settle frames.
-  search.value = "hello!";
-  search.selectionStart = 6;
-  search.selectionEnd = 6;
-  env.fireDoc("input", { target: search });
-  assert.equal(raf.frames.length, 1);
-  raf.flush();
-  assert.equal(measures, 4);
-  assert.equal(raf.frames.length, 0, "plain typing queues no extra settle frame");
-
-  follower.dispose();
 });
 
 // --- B4 (Canvas): topbar clip rect ---
@@ -1186,10 +1328,13 @@ test("bug hunt: top-layer modal dialog is not covered by bp3-overlay-open or cs-
   lite.dispose();
 });
 
-test("bug hunt: open command palette stops the settle loop on a background block", () => {
+test("bug hunt: open command palette hides a background block with 0 measures and stops settling after the settle window", () => {
   const env = createFakeEnv();
+  let nowMs = 100;
+  env.win.performance = { now: () => nowMs };
   const raf = rafQueue(env.win);
-  const measurer = makeMeasurer(env);
+  let measures = 0;
+  const measurer = makeMeasurer(env, { onMeasure: () => { measures += 1; } });
   const lite = installLiteCaret({
     doc: env.doc,
     win: env.win,
@@ -1202,6 +1347,7 @@ test("bug hunt: open command palette stops the settle loop on a background block
   env.fireDoc("focusin", { target: block });
   raf.flush();
   assert.equal(raf.frames.length, 1, "settle is active");
+  measures = 0;
 
   // Command palette mounts while block still holds focus.
   const palette = makeChainNode({ className: "rm-command-palette", parent: env.body });
@@ -1209,7 +1355,14 @@ test("bug hunt: open command palette stops the settle loop on a background block
   env.observers[0].cb([{ addedNodes: [palette], removedNodes: [] }]);
   raf.flush();
   assert.equal(lite.overlay.style.display, "none");
-  assert.equal(raf.frames.length, 0, "settle stopped while hidden behind open palette");
+  assert.equal(measures, 0, "blocked background block is not measured");
+
+  // Once the 1 s settle window passes with the palette still open, settle stops.
+  nowMs += 1100;
+  raf.flush();
+  assert.equal(lite.overlay.style.display, "none");
+  assert.equal(measures, 0);
+  assert.equal(raf.frames.length, 0, "settle stopped once the settle window expired");
   lite.dispose();
 });
 
@@ -1242,4 +1395,692 @@ test("bug hunt: CursorEngine onKeyDown reads e._doc.activeElement instead of glo
     globalThis.requestAnimationFrame = savedRaf;
     globalThis.cancelAnimationFrame = savedCancelRaf;
   }
+});
+
+// --- Round 2 tests: L1 and R1..R11 ---
+
+test("L1 lite: block and modal dialog field focused while command palette lingers in a non-body container recover on settle frames with no event", () => {
+  const env = createFakeEnv();
+  const raf = rafQueue(env.win);
+  const measurer = makeMeasurer(env);
+  const lite = installLiteCaret({
+    doc: env.doc,
+    win: env.win,
+    measurer,
+    getSettings: () => ({ ...DEFAULTS, hideNativeCaret: true }),
+  });
+
+  // Palette lives inside an unobserved non-body container (neither body nor #rm-modal-portal).
+  const foreignPortal = makeChainNode({ className: "custom-portal-root", parent: env.body });
+  const palette = makeChainNode({ className: "rm-command-palette", parent: foreignPortal });
+  env.doc.setCommandPalette(palette);
+
+  // 1. Escape returns focus to a block while the palette is still finishing its close transition.
+  const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+  env.doc.activeElement = block;
+  env.fireDoc("focusin", { target: block });
+  raf.flush();
+  assert.equal(lite.overlay.style.display, "none", "hidden while palette is still mounted");
+  assert.equal(raf.frames.length, 1, "settle stays active while blocked by lingering palette");
+
+  // Palette unmounts with no MutationObserver or focus event.
+  env.doc.setCommandPalette(null);
+  raf.flush();
+  assert.notEqual(lite.overlay.style.display, "none", "caret returns in block with no further event");
+  assert.equal(block.style.getPropertyValue("caret-color"), "transparent");
+  assert.equal(block.style.getPropertyPriority("caret-color"), "important");
+  assert.equal(raf.drain(), 4, "settles and stops after 4 stable frames");
+
+  // Plain typing on the normal path performs 0 querySelector calls.
+  env.doc.querySelectorCalls = 0;
+  for (let i = 0; i < 3; i += 1) {
+    block.value += "a";
+    block.selectionStart = block.value.length;
+    block.selectionEnd = block.value.length;
+    env.fireDoc("input", { target: block });
+    raf.flush();
+  }
+  assert.equal(env.doc.querySelectorCalls, 0, "no DOM query per key on the normal path");
+
+  // 2. Palette command opens a modal <dialog> and focuses its input while palette is still mounted.
+  env.doc.setCommandPalette(palette);
+  const dialog = makeChainNode({
+    tagName: "DIALOG",
+    className: "strata-root",
+    parent: env.body,
+    matches: (sel) => sel === "dialog:modal",
+  });
+  const dialogInput = makeField({ parent: dialog, doc: env.doc });
+  env.doc.activeElement = dialogInput;
+  env.fireDoc("focusout", { target: block, relatedTarget: dialogInput });
+  env.fireDoc("focusin", { target: dialogInput });
+  raf.flush();
+  assert.equal(lite.overlay.style.display, "none", "modal field waits while palette is still mounted");
+  assert.equal(dialogInput.style.getPropertyValue("caret-color"), "", "browser caret untouched while hidden");
+
+  env.doc.setCommandPalette(null);
+  raf.flush();
+  assert.notEqual(lite.overlay.style.display, "none", "modal field gets its caret once palette is gone");
+  assert.equal(lite.overlay.popoverOpen, true, "overlay promoted into top layer");
+  assert.equal(dialogInput.style.getPropertyValue("caret-color"), "transparent");
+  assert.equal(raf.drain(), 4);
+
+  lite.dispose();
+});
+
+test("L1 canvas: block and modal dialog field focused while command palette lingers recover on settle frames and drive a started CursorEngine from parked state", () => {
+  const env = createFakeEnv({ innerWidth: 1200, innerHeight: 700 });
+  const topbar = makeChainNode({
+    className: "rm-topbar",
+    parent: env.body,
+    box: { left: 0, top: 0, right: 1200, bottom: 45, width: 1200, height: 45 },
+  });
+  env.doc.setTopbar(topbar);
+  const raf = rafQueue(env.win);
+  const measurer = makeMeasurer(env);
+
+  withStartedEngine(env, measurer, { settings: { smoothEnabled: true, hideNativeCaret: true } }, ({ engine, stepEngine, parkEngine }) => {
+    const follower = installCanvasCaret({
+      doc: env.doc,
+      win: env.win,
+      measurer,
+      getSettings: () => engine.settings,
+      getEngine: () => engine,
+    });
+
+    const foreignPortal = makeChainNode({ className: "custom-portal-root", parent: env.body });
+    const palette = makeChainNode({ className: "rm-command-palette", parent: foreignPortal });
+    env.doc.setCommandPalette(palette);
+
+    // Park the engine while palette is still mounted.
+    parkEngine();
+
+    // 1. Escape focuses a block while the palette is still in a non-body container.
+    const block = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: env.body,
+      doc: env.doc,
+      box: { left: 80, top: 120, right: 580, bottom: 156, width: 500, height: 36 },
+    });
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    raf.flush();
+    assert.equal(measurer.latest(), null, "hidden while palette lingers");
+
+    // Palette disappears with no event.
+    env.doc.setCommandPalette(null);
+    raf.flush();
+    assert.ok(measurer.latest(), "canvas follower recovers on settle frame");
+    assert.equal(block.style.getPropertyValue("caret-color"), "transparent");
+    assert.equal(engine._parked, false, "recovery woke parked engine");
+    assert.ok(stepEngine() > 0, "engine ran a frame after waking");
+    assert.equal(engine.animActive.x, 90);
+    assert.equal(engine.animActive.top, 128);
+    assert.equal(engine.canvasWrapper.style.top, "45px", "block clip stays below topbar");
+    assert.equal(engine.canvasWrapper.style.height, "655px");
+    assert.equal(raf.drain(), 4);
+
+    // 2. Modal dialog field focused while palette lingers, then palette unmounts with no event.
+    parkEngine();
+    env.doc.setCommandPalette(palette);
+    const dialog = makeChainNode({
+      tagName: "DIALOG",
+      className: "strata-root",
+      parent: env.body,
+      matches: (sel) => sel === "dialog:modal",
+    });
+    const dialogInput = makeField({
+      parent: dialog,
+      doc: env.doc,
+      box: { left: 50, top: 20, right: 450, bottom: 58, width: 400, height: 38 },
+    });
+    env.doc.activeElement = dialogInput;
+    env.fireDoc("focusout", { target: block, relatedTarget: dialogInput });
+    env.fireDoc("focusin", { target: dialogInput });
+    raf.flush();
+    assert.equal(measurer.latest(), null);
+    assert.equal(dialogInput.style.getPropertyValue("caret-color"), "");
+
+    env.doc.setCommandPalette(null);
+    raf.flush();
+    assert.equal(engine.canvasWrapper.popoverOpen, true, "canvas wrapper promoted on recovery");
+    assert.equal(dialogInput.style.getPropertyValue("caret-color"), "transparent");
+    assert.equal(engine._parked, false, "woke parked engine for modal recovery");
+    stepEngine();
+    assert.equal(engine.animActive.x, 60);
+    assert.equal(engine.animActive.top, 28);
+    assert.equal(engine.canvasWrapper.style.top, "0px", "modal dialog ignores topbar clip");
+    assert.equal(engine.canvasWrapper.style.height, "700px");
+
+    follower.dispose();
+  });
+});
+
+test("L1 #rm-modal-portal: portalObserver watches #rm-modal-portal directly without subtree so palette unmount recovers immediately", () => {
+  const env = createFakeEnv();
+  const modalPortal = makeChainNode({ className: "", parent: env.body });
+  modalPortal.id = "rm-modal-portal";
+  env.doc.setModalPortal(modalPortal);
+  const measurer = makeMeasurer(env);
+  const lite = installLiteCaret({
+    doc: env.doc,
+    win: env.win,
+    measurer,
+    getSettings: () => ({ ...DEFAULTS }),
+  });
+
+  assert.equal(env.observers.length, 1);
+  const targets = env.observers[0].targets;
+  assert.ok(targets.some((t) => t.target === env.body && t.opts.childList && !t.opts.subtree));
+  assert.ok(targets.some((t) => t.target === modalPortal && t.opts.childList && !t.opts.subtree));
+
+  const palettePortal = makeChainNode({ className: "bp3-portal rm-modal-portal--command-palette", parent: modalPortal });
+  env.doc.setCommandPalette(palettePortal);
+  const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+  env.doc.activeElement = block;
+  env.fireDoc("focusin", { target: block });
+  assert.equal(lite.overlay.style.display, "none");
+
+  env.doc.setCommandPalette(null);
+  env.observers[0].cb([{ addedNodes: [], removedNodes: [palettePortal] }]);
+  assert.notEqual(lite.overlay.style.display, "none", "removing palette from #rm-modal-portal immediately restores block caret");
+  lite.dispose();
+});
+
+test("R1 fallback caret: block input and .cs-demo get inline !important non-transparent caret-color when painter returns false, cleared on paint and blur", () => {
+  const env = createFakeEnv();
+  const measurer = makeMeasurer(env);
+  let allowPaint = false;
+  const painter = {
+    show: () => allowPaint,
+    hide() {},
+    dispose() {},
+  };
+  const follower = installCaretFollower({
+    doc: env.doc,
+    win: env.win,
+    measurer,
+    getSettings: () => ({ ...DEFAULTS, hideNativeCaret: true }),
+    painter,
+  });
+
+  const hosts = [
+    ["block class", makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc })],
+    ["block id", makeField({ tagName: "TEXTAREA", id: "block-input-abc", parent: env.body, doc: env.doc })],
+    ["studio preview", makeField({ tagName: "TEXTAREA", className: "cs-demo", parent: env.body, doc: env.doc })],
+  ];
+
+  for (const [label, host] of hosts) {
+    allowPaint = false;
+    env.doc.activeElement = host;
+    env.fireDoc("focusin", { target: host });
+    assert.equal(host.style.getPropertyPriority("caret-color"), "important", `${label}: fallback priority is important`);
+    assert.notEqual(host.style.getPropertyValue("caret-color"), "", `${label}: fallback value is set`);
+    assert.notEqual(host.style.getPropertyValue("caret-color"), "transparent", `${label}: fallback is not transparent`);
+
+    // Painting resumes -> inline fallback replaced by transparent hide, then blur removes it cleanly.
+    allowPaint = true;
+    follower.refresh();
+    assert.equal(host.style.getPropertyValue("caret-color"), "transparent", `${label}: successful paint hides native caret`);
+
+    env.doc.activeElement = env.body;
+    env.fireDoc("focusout", { target: host, relatedTarget: null });
+    assert.equal(host.style.getPropertyValue("caret-color"), "", `${label}: blur leaves no inline caret-color`);
+    assert.equal(host.style.getPropertyPriority("caret-color"), "", `${label}: blur leaves no !important`);
+
+    // Blur directly from the failed-paint state also cleans up the fallback.
+    allowPaint = false;
+    env.doc.activeElement = host;
+    env.fireDoc("focusin", { target: host });
+    assert.equal(host.style.getPropertyPriority("caret-color"), "important");
+    env.doc.activeElement = env.body;
+    env.fireDoc("focusout", { target: host, relatedTarget: null });
+    assert.equal(host.style.getPropertyValue("caret-color"), "", `${label}: blur from failed paint removes fallback`);
+  }
+
+  // Hidden-by-design states must NOT write the fallback override.
+  const block = hosts[0][1];
+  allowPaint = false;
+  env.doc.activeElement = block;
+  // 1. Range selection
+  block.selectionStart = 0;
+  block.selectionEnd = 3;
+  env.fireDoc("focusin", { target: block });
+  assert.equal(block.style.getPropertyValue("caret-color"), "", "range selection: no fallback override");
+  block.selectionStart = 3;
+  // 2. Covered by panel
+  env.body.classList.add("bp3-overlay-open");
+  follower.refresh();
+  assert.equal(block.style.getPropertyValue("caret-color"), "", "covered by panel: no fallback override");
+  env.body.classList.remove("bp3-overlay-open");
+  // 3. Blocked by open palette
+  env.doc.setCommandPalette(makeChainNode({ className: "rm-command-palette", parent: env.body }));
+  follower.refresh();
+  assert.equal(block.style.getPropertyValue("caret-color"), "", "blocked by palette: no fallback override");
+  env.doc.setCommandPalette(null);
+  // 4. Unfocused window
+  env.fireWin("blur");
+  assert.equal(block.style.getPropertyValue("caret-color"), "", "window blur: no fallback override");
+  follower.refresh();
+  assert.equal(block.style.getPropertyValue("caret-color"), "", "refresh while window blurred: no fallback override");
+  env.fireWin("focus");
+
+  // Dispose also clears fallback override.
+  assert.equal(block.style.getPropertyPriority("caret-color"), "important");
+  follower.dispose();
+  assert.equal(block.style.getPropertyValue("caret-color"), "", "dispose removes fallback override");
+});
+
+test("R1 CSS: every caret-color: transparent selector in src/extension.css requires cs-hide-native and is covered by hasStylesheetHiddenCaret", async () => {
+  const raw = await readFile(new URL("../src/extension.css", import.meta.url), "utf8");
+  const css = raw.replace(/\/\*[\s\S]*?\*\//g, "");
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  const matchedSelectors = [];
+  let m;
+  while ((m = ruleRe.exec(css))) {
+    const [, selList, decls] = m;
+    if (!/caret-color\s*:\s*transparent\b/i.test(decls)) continue;
+    for (const sel of selList.split(",").map((s) => s.trim()).filter(Boolean)) {
+      matchedSelectors.push(sel);
+    }
+  }
+  assert.ok(matchedSelectors.length >= 4, "expected stylesheet hide-native rules to exist");
+
+  for (const sel of matchedSelectors) {
+    assert.ok(
+      sel.includes("body.cs-active.cs-hide-native"),
+      `selector "${sel}" must gate on body.cs-active.cs-hide-native so Hide Roam's native caret works`,
+    );
+    // Build a synthetic element matching the rightmost compound selector.
+    const subject = sel.trim().split(/\s+/).pop();
+    const tagMatch = /^([a-z]+)/i.exec(subject);
+    const idPrefixMatch = /\[id\^="([^"]+)"\]/.exec(subject);
+    const classes = [...subject.matchAll(/\.([a-z0-9_-]+)/gi)].map((c) => c[1]);
+    const el = {
+      tagName: tagMatch ? tagMatch[1].toUpperCase() : "TEXTAREA",
+      id: idPrefixMatch ? `${idPrefixMatch[1]}test` : "",
+      className: classes.join(" "),
+      classList: makeClassList(classes),
+    };
+    assert.equal(
+      hasStylesheetHiddenCaret(el),
+      true,
+      `hasStylesheetHiddenCaret must cover "${sel}"`,
+    );
+  }
+});
+
+test("R3 canvas: high z-index panel in top 45px is not clipped when .rm-topbar has z-index auto (topbarZ 0), while normal blocks stay clipped", () => {
+  const env = createFakeEnv({ innerWidth: 1200, innerHeight: 700 });
+  const topbar = makeChainNode({
+    className: "rm-topbar",
+    parent: env.body,
+    box: { left: 0, top: 0, right: 1200, bottom: 45, width: 1200, height: 45 },
+  });
+  env.styles.set(topbar, { position: "static", zIndex: "auto", overflowX: "visible", overflowY: "visible" });
+  env.doc.setTopbar(topbar);
+
+  const panel = makeChainNode({ className: "ext-floating-panel", parent: env.body });
+  env.styles.set(panel, { position: "fixed", zIndex: "1000", overflowX: "visible", overflowY: "visible" });
+  const panelInput = makeField({
+    parent: panel,
+    doc: env.doc,
+    box: { left: 300, top: 8, right: 600, bottom: 38, width: 300, height: 30 },
+  });
+
+  const measurer = makeMeasurer(env);
+  withStartedEngine(env, measurer, { settings: { smoothEnabled: true } }, ({ engine, stepEngine }) => {
+    const follower = installCanvasCaret({
+      doc: env.doc,
+      win: env.win,
+      measurer,
+      getSettings: () => engine.settings,
+      getEngine: () => engine,
+    });
+
+    env.doc.activeElement = panelInput;
+    env.fireDoc("focusin", { target: panelInput });
+    stepEngine();
+    assert.equal(engine.getClipRect(panelInput).top, 0, "high-z panel ignores static/auto topbar");
+    assert.equal(engine.canvasWrapper.style.top, "0px");
+    assert.equal(engine.canvasWrapper.style.zIndex, "1001");
+    assert.equal(engine.animActive.x, 310);
+    assert.equal(engine.animActive.top, 16);
+
+    // A normal block (stackingZIndex 0) stays clipped below the topbar.
+    const block = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: env.body,
+      doc: env.doc,
+      box: { left: 100, top: 10, right: 500, bottom: 36, width: 400, height: 26 },
+    });
+    env.doc.activeElement = block;
+    env.fireDoc("focusout", { target: panelInput, relatedTarget: block });
+    env.fireDoc("focusin", { target: block });
+    stepEngine();
+    assert.equal(engine.getClipRect(block).top, 45, "normal block stays clipped below topbar");
+    assert.equal(engine.canvasWrapper.style.top, "45px");
+    assert.equal(measurer.latest(), null);
+    assert.equal(engine.animActive, null);
+
+    follower.dispose();
+  });
+});
+
+test("R4 top-layer: entering and exiting :fullscreen while focused promotes and demotes without focusin (lite and canvas)", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    let fullscreen = false;
+    env.documentElement.matches = (sel) => sel === ":fullscreen" && fullscreen;
+
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS }) })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS, smoothEnabled: true }), getEngine: () => engine });
+    const overlayEl = mode === "lite" ? ctrl.overlay : engine.canvasWrapper;
+
+    const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    raf.drain();
+    assert.equal(overlayEl.popoverOpen, false, `${mode}: not promoted before fullscreen`);
+
+    // Enter fullscreen without blurring block.
+    fullscreen = true;
+    env.topLayerStack.push(env.documentElement);
+    env.fireDoc("fullscreenchange", { target: env.documentElement });
+    raf.drain();
+    assert.equal(overlayEl.popoverOpen, true, `${mode}: promoted on entering fullscreen`);
+    assert.equal(env.topLayerStack.indexOf(overlayEl) > env.topLayerStack.indexOf(env.documentElement), true);
+
+    // Exit fullscreen without blurring block.
+    fullscreen = false;
+    env.topLayerStack.splice(env.topLayerStack.indexOf(env.documentElement), 1);
+    env.fireDoc("fullscreenchange", { target: env.documentElement });
+    raf.drain();
+    assert.equal(overlayEl.popoverOpen, false, `${mode}: demoted on exiting fullscreen`);
+    assert.equal(overlayEl.attributes.popover, undefined);
+
+    ctrl.dispose();
+  }
+});
+
+test("R4 top-layer: modal dialog close and reopen in the same frame keeps overlay above dialog in top-layer stack", () => {
+  const env = createFakeEnv();
+  const raf = rafQueue(env.win);
+  const measurer = makeMeasurer(env);
+  const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => ({ ...DEFAULTS }) });
+
+  const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+  let openModal = false;
+  const dialog = makeChainNode({
+    tagName: "DIALOG",
+    className: "strata-root",
+    parent: env.body,
+    matches: (sel) => sel === "dialog:modal" && openModal,
+  });
+  const dialogInput = makeField({ parent: dialog, doc: env.doc });
+
+  // Open modal #1
+  openModal = true;
+  env.topLayerStack.push(dialog);
+  env.doc.activeElement = dialogInput;
+  env.fireDoc("focusin", { target: dialogInput });
+  raf.drain();
+  assert.deepEqual(env.topLayerStack, [dialog, lite.overlay]);
+
+  // Close (focus returns to block) and reopen in the same frame before rAF flushes.
+  openModal = false;
+  env.topLayerStack.splice(env.topLayerStack.indexOf(dialog), 1);
+  env.doc.activeElement = block;
+  env.fireDoc("focusout", { target: dialogInput, relatedTarget: block });
+  env.fireDoc("focusin", { target: block });
+
+  openModal = true;
+  env.topLayerStack.push(dialog);
+  env.doc.activeElement = dialogInput;
+  env.fireDoc("focusout", { target: block, relatedTarget: dialogInput });
+  env.fireDoc("focusin", { target: dialogInput });
+  raf.drain();
+  assert.deepEqual(env.topLayerStack, [dialog, lite.overlay], "overlay re-promotes above reopened dialog");
+
+  // Also test close + reopen via capture-phase `close` event without focus leaving dialog.
+  openModal = false;
+  env.topLayerStack.splice(env.topLayerStack.indexOf(dialog), 1);
+  env.fireDoc("close", { target: dialog });
+  assert.equal(lite.overlay.popoverOpen, false, "close event demotes overlay synchronously");
+  openModal = true;
+  env.topLayerStack.push(dialog);
+  raf.drain();
+  assert.deepEqual(env.topLayerStack, [dialog, lite.overlay], "overlay re-promotes above dialog after close event");
+
+  lite.dispose();
+});
+
+test("R5 coveredByPanel: documentElement :fullscreen does not exempt background blocks from Studio or Blueprint modal; inner top-layer still exempt", () => {
+  const env = createFakeEnv();
+  env.documentElement.matches = (sel) => sel === ":fullscreen";
+
+  const block = makeField({ tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc });
+  env.body.classList.add("cs-studio-open");
+  assert.equal(coveredByPanel(block, env.doc), true, "block behind Studio stays covered in fullscreen");
+  env.body.classList.remove("cs-studio-open");
+  env.body.classList.add("bp3-overlay-open");
+  assert.equal(coveredByPanel(block, env.doc), true, "block behind Blueprint modal stays covered in fullscreen");
+
+  // A modal <dialog> inside <body> is still exempt from covering.
+  const dialog = makeChainNode({
+    tagName: "DIALOG",
+    className: "strata-root",
+    parent: env.body,
+    matches: (sel) => sel === "dialog:modal",
+  });
+  const dialogInput = makeField({ parent: dialog, doc: env.doc });
+  assert.equal(coveredByPanel(dialogInput, env.doc), false, "modal dialog inside body is not covered");
+
+  // And normal blocks stay clipped below .rm-topbar when documentElement is :fullscreen.
+  const topbar = makeChainNode({
+    className: "rm-topbar",
+    parent: env.body,
+    box: { left: 0, top: 0, right: 1200, bottom: 45, width: 1200, height: 45 },
+  });
+  env.doc.setTopbar(topbar);
+  const engine = makeFakeEngine(env, makeMeasurer(env));
+  assert.equal(engine.getClipRect(block).top, 45, "normal block stays below topbar when html is :fullscreen");
+});
+
+test("R6 composition: refresh() mid-composition does not paint, does not corrupt saved browser caret, and leaks nothing on blur/dispose", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const raf = rafQueue(env.win);
+    const measurer = makeMeasurer(env);
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer) : null;
+    const settings = { ...DEFAULTS, smoothEnabled: mode === "canvas", colorLight: "#123456", hideNativeCaret: true };
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+
+    const input = makeField({ parent: env.body, doc: env.doc });
+    env.doc.activeElement = input;
+    env.fireDoc("focusin", { target: input });
+    raf.drain();
+    assert.equal(input.style.getPropertyValue("caret-color"), "transparent");
+
+    env.fireDoc("compositionstart", { target: input });
+    assert.equal(input.style.getPropertyValue("caret-color"), "#123456");
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none");
+    else assert.equal(measurer.latest(), null);
+
+    // External refresh mid-composition (e.g. settings change, engine load, Studio toggle).
+    ctrl.refresh();
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none", "lite stays hidden on mid-composition refresh");
+    else assert.equal(measurer.latest(), null, "canvas stays cleared on mid-composition refresh");
+    assert.equal(input.style.getPropertyValue("caret-color"), "#123456", "compose caret stays visible");
+
+    env.fireDoc("compositionend", { target: input });
+    raf.drain();
+    assert.equal(input.style.getPropertyValue("caret-color"), "transparent", `${mode}: single custom caret after compositionend`);
+
+    env.doc.activeElement = env.body;
+    env.fireDoc("focusout", { target: input, relatedTarget: null });
+    ctrl.dispose();
+    assert.equal(input.style.getPropertyValue("caret-color"), "", `${mode}: no leaked caret-color`);
+    assert.equal(input.style.getPropertyPriority("caret-color"), "", `${mode}: no leaked !important`);
+  }
+});
+
+test("R7 range selection: non-collapsed selection hides the caret in both lite and canvas modes even when selectionColorEnabled is true", () => {
+  for (const mode of ["lite", "canvas"]) {
+    const env = createFakeEnv();
+    const measurer = makeMeasurer(env);
+    const settings = { ...DEFAULTS, smoothEnabled: mode === "canvas", selectionColorEnabled: true };
+    const engine = mode === "canvas" ? makeFakeEngine(env, measurer, { settings }) : null;
+    const ctrl = mode === "lite"
+      ? installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings })
+      : installCanvasCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings, getEngine: () => engine });
+
+    const input = makeField({ parent: env.body, doc: env.doc });
+    input.selectionStart = 1;
+    input.selectionEnd = 4;
+    env.doc.activeElement = input;
+    env.fireDoc("focusin", { target: input });
+
+    if (mode === "lite") assert.equal(ctrl.overlay.style.display, "none", "lite hides on range selection");
+    else assert.equal(measurer.latest(), null, "canvas hides on range selection");
+
+    ctrl.dispose();
+  }
+});
+
+test("R8 B8 canvas (body child): removing a modal dialog with a focused field clears measurer, demotes wrapper, wakes parked CursorEngine, and clears animActive", () => {
+  const env = createFakeEnv();
+  const measurer = makeMeasurer(env);
+  withStartedEngine(env, measurer, { settings: { smoothEnabled: true } }, ({ engine, stepEngine, parkEngine }) => {
+    const follower = installCanvasCaret({
+      doc: env.doc,
+      win: env.win,
+      measurer,
+      getSettings: () => engine.settings,
+      getEngine: () => engine,
+    });
+
+    const dialog = makeChainNode({
+      tagName: "DIALOG",
+      className: "strata-root",
+      parent: env.body,
+      matches: (sel) => sel === "dialog:modal",
+    });
+    const input = makeField({ parent: dialog, doc: env.doc });
+    env.doc.activeElement = input;
+    env.fireDoc("focusin", { target: input });
+    stepEngine();
+    assert.ok(engine.animActive, "engine draws modal field");
+    assert.equal(engine.canvasWrapper.popoverOpen, true);
+
+    // Park the engine, then remove the dialog without firing focusout.
+    parkEngine();
+    input.isConnected = false;
+    dialog.isConnected = false;
+    env.doc.activeElement = env.body;
+    env.observers[0].cb([{ addedNodes: [], removedNodes: [dialog] }]);
+
+    assert.equal(measurer.latest(), null, "measurer cleared");
+    assert.equal(engine.canvasWrapper.popoverOpen, false, "wrapper demoted");
+    assert.equal(engine.canvasWrapper.style.zIndex, "40");
+    assert.equal(engine._parked, false, "measurer.clear() woke parked engine");
+    assert.ok(stepEngine() > 0);
+    assert.equal(engine.animActive, null, "engine cleared animActive");
+
+    follower.dispose();
+  });
+});
+
+test("R8 B8 canvas (nested unobserved container + mid-composition): ResizeObserver releases disconnected field, resets composing, wakes parked engine, and caretCoords rejects disconnected el", () => {
+  const env = createFakeEnv();
+  const measurer = makeMeasurer(env);
+  withStartedEngine(env, measurer, { settings: { smoothEnabled: true } }, ({ engine, stepEngine, parkEngine }) => {
+    const follower = installCanvasCaret({
+      doc: env.doc,
+      win: env.win,
+      measurer,
+      getSettings: () => engine.settings,
+      getEngine: () => engine,
+    });
+
+    const container = makeChainNode({ className: "nested-modal", parent: env.body });
+    const input = makeField({ parent: container, doc: env.doc });
+    env.doc.activeElement = input;
+    env.fireDoc("focusin", { target: input });
+    stepEngine();
+    assert.ok(engine.animActive);
+
+    // Direct caretCoords guard: disconnected rect.el returns null even before measurer.clear().
+    input.isConnected = false;
+    assert.equal(caretCoords(engine), null, "caretCoords returns null when rect.el is disconnected");
+    input.isConnected = true;
+    assert.ok(caretCoords(engine));
+
+    // Park engine, then unmount nested input (not observed by portalObserver) via ResizeObserver.
+    parkEngine();
+    input.isConnected = false;
+    env.doc.activeElement = env.body;
+    env.resizeObservers[0].fire(input, 0, 0);
+    assert.equal(follower.active, null);
+    assert.equal(measurer.latest(), null);
+    assert.equal(engine._parked, false, "unmount woke parked engine");
+    stepEngine();
+    assert.equal(engine.animActive, null);
+
+    // Repeat mid-composition (Probe 8): onHostResize must release before the composing guard and reset composing.
+    const input2 = makeField({ parent: container, doc: env.doc });
+    env.doc.activeElement = input2;
+    env.fireDoc("focusin", { target: input2 });
+    env.fireDoc("compositionstart", { target: input2 });
+    input2.isConnected = false;
+    env.doc.activeElement = env.body;
+    env.resizeObservers[0].fire(input2, 0, 0);
+    assert.equal(follower.active, null, "mid-composition unmount released active target");
+
+    // Subsequent typing in a new field works (proving composing was reset to false).
+    const nextField = makeField({ parent: env.body, doc: env.doc });
+    env.doc.activeElement = nextField;
+    env.fireDoc("input", { target: nextField });
+    assert.ok(measurer.latest(), "composing was reset so subsequent input measures");
+    stepEngine();
+    assert.ok(engine.animActive);
+
+    follower.dispose();
+  });
+});
+
+test("R9 clip: empty clip intersection returns a zero rect instead of falling back to the full viewport", () => {
+  const env = createFakeEnv({ innerWidth: 1200, innerHeight: 700 });
+  const scroller = makeChainNode({
+    className: "dialog-scroll",
+    parent: env.body,
+    box: { left: 100, top: 200, right: 500, bottom: 180, width: 400, height: 0 },
+  });
+  env.styles.set(scroller, { position: "relative", zIndex: "auto", overflowX: "hidden", overflowY: "auto" });
+  const field = makeField({
+    parent: scroller,
+    doc: env.doc,
+    box: { left: 120, top: 220, right: 420, bottom: 250, width: 300, height: 30 },
+  });
+  env.doc.activeElement = field;
+
+  const measurer = makeMeasurer(env);
+  withStartedEngine(env, measurer, { settings: { smoothEnabled: true } }, ({ engine, stepEngine }) => {
+    const rawClip = getCaretClipRect(engine, env.doc, field);
+    assert.deepEqual(rawClip, { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 });
+    const curClip = engine.getClipRect(field);
+    assert.deepEqual(curClip, { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }, "currentClipRect does not fall back to full viewport");
+
+    stepEngine();
+    assert.equal(engine.canvasWrapper.style.width, "0px", "wrapper collapses to 0 width on empty clip");
+    assert.equal(engine.canvasWrapper.style.height, "0px", "wrapper collapses to 0 height on empty clip");
+  });
 });
