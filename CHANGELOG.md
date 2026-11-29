@@ -4,6 +4,34 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+### Added
+- AI tools: `caret_diagnose` (reports active engine, focused and recent fields with plain-language reasons without leaking note content, and update timing) and `caret_delete_style` (deletes a stored style by name).
+- `caret_set_look`: single-level `undo`, `previous` changed-values map, `canvasBecause`, and `did_you_mean` suggestions on unknown keys.
+- `caret_get_look`: `describe` setting catalogue by group, `theme`, and `canvasBecause`.
+- Occlusion guard: checks whether the caret point is covered by another element on the page (sticky bars, panels, dialogs) and hides the custom caret until uncovered.
+
+### Changed
+- Selection colour now applies to selected text in browser-caret, lite, and canvas modes without switching to the canvas engine, honours caret opacity, and updates live on light/dark theme changes.
+- Studio preview group stays pinned at the top of the drawer while scrolling (unpins on viewports under 560 px tall, preview height capped at 33 vh).
+- AI tools reshaped for Tool Hub discovery: registered as `Roam Caret (text cursor)`, compact schemas with settings grouped inside `look` (top-level keys from 0.7 still accepted), and a concise guide.
+- Retired the inert Row tint (`rowTypeTint` / `rowTypeTintAmount`) setting from the canvas switch, Studio, and AI tools while keeping saved styles compatible.
+
+### Fixed
+- Aligned text (`text-align: center`, `right`, `justify`) and `word-spacing`: the caret mirror now copies both and keeps line text after the caret for non-start alignment so the caret lands on the insertion point.
+- Fields inside static flex or grid items with `z-index` now raise the caret above the item instead of painting behind it.
+- Caret at the exact right or bottom edge of a text box now uses the actual right and bottom borders with half-pixel edge tolerance so wrapped end-of-line carets stay visible.
+- Read-only and disabled fields are no longer treated as caret hosts.
+- Plain Line with default `showChar` on now reaches browser-caret mode without running the overlay per key.
+- Glow now draws in canvas mode whenever `glow` is on, matching lite mode; `smear` on a Beam no longer switches to the canvas engine.
+- Idle Stardust and Idle fade now start at their delay even when blinking is off.
+- Torch stops its loop once settled with nothing pulsing; `.rm-topbar` is cached instead of queried on a timer; wheel, scroll, and pointer events with no active caret no longer spin the canvas loop.
+- Canvas mode now draws each keystroke in the same frame it is measured (still one measure per key and at most one draw per frame) and shares one clip-chain read within the frame.
+- Typing effects (sound, combo, speed demon, pop letters, thunderstrike) fire only for real typing keys inside a caret host, not with Cmd/Ctrl held, during IME composition, or outside a field; `_lastPrintableKey` clears on focus change and expires quickly.
+- `save_as` refuses `__proto__`, `constructor`, and `prototype`, applies look and style atomically on storage failure, serializes concurrent calls, matches style names case-insensitively, and enforces the 48-character limit by Unicode code points; all tool `execute` calls accept `null` or no argument and carry an `error` message on failure.
+- Studio now shows/hides gradient stops 3–4 immediately when stop count changes, updates slider value labels live while dragging, syncs colour swatches on valid hex entry, normalises and persists half-typed numbers on close, and ignores Escape during IME composition.
+- `importShareCode` refuses cleanly at the 60-style limit instead of dropping or evicting styles, and `uniquePresetName` avoids reserved names.
+- `diagnoseCaret` cleans up its observer and keydown listener on unload or re-run; top-layer dialog fields are exempt from command-palette blocking; followers created mid-composition recognize `input` with `isComposing`; Open settings skips its delayed toast after unload; and fire-and-forget settings writes log failures once.
+
 ## [0.8.0] - 2026-11-29
 
 ### Changed

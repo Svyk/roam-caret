@@ -51,19 +51,23 @@ Directly under **Look** on the Roam Caret tab:
 Every text field: blocks, the command palette, Find or Create, Roam Depot's search, the text fields in Roam's Settings and in the Studio, and other extensions' panels and dialogs.
 
 - A field inside a modal `<dialog>`, an open popover or a fullscreen element is in the browser's top layer, above every z-index. While such a field has focus the caret joins the top layer through the Popover API, so it shows above the dialog. Nothing is added inside the other extension's dialog.
-- Password fields and Roam Grid (`.rg-root`) keep the browser caret. So do number and email fields and contenteditable editors, which the caret cannot measure.
+- Password fields, Roam Grid (`.rg-root`), and read-only or disabled fields are skipped. So are number and email fields and contenteditable editors, which the caret cannot measure.
 - A field keeps its browser caret whenever the custom caret cannot be drawn there. The browser caret is hidden only while the custom one is painted.
-- A field covered by the Studio or by a Roam dialog draws nothing, and with the command palette open only its own search box does. The caret comes back by itself when the cover goes away.
-- A text selection hides the caret, as the browser does, and the selected text takes the caret colour.
+- A field covered by the Studio, a Roam dialog, or any sticky bar or panel sitting over the caret's spot hides the custom caret instead of painting over the cover, and with the command palette open only its own search box (or a top-layer dialog) draws. The caret comes back by itself when the cover goes away.
+- A text selection hides the caret, as the browser does, and the selected text takes the selection colour (when enabled) or the caret colour — in every mode, without switching to the canvas engine.
 
 ## AI tools
 
-Roam Caret publishes two tools on `window.RoamExtensionTools["roam-caret"]`, the registry that [Tool Hub](https://github.com/Svyk/roam-tool-hub) and Chief of Staff read. With Tool Hub installed, an AI agent can design a caret for you and you watch it change as it works. That covers agents on Roam's local MCP and, through Tool Hub's chat bridge, Roam's built-in chat.
+Roam Caret publishes four tools on `window.RoamExtensionTools["roam-caret"]` (named **Roam Caret (text cursor)**), the registry that [Tool Hub](https://github.com/Svyk/roam-tool-hub) and Chief of Staff read. With Tool Hub installed, an AI agent can inspect, design, or troubleshoot your caret live. That covers agents on Roam's local MCP and, through Tool Hub's chat bridge, Roam's built-in chat.
 
 | Tool | Kind | What it does |
 |---|---|---|
-| `caret_get_look` | read | Returns the current look, the active style, and the names of the built-in and saved styles. |
-| `caret_set_look` | write | Changes any look setting live: shape, colours, thickness, glow, blink and every Studio effect. It checks every value first and applies nothing if one is invalid. It can start from a named style or from the defaults, and can save the result as a style. It will not replace a saved style unless told to. |
+| `caret_get_look` | read | Returns the current look, active style, built-in and stored style names, theme, and `canvasBecause`. Pass `describe` (`all`, `shape`, `colour`, `blink`, `movement`, `effects`, `torch`, `selection`, or `sound`) to list settings with type, range, options, default, current value and meaning. |
+| `caret_set_look` | write | Changes settings live inside `look` (for example `{"look":{"cursorStyle":"Beam","glow":true}}`). Checks every value first and applies nothing if one is invalid, returns `previous` and `canvasBecause`, can start from a named `style` or `from_default`, save with `save_as`, or revert the last change with `undo: true`. |
+| `caret_diagnose` | read | Reports which engine is active, the field in focus now and up to 8 recent field outcomes with the plain reason Roam Caret drew or left the browser caret (without leaking note text), plus median and p90 update timing. |
+| `caret_delete_style` | write | Deletes one stored style by name. Built-in styles cannot be deleted. |
+
+Top-level look keys from 0.7 still work in `caret_set_look`.
 
 Changing the caret is a writing tool, and Tool Hub keeps writing tools off for a newly seen extension. In Tool Hub's settings, switch on **Roam Caret — allow writing tools**. The built-in chat still asks before each change unless you allow Roam Caret for that chat.
 
