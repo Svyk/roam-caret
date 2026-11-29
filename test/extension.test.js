@@ -1459,3 +1459,53 @@ test("D15: diagnoseCaret cleans up observer and keydown on teardown and re-run; 
     console.error = origError;
   }
 });
+
+test("F6 & F9: live Studio edit + Escape clears activePreset, and enabled=false stops measurer and themeObserver", async () => {
+  const api = fakeExtensionApi();
+  const origMO = globalThis.MutationObserver;
+  const observers = [];
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      this.cb = cb;
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe() {}
+    disconnect() { this.disconnected = true; }
+  };
+  try {
+    const cleanup = await extension.onload({ extensionAPI: api });
+    const runtime = getRuntime();
+
+    // F6: select a built-in look, apply a live slider/input edit, then close Studio (Escape).
+    runtime._set({ ...BUILTIN_PRESETS.Fast, activePreset: "Fast" });
+    assert.equal(runtime._settings.activePreset, "Fast");
+    runtime.openSettings();
+    runtime._setLive({ caretWidthPx: 9 });
+    assert.equal(runtime._settings.activePreset, "", "live edit immediately clears activePreset");
+    runtime.closeSettings();
+    assert.equal(runtime._settings.activePreset, "", "Escape/close keeps activePreset cleared in memory");
+    assert.equal(api.settings.get(OPTIONS_KEY)?.activePreset, "", "Escape/close persists cleared activePreset");
+
+    // F9: enabled=false disposes measurer, removes mirror, and disconnects its themeObserver.
+    assert.ok(runtime._measurer, "measurer running while enabled in lite mode");
+    const liveWhileOn = observers.filter((o) => !o.disconnected).length;
+    assert.ok(liveWhileOn > 0);
+    runtime._set({ enabled: false });
+    assert.equal(runtime._measurer, null, "enabled=false disposes measurer");
+    const liveWhileOff = observers.filter((o) => !o.disconnected).length;
+    assert.equal(liveWhileOff, 0, "enabled=false disconnects all observers including themeObserver");
+    const mirrorsWhileOff = document.body.children.filter((n) => n.attributes?.["aria-hidden"] === "true");
+    assert.equal(mirrorsWhileOff.length, 0, "enabled=false removes mirror from body");
+
+    // Turning enabled back on restores measurer and mirror.
+    runtime._set({ enabled: true });
+    assert.ok(runtime._measurer, "enabled=true restores measurer");
+    const mirrorsRestored = document.body.children.filter((n) => n.attributes?.["aria-hidden"] === "true");
+    assert.equal(mirrorsRestored.length, 1, "enabled=true remounts mirror");
+
+    await cleanup();
+  } finally {
+    globalThis.MutationObserver = origMO;
+  }
+});

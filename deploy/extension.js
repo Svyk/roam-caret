@@ -2329,9 +2329,15 @@ function createOutcomeRecorder() {
     if (activeEl !== void 0) {
       const activeId = idOf(activeEl);
       if (activeId !== lastElId) {
-        const info = classifyNonHost(activeEl, doc);
-        nowOut = { field: info.field, caret: info.caret, reason: info.reason };
-        nowInChat = info.field ? isChatField(activeEl) : false;
+        if (activeEl && activeEl.isConnected !== false && isCaretHost(activeEl)) {
+          const field = describeField(activeEl, doc);
+          nowOut = { field, caret: "browser", reason: DIAG_REASONS.NOT_MEASURED };
+          nowInChat = field ? isChatField(activeEl) : false;
+        } else {
+          const info = classifyNonHost(activeEl, doc);
+          nowOut = { field: info.field, caret: info.caret, reason: info.reason };
+          nowInChat = info.field ? isChatField(activeEl) : false;
+        }
       }
     }
     return {
@@ -4216,6 +4222,7 @@ var init_caret_lite = __esm({
     init_theme();
     DIAG_REASONS = Object.freeze({
       DRAWN: "Drawn.",
+      NOT_MEASURED: "Not measured yet.",
       NO_FIELD: "No text field has focus.",
       PASSWORD: "Password fields always keep the browser caret.",
       READONLY: "Read-only or disabled fields have no editing caret.",
@@ -4230,6 +4237,7 @@ var init_caret_lite = __esm({
       OCCLUDED: "Something on the page is on top of the field.",
       TOP_LAYER_FAIL: "The caret could not be raised above a dialog.",
       BROWSER_MODE: "The look needs no drawing, so the browser's caret is used in the caret colour.",
+      ENGINE_FAILED: "The canvas engine stopped after repeated errors, so the browser caret is used.",
       OFF: "Roam Caret is off.",
       MOBILE: "Roam Caret does not draw on mobile.",
       SUSPENDED: "Roam Caret is suspended."
@@ -8236,6 +8244,7 @@ var CursorSmithRuntime = class {
     this._lastUndo = null;
     this._committedSettings = null;
     this._persistEpoch = 0;
+    this._engineFailed = false;
     this.pendingPresetName = "";
     this.lifecycle.add(() => this.teardown());
   }
@@ -8476,6 +8485,9 @@ var CursorSmithRuntime = class {
   engineFailed(err) {
     console.error("[roam-caret] engine stopped after repeated frame errors:", err);
     this.stopEngine();
+    this.stopMeasurer();
+    this._mode = "off";
+    this._engineFailed = true;
     this.clearBodyClasses();
     if (this._fatalNotice) return;
     this._fatalNotice = true;
@@ -8507,10 +8519,12 @@ var CursorSmithRuntime = class {
   }
   applySettings() {
     if (this._suspended) return;
+    this._engineFailed = false;
     if (this.mobile || !this._settings.enabled) {
       this.stopLite();
       this.stopNative();
       this.stopEngine();
+      this.stopMeasurer();
       this._mode = "off";
       return;
     }
@@ -8702,14 +8716,14 @@ var CursorSmithRuntime = class {
     const doc = typeof document !== "undefined" ? document : null;
     const activeEl = doc?.activeElement || null;
     const enabled = this._settings.enabled !== false;
-    const engine = this._mode === "canvas" ? "canvas" : this._mode === "native" ? "browser" : this._mode === "lite" ? "lite" : needsCanvas(this._settings) ? "canvas" : isPlainLine(this._settings) ? "browser" : "lite";
+    const engine = this._engine ? "canvas" : this._lite ? "lite" : this._native ? "browser" : this._canvasFollower && this._mode === "canvas" ? "canvas" : "browser";
     const ctrl = this._canvasFollower || this._lite || this._native;
     const snap = ctrl?.diagnose?.() || this._diagRecorder.snapshot(activeEl, doc);
     let now = snap.now;
     let nowInChat = !!snap.nowInChat;
-    if (this._suspended || this.mobile || !enabled) {
+    if (this._suspended || this.mobile || !enabled || this._engineFailed) {
       const field = describeField(activeEl, doc);
-      const reason = this._suspended ? DIAG_REASONS.SUSPENDED : this.mobile ? DIAG_REASONS.MOBILE : DIAG_REASONS.OFF;
+      const reason = this._suspended ? DIAG_REASONS.SUSPENDED : this.mobile ? DIAG_REASONS.MOBILE : !enabled ? DIAG_REASONS.OFF : DIAG_REASONS.ENGINE_FAILED;
       now = { field, caret: field ? "browser" : "none", reason };
       nowInChat = field ? isChatField(activeEl) : false;
     }
@@ -8955,7 +8969,7 @@ var CursorSmithRuntime = class {
     if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
   }
   _setLive(patch) {
-    this._settings = normalizeSettings({ ...this._settings, ...patch });
+    this._settings = this._buildNextSettings(patch);
     this._liveDirty = true;
     this.applySettings();
   }

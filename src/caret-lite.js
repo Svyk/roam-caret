@@ -15,6 +15,7 @@ function isReadOnlyOrDisabledField(el) {
 
 export const DIAG_REASONS = Object.freeze({
   DRAWN: "Drawn.",
+  NOT_MEASURED: "Not measured yet.",
   NO_FIELD: "No text field has focus.",
   PASSWORD: "Password fields always keep the browser caret.",
   READONLY: "Read-only or disabled fields have no editing caret.",
@@ -29,6 +30,7 @@ export const DIAG_REASONS = Object.freeze({
   OCCLUDED: "Something on the page is on top of the field.",
   TOP_LAYER_FAIL: "The caret could not be raised above a dialog.",
   BROWSER_MODE: "The look needs no drawing, so the browser's caret is used in the caret colour.",
+  ENGINE_FAILED: "The canvas engine stopped after repeated errors, so the browser caret is used.",
   OFF: "Roam Caret is off.",
   MOBILE: "Roam Caret does not draw on mobile.",
   SUSPENDED: "Roam Caret is suspended.",
@@ -167,9 +169,15 @@ export function createOutcomeRecorder() {
     if (activeEl !== undefined) {
       const activeId = idOf(activeEl);
       if (activeId !== lastElId) {
-        const info = classifyNonHost(activeEl, doc);
-        nowOut = { field: info.field, caret: info.caret, reason: info.reason };
-        nowInChat = info.field ? isChatField(activeEl) : false;
+        if (activeEl && activeEl.isConnected !== false && isCaretHost(activeEl)) {
+          const field = describeField(activeEl, doc);
+          nowOut = { field, caret: "browser", reason: DIAG_REASONS.NOT_MEASURED };
+          nowInChat = field ? isChatField(activeEl) : false;
+        } else {
+          const info = classifyNonHost(activeEl, doc);
+          nowOut = { field: info.field, caret: info.caret, reason: info.reason };
+          nowInChat = info.field ? isChatField(activeEl) : false;
+        }
       }
     }
     return {

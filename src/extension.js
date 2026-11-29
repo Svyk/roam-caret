@@ -193,6 +193,7 @@ class CursorSmithRuntime {
     this._lastUndo = null;
     this._committedSettings = null;
     this._persistEpoch = 0;
+    this._engineFailed = false;
     this.pendingPresetName = "";
     this.lifecycle.add(() => this.teardown());
   }
@@ -460,6 +461,9 @@ class CursorSmithRuntime {
   engineFailed(err) {
     console.error("[roam-caret] engine stopped after repeated frame errors:", err);
     this.stopEngine();
+    this.stopMeasurer();
+    this._mode = "off";
+    this._engineFailed = true;
     this.clearBodyClasses();
     if (this._fatalNotice) return;
     this._fatalNotice = true;
@@ -494,10 +498,12 @@ class CursorSmithRuntime {
 
   applySettings() {
     if (this._suspended) return;
+    this._engineFailed = false;
     if (this.mobile || !this._settings.enabled) {
       this.stopLite();
       this.stopNative();
       this.stopEngine();
+      this.stopMeasurer();
       this._mode = "off";
       return;
     }
@@ -715,30 +721,28 @@ class CursorSmithRuntime {
     const doc = typeof document !== "undefined" ? document : null;
     const activeEl = doc?.activeElement || null;
     const enabled = this._settings.enabled !== false;
-    const engine = this._mode === "canvas"
+    const engine = this._engine
       ? "canvas"
-      : this._mode === "native"
-        ? "browser"
-        : this._mode === "lite"
-          ? "lite"
-          : needsCanvas(this._settings)
-            ? "canvas"
-            : isPlainLine(this._settings)
-              ? "browser"
-              : "lite";
+      : this._lite
+        ? "lite"
+        : this._native
+          ? "browser"
+          : (this._canvasFollower && this._mode === "canvas" ? "canvas" : "browser");
 
     const ctrl = this._canvasFollower || this._lite || this._native;
     const snap = ctrl?.diagnose?.() || this._diagRecorder.snapshot(activeEl, doc);
 
     let now = snap.now;
     let nowInChat = !!snap.nowInChat;
-    if (this._suspended || this.mobile || !enabled) {
+    if (this._suspended || this.mobile || !enabled || this._engineFailed) {
       const field = describeField(activeEl, doc);
       const reason = this._suspended
         ? DIAG_REASONS.SUSPENDED
         : this.mobile
           ? DIAG_REASONS.MOBILE
-          : DIAG_REASONS.OFF;
+          : !enabled
+            ? DIAG_REASONS.OFF
+            : DIAG_REASONS.ENGINE_FAILED;
       now = { field, caret: field ? "browser" : "none", reason };
       nowInChat = field ? isChatField(activeEl) : false;
     }
@@ -1019,7 +1023,7 @@ class CursorSmithRuntime {
   }
 
   _setLive(patch) {
-    this._settings = normalizeSettings({ ...this._settings, ...patch });
+    this._settings = this._buildNextSettings(patch);
     this._liveDirty = true;
     this.applySettings();
   }

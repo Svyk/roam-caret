@@ -709,7 +709,29 @@ test("caret_diagnose reports engine, theme, now, recent, timing samples, chat no
     await tools.caret_set_look.execute({ enabled: false });
     const offDiag = await tools.caret_diagnose.execute({});
     assert.equal(offDiag.enabled, false);
+    assert.equal(offDiag.engine, "browser");
     assert.equal(offDiag.now.reason, DIAG_REASONS.OFF);
+
+    // F7 (1): freshly focused caret host before its first rAF measure reports "Not measured yet.".
+    await tools.caret_set_look.execute({ enabled: true, look: { cursorStyle: "Box", glow: true } });
+    const freshBlock = globalThis.document.createElement("textarea");
+    freshBlock.className = "rm-block__input";
+    freshBlock.isConnected = true;
+    freshBlock.getBoundingClientRect = () => ({ left: 100, top: 100, width: 200, height: 30, right: 300, bottom: 130 });
+    globalThis.document.activeElement = freshBlock;
+    const beforeMeasure = await tools.caret_diagnose.execute({});
+    assert.equal(beforeMeasure.now.caret, "browser");
+    assert.equal(beforeMeasure.now.reason, DIAG_REASONS.NOT_MEASURED);
+
+    // F7 (2): after canvas engine fails, diagnose reports what is actually running (browser), not "canvas".
+    await tools.caret_set_look.execute({ look: { smoothEnabled: true } });
+    await runtime._engineStart;
+    runtime.engineFailed(new Error("simulated failure"));
+    const afterFail = await tools.caret_diagnose.execute({});
+    const lookAfterFail = await tools.caret_get_look.execute({});
+    assert.equal(afterFail.engine, "browser", "engine is browser after canvas failure stops engine");
+    assert.equal(lookAfterFail.mode, "off", "mode is off after canvas failure");
+    assert.equal(afterFail.now.reason, DIAG_REASONS.ENGINE_FAILED);
   });
 });
 
