@@ -283,6 +283,7 @@ function makePalette(doc, portalZ = "1000") {
 function installHarness(rectOverrides = {}, textareaExtras = {}, settingsOverrides = {}, options = {}) {
   const { doc, win, body, listeners, observers } = createFakeDoc();
   if (options.prefersDark) win.prefersDark = true;
+  if (options.performance) win.performance = options.performance;
   const rect = {
     x: 10,
     y: 20,
@@ -2069,8 +2070,14 @@ test("isCaretHost: inputs without selection APIs keep the browser caret", () => 
   }
 });
 
-test("a range selection, or a covered or non-host field, stops the settle loop", () => {
-  const { doc, win, body, listeners, textarea } = installHarness();
+test("a range selection or non-host stops settle immediately; a covered field polls with 0 measures until the settle window expires", () => {
+  let nowMs = 100;
+  const { doc, win, body, listeners, textarea, measurer } = installHarness(
+    {},
+    {},
+    {},
+    { performance: { now: () => nowMs } },
+  );
   const raf = rafQueue(win);
   listeners.get("focusin")({ target: textarea });
   raf.flush();
@@ -2086,10 +2093,21 @@ test("a range selection, or a covered or non-host field, stops the settle loop",
   listeners.get("focusin")({ target: textarea });
   raf.flush();
   assert.ok(raf.frames.length > 0);
+  let coveredMeasures = 0;
+  const baseMeasure = measurer.measure.bind(measurer);
+  measurer.measure = (el) => {
+    coveredMeasures += 1;
+    return baseMeasure(el);
+  };
   body.classList.add("bp3-overlay-open");
   listeners.get("input")({ target: textarea });
   raf.flush();
-  assert.equal(raf.frames.length, 0, "covered: no further frames");
+  assert.equal(raf.frames.length, 1, "covered: keeps polling the cover during the settle window");
+  assert.equal(coveredMeasures, 0, "covered: 0 measures while hidden");
+  nowMs += 1100;
+  raf.flush();
+  assert.equal(raf.frames.length, 0, "covered: stops settling once the settle window expires");
+  assert.equal(coveredMeasures, 0);
   body.classList.remove("bp3-overlay-open");
 
   listeners.get("focusin")({ target: textarea });
@@ -2155,7 +2173,7 @@ test("skipped Roam Grid keeps the native caret; a Plexus board hides it", () => 
 
 test("extension.css restores the native caret only inside Roam Grid", async () => {
   const css = await readFile(new URL("../src/extension.css", import.meta.url), "utf8");
-  assert.match(css, /body\.cs-active\.cs-hide-native \.rg-root \.rm-block__input/);
+  assert.match(css, /body\.cs-active\.cs-hide-native \.rg-root textarea\.rm-block__input/);
   assert.match(css, /body\.cs-active\.cs-hide-native \.rg-root textarea\[id\^="block-input-"\]/);
   assert.match(css, /caret-color:\s*auto !important/);
   assert.doesNotMatch(css, /\.pxd-root/);
