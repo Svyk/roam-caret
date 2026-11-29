@@ -1609,3 +1609,94 @@ test("R2-F3: runtime ensureMeasurer forwards measure options ({ verified: true }
     globalThis.document.activeElement = origActive;
   }
 });
+
+test("R2-F4: saveStyle, importShareCode, and mirrorToDepot stop after unload and never overwrite a reloaded runtime", async () => {
+  installMinimalDom();
+  const api = fakeExtensionApi();
+  const baseSet = api.settings.set;
+
+  // 1. saveStyle awaiting _setStyleName across unload + reload must not overwrite rt2's options.
+  let releaseSaveName = null;
+  api.settings.set = async (k, v) => {
+    if (k === "cs-style-name" && v === "StaleSave") {
+      await new Promise((res) => { releaseSaveName = res; });
+    }
+    return baseSet(k, v);
+  };
+  const cleanup1 = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
+  const rt1 = getRuntime();
+  const staleSave = rt1.saveStyle("StaleSave");
+  await Promise.resolve();
+  await cleanup1();
+  await extension.onunload();
+
+  api.settings.set = baseSet;
+  const cleanup2 = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
+  const rt2 = getRuntime();
+  rt2._set({ caretWidthPx: 10, colorDark: "#123456" });
+  assert.equal(api.settings.get(OPTIONS_KEY)?.caretWidthPx, 10);
+
+  releaseSaveName();
+  const saveRes = await staleSave;
+  await Promise.resolve();
+  assert.equal(saveRes, null, "disposed saveStyle aborts cleanly");
+  assert.equal(api.settings.get(OPTIONS_KEY)?.caretWidthPx, 10, "reloaded runtime options untouched by dead saveStyle");
+  assert.equal("StaleSave" in (api.settings.get(OPTIONS_KEY)?.presets || {}), false, "dead saveStyle did not write preset");
+
+  // 2. importShareCode awaiting _setStyleName across unload + reload must not overwrite rt3.
+  let releaseImportName = null;
+  const code = presetToCode("StaleImport", { ...pickLook(DEFAULTS), cursorStyle: "Beam", colorDark: "#abcdef" });
+  await baseSet("cs-import-code", code);
+  api.settings.set = async (k, v) => {
+    if (k === "cs-style-name" && v === "StaleImport") {
+      await new Promise((res) => { releaseImportName = res; });
+    }
+    return baseSet(k, v);
+  };
+  const staleImport = rt2.importShareCode();
+  await Promise.resolve();
+  await cleanup2();
+  await extension.onunload();
+
+  api.settings.set = baseSet;
+  await baseSet("cs-import-code", "keep-me");
+  const cleanup3 = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
+  const rt3 = getRuntime();
+  rt3._set({ caretWidthPx: 12 });
+
+  releaseImportName();
+  await staleImport;
+  await Promise.resolve();
+  assert.equal(api.settings.get(OPTIONS_KEY)?.caretWidthPx, 12, "reloaded runtime options untouched by dead importShareCode");
+  assert.equal(api.settings.get("cs-import-code"), "keep-me", "dead importShareCode did not clear cs-import-code");
+
+  // 3. mirrorToDepot paused mid-loop across unload + reload must not write subsequent cs-* keys.
+  let releaseMirror = null;
+  let pausedOnce = false;
+  api.settings.set = async (k, v) => {
+    if (!pausedOnce && k === "cs-shape" && v === "Underline") {
+      pausedOnce = true;
+      await new Promise((res) => { releaseMirror = res; });
+    }
+    return baseSet(k, v);
+  };
+  rt3._set({ cursorStyle: "Underline", colorDark: "#aaaaaa" });
+  await Promise.resolve();
+  await cleanup3();
+  await extension.onunload();
+
+  api.settings.set = baseSet;
+  const cleanup4 = await extension.onload({ extensionAPI: api, extension: { version: VERSION } });
+  const rt4 = getRuntime();
+  rt4._set({ cursorStyle: "Box", colorDark: "#ffffff" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(api.settings.get("cs-color-dark"), "#ffffff");
+
+  releaseMirror();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(api.settings.get("cs-color-dark"), "#ffffff", "dead mirrorToDepot did not clobber subsequent Depot keys");
+
+  await cleanup4();
+  await extension.onunload();
+});

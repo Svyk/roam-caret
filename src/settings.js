@@ -65,16 +65,19 @@ export function projectToDepot(settings) {
   return out;
 }
 
-export async function mirrorToDepot(extensionAPI, settings, keys) {
+export async function mirrorToDepot(extensionAPI, settings, keys, isDisposed) {
+  if (isDisposed?.()) return 0;
   const projected = projectToDepot(settings);
   const ids = keys ?? Object.keys(MIRROR);
   let writes = 0;
   for (const id of ids) {
+    if (isDisposed?.()) return writes;
     if (!(id in MIRROR)) continue;
     const value = projected[id];
     if (extensionAPI.settings.get(id) !== value) {
       await extensionAPI.settings.set(id, value);
       writes += 1;
+      if (isDisposed?.()) return writes;
     }
   }
   return writes;

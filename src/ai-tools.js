@@ -436,7 +436,9 @@ function resolveStyle(name, settings) {
     ...Object.keys(BUILTIN_PRESETS).map((n) => [n, BUILTIN_PRESETS[n]]),
     ...Object.keys(presets).map((n) => [n, presets[n]]),
   ].filter(([n]) => n.toLowerCase() === lower);
-  return hits.length === 1 ? { name: hits[0][0], snap: hits[0][1] } : null;
+  if (hits.length === 1) return { name: hits[0][0], snap: hits[0][1] };
+  if (hits.length > 1) return { ambiguous: true, matches: hits.map(([n]) => n) };
+  return null;
 }
 
 function formatInvalidErrors(errors) {
@@ -755,6 +757,16 @@ function createSetLookTool(runtime) {
                 style,
                 styles: styleLists(before),
                 error: `Unknown style "${style}". Pick one from styles.builtin or styles.saved.`,
+              };
+            }
+            if (resolved.ambiguous) {
+              return {
+                ok: false,
+                code: "ambiguous-style",
+                style,
+                matches: resolved.matches,
+                styles: styleLists(before),
+                error: `More than one style matches "${style}" (${resolved.matches.join(", ")}). Pass the exact name.`,
               };
             }
           }

@@ -1219,16 +1219,19 @@ function projectToDepot(settings) {
   }
   return out;
 }
-async function mirrorToDepot(extensionAPI, settings, keys) {
+async function mirrorToDepot(extensionAPI, settings, keys, isDisposed) {
+  if (isDisposed?.()) return 0;
   const projected = projectToDepot(settings);
   const ids = keys ?? Object.keys(MIRROR);
   let writes = 0;
   for (const id of ids) {
+    if (isDisposed?.()) return writes;
     if (!(id in MIRROR)) continue;
     const value = projected[id];
     if (extensionAPI.settings.get(id) !== value) {
       await extensionAPI.settings.set(id, value);
       writes += 1;
+      if (isDisposed?.()) return writes;
     }
   }
   return writes;
@@ -7978,7 +7981,9 @@ function resolveStyle(name, settings) {
     ...Object.keys(BUILTIN_PRESETS).map((n) => [n, BUILTIN_PRESETS[n]]),
     ...Object.keys(presets).map((n) => [n, presets[n]])
   ].filter(([n]) => n.toLowerCase() === lower);
-  return hits.length === 1 ? { name: hits[0][0], snap: hits[0][1] } : null;
+  if (hits.length === 1) return { name: hits[0][0], snap: hits[0][1] };
+  if (hits.length > 1) return { ambiguous: true, matches: hits.map(([n]) => n) };
+  return null;
 }
 function formatInvalidErrors(errors) {
   if (!errors?.length) return "Invalid value.";
@@ -8271,6 +8276,16 @@ function createSetLookTool(runtime2) {
                 style,
                 styles: styleLists(before),
                 error: `Unknown style "${style}". Pick one from styles.builtin or styles.saved.`
+              };
+            }
+            if (resolved.ambiguous) {
+              return {
+                ok: false,
+                code: "ambiguous-style",
+                style,
+                matches: resolved.matches,
+                styles: styleLists(before),
+                error: `More than one style matches "${style}" (${resolved.matches.join(", ")}). Pass the exact name.`
               };
             }
           }
@@ -8944,7 +8959,8 @@ var CursorSmithRuntime = class {
         const start = this.startEngine();
         const ticket = this._engineTicket;
         this._engineStart = start.then((ok) => {
-          if (!ok && needsCanvas(this._settings) && !this._engine && ticket === this._engineTicket && !this.lifecycle.disposed && !this._suspended) {
+          if (this.lifecycle.disposed) return ok;
+          if (!ok && needsCanvas(this._settings) && !this._engine && ticket === this._engineTicket && !this._suspended) {
             this._mode = "lite";
             this.startLite();
           }
@@ -8995,11 +9011,12 @@ var CursorSmithRuntime = class {
   }
   async rebuildPanel() {
     if (this.lifecycle.disposed || !this._depotPanelReady) return;
-    await mirrorToDepot(this.extensionAPI, this._settings);
+    await mirrorToDepot(this.extensionAPI, this._settings, void 0, () => this.lifecycle.disposed);
     if (this.lifecycle.disposed || !this._depotPanelReady) return;
     await this.lifecycle.settingsPanel(this.extensionAPI, this.depotPanelConfig());
   }
   async setFromDepot(id, raw) {
+    if (this.lifecycle.disposed) return;
     if (id === "cs-import-code") {
       await this.extensionAPI.settings.set("cs-import-code", raw);
       return;
@@ -9012,7 +9029,7 @@ var CursorSmithRuntime = class {
       const name = String(raw ?? "");
       const snap = hasOwn2(this._settings.presets, name) ? this._settings.presets[name] : null;
       if (snap) this._set({ ...pickLook(snap), activePreset: name });
-      else await mirrorToDepot(this.extensionAPI, this._settings, [SAVED_STYLES_ID]);
+      else await mirrorToDepot(this.extensionAPI, this._settings, [SAVED_STYLES_ID], () => this.lifecycle.disposed);
       return;
     }
     if (!(id in MIRROR)) return;
@@ -9032,7 +9049,7 @@ var CursorSmithRuntime = class {
     }
     const patch = id === "cs-width" ? { [blobKey]: Number(raw) } : { [blobKey]: raw };
     this._set(patch);
-    await mirrorToDepot(this.extensionAPI, this._settings, [id]);
+    await mirrorToDepot(this.extensionAPI, this._settings, [id], () => this.lifecycle.disposed);
   }
   styleName() {
     return String(this.extensionAPI.settings.get(STYLE_NAME_ID) ?? "").trim().slice(0, MAX_PRESET_NAME);
@@ -9093,13 +9110,19 @@ var CursorSmithRuntime = class {
           if (hadPrev && !hasOwn2(curPresets, name)) curPresets[name] = prevSnap;
           restored.presets = curPresets;
           if (wasActive && base.activePreset === "") restored.activePreset = prevActive;
-          return normalizeSettings(restored);
+          const normalized = normalizeSettings(restored);
+          if (normalized.activePreset && !this._matchesActivePreset(normalized)) {
+            normalized.activePreset = "";
+          }
+          return normalized;
         };
         this._settings = rollback(this._settings);
         if (this._committedSettings) this._committedSettings = rollback(this._committedSettings);
         if (this._persistEpoch !== epoch && this._committedSettings) {
           this._guardWrite(persistOptions(this.extensionAPI, this._committedSettings));
         }
+        const rollbackDepotIds = wasActive ? ["cs-preset", SAVED_STYLES_ID] : [SAVED_STYLES_ID];
+        this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, rollbackDepotIds, () => this.lifecycle.disposed));
         this.renderPanel();
       }
       throw err;
@@ -9109,7 +9132,7 @@ var CursorSmithRuntime = class {
       this._guardWrite(persistOptions(this.extensionAPI, this._committedSettings));
     }
     const depotIds = wasActive ? ["cs-preset", SAVED_STYLES_ID] : [SAVED_STYLES_ID];
-    this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
+    this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds, () => this.lifecycle.disposed));
     if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
     return name;
   }
@@ -9256,12 +9279,19 @@ var CursorSmithRuntime = class {
             }
             restored.presets = curPresets;
           }
-          return normalizeSettings(restored);
+          const normalized = normalizeSettings(restored);
+          if (normalized.activePreset && !this._matchesActivePreset(normalized)) {
+            normalized.activePreset = "";
+          }
+          return normalized;
         };
         this._settings = rollback(this._settings);
         if (this._committedSettings) this._committedSettings = rollback(this._committedSettings);
         if (this._persistEpoch !== epoch && this._committedSettings) {
           this._guardWrite(persistOptions(this.extensionAPI, this._committedSettings));
+        }
+        if (depotIds.length) {
+          this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds, () => this.lifecycle.disposed));
         }
         this.applySettings();
         this.renderPanel();
@@ -9273,10 +9303,12 @@ var CursorSmithRuntime = class {
       this._guardWrite(persistOptions(this.extensionAPI, this._committedSettings));
     }
     if (nextSettings.activePreset && this._settings.activePreset === nextSettings.activePreset && (hasOwn2(nextPatch, "activePreset") || saveAs !== null)) {
-      await this._setStyleName(nextSettings.activePreset);
+      await this._guardWrite(this._setStyleName(nextSettings.activePreset));
       if (this.lifecycle.disposed) return saveAs;
     }
-    if (depotIds.length) this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
+    if (depotIds.length) {
+      this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds, () => this.lifecycle.disposed));
+    }
     if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
     if (saveAs !== null) this.toast(`Saved "${saveAs}".`);
     return saveAs;
@@ -9285,6 +9317,7 @@ var CursorSmithRuntime = class {
   // existing saved style of that name is overwritten; built-in names are
   // refused. The Save row passes the name it shows; the button reads Style name.
   async saveStyle(typedName) {
+    if (this.lifecycle.disposed) return null;
     const typed = typedName == null ? this.styleName() : String(typedName).trim().slice(0, MAX_PRESET_NAME);
     const name = typed || this._settings.cursorStyle || "Box";
     const problem = this.styleSaveProblem(name);
@@ -9293,6 +9326,7 @@ var CursorSmithRuntime = class {
       return null;
     }
     await this._setStyleName(name);
+    if (this.lifecycle.disposed) return null;
     const current = this._settings.presets || {};
     const existing = findSavedStyleKey(current, name);
     const nextPresets = { ...current };
@@ -9309,6 +9343,7 @@ var CursorSmithRuntime = class {
     return code;
   }
   async importShareCode() {
+    if (this.lifecycle.disposed) return;
     const code = this.extensionAPI.settings.get("cs-import-code");
     const decoded = codeToPreset(code);
     if (!decoded) {
@@ -9319,6 +9354,7 @@ var CursorSmithRuntime = class {
     const builtin = BUILTIN_PRESETS[decoded.name];
     if (builtin && lookKey(builtin) === lookKey(snap)) {
       await this._setStyleName(decoded.name);
+      if (this.lifecycle.disposed) return;
       this._set({ ...snap, activePreset: decoded.name });
     } else {
       const currentPresets = this._settings.presets || {};
@@ -9333,9 +9369,12 @@ var CursorSmithRuntime = class {
       if (existing && existing !== name) delete presets[existing];
       presets[name] = snap;
       await this._setStyleName(name);
+      if (this.lifecycle.disposed) return;
       this._set({ ...snap, activePreset: name, presets });
     }
+    if (this.lifecycle.disposed) return;
     await this.extensionAPI.settings.set("cs-import-code", "");
+    if (this.lifecycle.disposed) return;
     this.toast(`Imported "${this._settings.activePreset}".`);
   }
   _matchesActivePreset(settings) {
@@ -9344,14 +9383,15 @@ var CursorSmithRuntime = class {
     return !!snap && lookKey(snap) === lookKey(settings);
   }
   _guardWrite(promise) {
-    if (!promise || typeof promise.catch !== "function") return;
-    void promise.catch((err) => {
+    if (!promise || typeof promise.catch !== "function") return null;
+    return promise.catch((err) => {
       if (this._writeErrorLogged) return;
       this._writeErrorLogged = true;
       console.error("[roam-caret] failed to save settings:", err);
     });
   }
   _set(patch) {
+    if (this.lifecycle.disposed) return;
     this._liveDirty = false;
     this._settings = normalizeSettings({ ...this._settings, ...patch });
     const depotIds = this._depotIdsForPatch(patch);
@@ -9366,7 +9406,9 @@ var CursorSmithRuntime = class {
     }
     this._guardWrite(persistOptions(this.extensionAPI, this._settings));
     this.applySettings();
-    if (depotIds.length) this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds));
+    if (depotIds.length) {
+      this._guardWrite(mirrorToDepot(this.extensionAPI, this._settings, depotIds, () => this.lifecycle.disposed));
+    }
     if (this._depotPanelReady) this._guardWrite(this.rebuildPanel());
   }
   _setLive(patch) {
@@ -9665,7 +9707,9 @@ async function onload({ extensionAPI, extension }) {
     globalThis[VERSION_FLAG] = VERSION;
     runtime = new CursorSmithRuntime({ extensionAPI, lifecycle, mobile });
     runtime.ensureDiag();
-    await mirrorToDepot(extensionAPI, runtime._settings);
+    await mirrorToDepot(extensionAPI, runtime._settings, void 0, () => lifecycle.disposed);
+    if (lifecycle.disposed) return async () => {
+    };
     await lifecycle.settingsPanel(extensionAPI, runtime.depotPanelConfig());
     runtime._depotPanelReady = true;
     const rt = runtime;

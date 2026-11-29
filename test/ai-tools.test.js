@@ -1054,6 +1054,19 @@ test("F10 & F11: ambiguous case-only saved styles return ambiguous-style (exact 
       },
     };
 
+    // Ambiguous style lookup (no exact match, 2 case-insensitive matches) -> ambiguous-style with matches (R2-F7).
+    const ambStyle = await tools.caret_set_look.execute({ style: "NEON" });
+    assert.equal(ambStyle.ok, false);
+    assert.equal(ambStyle.code, "ambiguous-style");
+    assert.deepEqual(ambStyle.matches, ["Neon", "neon"]);
+    assert.equal(typeof ambStyle.error, "string");
+
+    // Exact style lookup wins even when case-variants exist.
+    const exactStyle = await tools.caret_set_look.execute({ style: "neon" });
+    assert.equal(exactStyle.ok, true);
+    assert.equal(exactStyle.activeStyle, "neon");
+    assert.equal(runtime._settings.cursorStyle, "Underline");
+
     // Ambiguous replace_saved (no exact match, 2 case-insensitive matches) -> ambiguous-style with matches.
     const ambReplace = await tools.caret_set_look.execute({
       look: { cursorStyle: "Box" },
@@ -1086,4 +1099,64 @@ test("F10 & F11: ambiguous case-only saved styles return ambiguous-style (exact 
     assert.equal(exactDel.deleted, "Neon");
     assert.deepEqual(exactDel.styles.saved, ["neon"]);
   });
+});
+
+test("R2-F4: commitLookPatch guards _setStyleName after persist, and failed-write rollback clears stale activePreset and re-mirrors Depot", async () => {
+  const origError = console.error;
+  const errors = [];
+  console.error = (...a) => errors.push(a.join(" "));
+  try {
+    await withRuntime(async ({ api, runtime, tools }) => {
+      // 1. Failed write rollback while user edited Studio from activePreset "Fast":
+      //    smoothEnabled survives, cursorStyle rolls back to Box, activePreset stays "" (NOT stale "Fast"),
+      //    and Depot mirror cs-shape is restored to "Box".
+      runtime._set({ ...BUILTIN_PRESETS.Fast, activePreset: "Fast" });
+      assert.equal(runtime._settings.activePreset, "Fast");
+
+      let rejectOptions = null;
+      const origSet = api.settings.set;
+      api.settings.set = async (key, value) => {
+        if (key === OPTIONS_KEY && !rejectOptions) {
+          return new Promise((_res, rej) => { rejectOptions = rej; });
+        }
+        return origSet(key, value);
+      };
+      const failP = tools.caret_set_look.execute({ look: { cursorStyle: "Underline" } });
+      await Promise.resolve();
+      api.settings.set = origSet;
+      // Studio edit triggers rebuildPanel (mirroring cs-shape = "Underline") and breaks "Fast".
+      runtime._set({ smoothEnabled: true });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      rejectOptions(new Error("disk full"));
+      const failRes = await failP;
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(failRes.ok, false);
+      assert.equal(runtime._settings.smoothEnabled, true, "Studio edit survives");
+      assert.equal(runtime._settings.cursorStyle, "Box", "untouched tool key rolls back");
+      assert.equal(runtime._settings.activePreset, "", "stale activePreset is NOT restored onto edited look");
+      assert.equal(api.settings.get("cs-shape"), "Box", "Depot mirror reflects rolled-back shape");
+
+      // 2. If _setStyleName rejects AFTER persistOptions succeeded, commitLookPatch still succeeds and logs once.
+      errors.length = 0;
+      api.settings.set = async (key, value) => {
+        if (key === "cs-style-name") throw new Error("style name quota");
+        return origSet(key, value);
+      };
+      const okRes = await tools.caret_set_look.execute({
+        look: { caretWidthPx: 11 },
+        save_as: "PersistedLook",
+      });
+      api.settings.set = origSet;
+      assert.equal(okRes.ok, true, "_setStyleName rejection after persistOptions does not report failure");
+      assert.equal(okRes.saved, "PersistedLook");
+      assert.equal(runtime._settings.caretWidthPx, 11);
+      assert.ok("PersistedLook" in (api.settings.get(OPTIONS_KEY)?.presets || {}));
+      assert.equal(errors.length, 1, "guarded _setStyleName logs once");
+    });
+  } finally {
+    console.error = origError;
+  }
 });
