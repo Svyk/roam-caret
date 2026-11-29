@@ -12,6 +12,7 @@ function isPasswordField(el) {
 const COMMAND_PALETTE_CLASS = "rm-command-palette";
 const COMMAND_PALETTE_SELECTOR = `.${COMMAND_PALETTE_CLASS}`;
 const PALETTE_PORTAL_CLASS = "rm-modal-portal--command-palette";
+const MODAL_PORTAL_ID = "rm-modal-portal";
 const IN_PALETTE_SELECTOR = `${COMMAND_PALETTE_SELECTOR}, .${PALETTE_PORTAL_CLASS}`;
 const CARET_BOX_MARGIN_PX = 8;
 const SETTLE_STABLE_FRAMES = 4;
@@ -71,18 +72,34 @@ export function isCaretHost(el) {
   return true;
 }
 
+// Hosts whose browser caret is hidden by extension.css whenever body carries
+// cs-active.cs-hide-native. When we cannot paint over one of them, removing
+// our inline transparent rule is not enough: we must override the stylesheet.
+export function hasStylesheetHiddenCaret(el) {
+  if (!el) return false;
+  if (isDemo(el)) return true;
+  if (el.classList?.contains?.("rm-block__input")) return true;
+  if (String(el.className || "").split(/\s+/).includes("rm-block__input")) return true;
+  if (el.tagName === "TEXTAREA" && String(el.id || "").startsWith("block-input-")) return true;
+  return false;
+}
+
+function isInnerTopLayer(node, doc) {
+  return !!node && node !== doc?.documentElement && node !== doc?.body;
+}
+
 // The Studio and a Blueprint modal (Roam's Settings, the palette) cover the
 // page. A field still focused under one would paint on the panel, so only a
-// field inside the open panel — or in the top layer above it — draws.
+// field inside the open panel — or in a top-layer element inside <body> — draws.
 // Body classes only on the hot path: no query per key.
-export function coveredByPanel(el, doc, inTopLayer) {
+export function coveredByPanel(el, doc, topLayerNode) {
   const classes = doc?.body?.classList;
   if (!classes) return false;
   const studioOpen = classes.contains(STUDIO_OPEN_CLASS);
   const modalOpen = classes.contains(MODAL_OPEN_CLASS);
   if (!studioOpen && !modalOpen) return false;
-  const top = inTopLayer !== undefined ? !!inTopLayer : !!topLayerAncestor(el);
-  if (top) return false;
+  const top = topLayerNode !== undefined ? topLayerNode : topLayerAncestor(el);
+  if (isInnerTopLayer(top, doc)) return false;
   if (studioOpen) return !el.closest?.(STUDIO_SELECTOR);
   return !el.closest?.(IN_MODAL_SELECTOR);
 }
@@ -757,6 +774,7 @@ export function createLitePainter({ doc, win, lifecycle, reducedMotion: initialR
   return {
     show,
     hide,
+    demoteTopLayer: () => topLayer.demote(),
     restartBlink,
     onMotionChange,
     dispose,
@@ -838,6 +856,18 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
     return true;
   };
 
+  const demoteTopLayer = () => {
+    topLayer.demote();
+    lastTarget = null;
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    if (engine && "_clipChainFor" in engine) engine._clipChainFor = null;
+  };
+
+  const isWindowUnfocused = () => {
+    const engine = typeof getEngine === "function" ? getEngine() : null;
+    return !!(engine && typeof engine.windowFocused === "function" && !engine.windowFocused());
+  };
+
   const dispose = () => {
     hide();
     lastWrap = null;
@@ -847,6 +877,8 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
   return {
     show,
     hide,
+    demoteTopLayer,
+    isWindowUnfocused,
     dispose,
   };
 }
@@ -863,9 +895,12 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   let framePing = false;
   let dirty = false;
   let focusPulse = false;
-  // One document query per focus change, never per key.
+  // One document query per focus change, never per key. Re-read only while
+  // blocked by the palette so an unobserved unmount still recovers.
   const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
   let paletteOpen = readPaletteOpen();
+  let paletteTrustQuery = true;
+  let paletteBlockedTarget = null;
 
   const perf = windowRef?.performance || globalThis.performance;
   const now = typeof perf?.now === "function" ? () => perf.now() : null;
@@ -920,11 +955,53 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
   };
 
+  // Stylesheet rules hide the browser caret on block inputs and .cs-demo while
+  // body carries cs-hide-native. When we cannot paint over one of those hosts,
+  // write an inline !important override so the field never goes caretless.
+  let fallbackCaretEl = null;
+  let fallbackCaretPrev = null;
+  let windowBlurred = false;
+
+  const restoreFallbackCaret = () => {
+    const el = fallbackCaretEl;
+    if (!el) return;
+    const prev = fallbackCaretPrev;
+    fallbackCaretEl = null;
+    fallbackCaretPrev = null;
+    try {
+      if (prev) el.style.setProperty("caret-color", prev.value, prev.priority);
+      else el.style.removeProperty("caret-color");
+    } catch {
+    }
+  };
+
+  const showFallbackCaret = (el) => {
+    if (!el || el === fallbackCaretEl) return;
+    restoreFallbackCaret();
+    try {
+      const st = el.style;
+      const value = st.getPropertyValue("caret-color");
+      fallbackCaretPrev = value ? { value, priority: st.getPropertyPriority("caret-color") } : null;
+      const nextValue = value && value !== "transparent" ? value : "auto";
+      st.setProperty("caret-color", nextValue, "important");
+      fallbackCaretEl = el;
+    } catch {
+      fallbackCaretPrev = null;
+    }
+  };
+
+  const shouldShowFallbackCaret = (el) =>
+    hasStylesheetHiddenCaret(el)
+    && settings.hideNativeCaret !== false
+    && !windowBlurred
+    && !painter.isWindowUnfocused?.();
+
   const selection = createSelectionPainter();
 
-  const hide = () => {
+  const hide = ({ keepFallbackFor = null } = {}) => {
     painter.hide();
     restoreNativeCaret();
+    if (!keepFallbackFor || fallbackCaretEl !== keepFallbackFor) restoreFallbackCaret();
   };
 
   const caretColor = () => (isRoamDark(documentRef) ? settings.colorDark || "" : settings.colorLight || "");
@@ -1050,10 +1127,12 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   };
 
   const release = () => {
+    composing = false;
     active = null;
     lastEl = null;
     lastSig = "";
     focusPulse = false;
+    paletteBlockedTarget = null;
     resetHostCaches();
     follow(null);
     stopSettle();
@@ -1072,6 +1151,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (active && active.isConnected === false) release();
     const target = el || documentRef.activeElement;
     if (!target || target.isConnected === false || !isCaretHost(target)) {
+      paletteBlockedTarget = null;
       follow(null);
       stopSettle();
       hide();
@@ -1081,6 +1161,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
     resolveHostContext(target);
     if (coveredByPanel(target, documentRef, layerTop)) {
+      paletteBlockedTarget = null;
       follow(null);
       stopSettle();
       hide();
@@ -1089,23 +1170,27 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
     const color = caretColor();
     if (hasRangeSelection(target)) {
+      paletteBlockedTarget = null;
       stopSettle();
-      if (!settings.selectionColorEnabled) {
+      hide();
+      const last = measurer.latest?.();
+      selection.paint(target, selectionColor(color), last?.el === target ? last.color || "" : "");
+      rememberTarget(target);
+      return;
+    }
+    // With the palette open, only its own field gets a caret: nothing on the
+    // dimmed page behind it. Re-read only while blocked so an unobserved
+    // unmount recovers on the settle loop without querying per key normally.
+    if (paletteOpen && !layerInPalette) {
+      if (paletteTrustQuery) paletteOpen = readPaletteOpen();
+      if (paletteOpen) {
+        paletteBlockedTarget = target;
         hide();
-        const last = measurer.latest?.();
-        selection.paint(target, selectionColor(color), last?.el === target ? last.color || "" : "");
         rememberTarget(target);
         return;
       }
     }
-    // With the palette open, only its own field gets a caret: nothing on the
-    // dimmed page behind it.
-    if (paletteOpen && !layerInPalette) {
-      stopSettle();
-      hide();
-      rememberTarget(target);
-      return;
-    }
+    paletteBlockedTarget = null;
     active = target;
     follow(target);
     const rect = measurer.measure(target);
@@ -1118,12 +1203,21 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       caretOutsideTextarea(rect, isDemo(target)) ||
       outsideClip(target, rect)
     ) {
-      hide();
+      if (shouldShowFallbackCaret(target)) {
+        hide({ keepFallbackFor: target });
+        showFallbackCaret(target);
+      } else {
+        hide();
+      }
     } else {
       const layer = resolveLayer(target);
       if (painter.show(rect, target, color, layer, settings, { ping, focusPulse })) {
         focusPulse = false;
+        restoreFallbackCaret();
         hideNativeCaret(target);
+      } else if (shouldShowFallbackCaret(target)) {
+        hide({ keepFallbackFor: target });
+        showFallbackCaret(target);
       } else {
         hide();
       }
@@ -1179,8 +1273,13 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     const target = event?.target;
     composing = false;
     restoreComposeCaret();
+    if (layerTop && (!target || !isCaretHost(target) || topLayerAncestor(target) !== layerTop)) {
+      painter.demoteTopLayer?.();
+    }
     resetHostCaches();
     paletteOpen = readPaletteOpen();
+    paletteTrustQuery = true;
+    paletteBlockedTarget = null;
     if (!target || !isCaretHost(target)) {
       release();
       return;
@@ -1195,23 +1294,32 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     composing = false;
     restoreComposeCaret();
     if (target && target === nativeHiddenEl) restoreNativeCaret();
+    if (target && target === fallbackCaretEl) restoreFallbackCaret();
     // If focusout fires before activeElement updates and relatedTarget is null,
     // target is the blurring node, not the next focused host.
     const next = event?.relatedTarget ?? (documentRef.activeElement !== target ? documentRef.activeElement : null);
     if (target && target === selection.host && next !== target) selection.clear();
+    // Leaving a top-layer ancestor must demote synchronously so a dialog that
+    // closes and reopens before the next frame does not stack above our overlay.
+    if (layerTop && (!next || topLayerAncestor(next) !== layerTop)) {
+      painter.demoteTopLayer?.();
+    }
     if (next && next.isConnected !== false && isCaretHost(next)) return;
     paletteOpen = readPaletteOpen();
+    paletteTrustQuery = true;
+    paletteBlockedTarget = null;
     release();
   };
 
   // ResizeObserver callbacks run after the frame's layout, so the reads here
   // are clean. Measured now: a next-frame rAF would show one stale frame.
   const onHostResize = (entries) => {
-    if (disposed || composing || !followed) return;
+    if (disposed || !followed) return;
     if (followed.isConnected === false) {
       release();
       return;
     }
+    if (composing) return;
     let entry = null;
     let flowMoved = false;
     for (const item of entries || []) {
@@ -1253,6 +1361,25 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   };
 
   const settleCheck = () => {
+    if (paletteBlockedTarget) {
+      const target = documentRef.activeElement;
+      if (!target || target !== paletteBlockedTarget || target.isConnected === false) {
+        paletteBlockedTarget = null;
+        if (active && active.isConnected === false) release();
+        else stopSettle();
+        return;
+      }
+      if (paletteTrustQuery) {
+        paletteOpen = readPaletteOpen();
+        if (!paletteOpen) {
+          paletteBlockedTarget = null;
+          settleStable = 0;
+          measureAndApply(target, true);
+          return;
+        }
+      }
+      return;
+    }
     if (!followed || documentRef.activeElement !== followed) {
       stopSettle();
       return;
@@ -1271,7 +1398,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const continueSettle = () => {
     if (!settleUntil || disposed) return;
-    if (!followed || settleStable >= SETTLE_STABLE_FRAMES || clock() > settleUntil) {
+    if ((!followed && !paletteBlockedTarget) || settleStable >= SETTLE_STABLE_FRAMES || clock() > settleUntil) {
       stopSettle();
       return;
     }
@@ -1303,6 +1430,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     const target = event?.target || documentRef.activeElement;
     if (!target || (!isCaretHost(target) && target !== active)) return;
     composing = true;
+    active = target;
+    follow(target);
     hide();
     showComposeCaret(target);
   };
@@ -1327,7 +1456,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       return;
     }
     const target = documentRef.activeElement;
-    if (target === lastEl && computeSig(target) === lastSig) {
+    if (target === lastEl && computeSig(target) === lastSig && !paletteBlockedTarget) {
       if (event?.type === "mouseup" && target === active) painter.restartBlink?.();
       return;
     }
@@ -1341,7 +1470,10 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (disposed) return;
     const target = documentRef.activeElement || active;
     if (!target || !isCaretHost(target)) return;
-    if (paletteOpen && !(target === contextFor && layerInPalette)) return;
+    if (paletteOpen && !(target === contextFor && layerInPalette)) {
+      if (paletteTrustQuery) paletteOpen = readPaletteOpen();
+      if (paletteOpen) return;
+    }
     // Only remeasure when the scrolled surface can move the caret: window,
     // document, visualViewport, or an ancestor of the active textarea.
     // Sidebar / autocomplete / unrelated overflow scrolls are ignored.
@@ -1376,13 +1508,43 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (followed) settle();
   };
 
+  const onFullscreenChange = () => {
+    if (disposed) return;
+    resetHostCaches();
+    painter.demoteTopLayer?.();
+    if (composing) return;
+    const target = documentRef.activeElement || active;
+    if (target && target.isConnected !== false && isCaretHost(target)) {
+      schedule(false);
+      settle();
+    } else if (active) {
+      release();
+    }
+  };
+
+  // Dialog close / popover toggle: demote our top-layer overlay so a reopen
+  // in the same frame stacks our overlay above the new top-layer entry.
+  const onTopLayerEvent = (event) => {
+    if (disposed) return;
+    const source = event?.target;
+    if (!source) return;
+    const affectsLayer = layerTop && (source === layerTop || source.contains?.(layerTop) || layerTop.contains?.(source));
+    const affectsActive = active && (source === active || source.contains?.(active));
+    if (!affectsLayer && !affectsActive) return;
+    painter.demoteTopLayer?.();
+    resetHostCaches();
+    if (!composing && active && active.isConnected !== false) schedule(false);
+  };
+
   const onWindowBlur = () => {
     readSettings();
     if (settings.hideOnWindowBlur === false) return;
+    windowBlurred = true;
     hide();
   };
 
   const onWindowFocus = () => {
+    windowBlurred = false;
     schedule(true);
   };
 
@@ -1392,29 +1554,65 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   // Settings change or external overlay toggle: measure now, in place of any queued frame.
   const refresh = () => {
+    if (disposed) return;
     cancelFrame();
     resetHostCaches();
+    if (composing) {
+      readSettings();
+      const target = documentRef.activeElement;
+      if (!target || target.isConnected === false || !isCaretHost(target) || (active && target !== active)) {
+        release();
+        return;
+      }
+      if (composeEl === target) {
+        const color = caretColor();
+        if (color) {
+          try {
+            target.style.setProperty("caret-color", selectionColor(color), "important");
+          } catch {
+          }
+        }
+      }
+      return;
+    }
+    if (paletteTrustQuery) paletteOpen = readPaletteOpen();
     measureAndApply(documentRef.activeElement, true);
   };
 
-  // Blueprint mounts the palette portal as a direct <body> child, so the
-  // observer watches only <body>'s own children: none of Roam's block churn.
+  // Observe direct children of <body> and of Roam's permanent #rm-modal-portal
+  // container (never subtree: true, so none of Roam's block churn).
   let portalObserver = null;
+  let observedModalPortal = null;
   const MO = observerClass(windowRef);
   if (MO && documentRef.body) {
+    const findModalPortal = () =>
+      documentRef.getElementById?.(MODAL_PORTAL_ID)
+      || documentRef.querySelector?.(`#${MODAL_PORTAL_ID}`)
+      || null;
+    const attachModalPortal = (node) => {
+      if (!portalObserver || !node || node === observedModalPortal) return;
+      try {
+        portalObserver.observe(node, { childList: true });
+        observedModalPortal = node;
+      } catch {
+      }
+    };
     portalObserver = new MO((records) => {
       if (disposed) return;
       let changed = false;
       for (const record of records) {
         for (const node of record.removedNodes || []) {
+          if (node === observedModalPortal) observedModalPortal = null;
           if (containsPalette(node)) {
-            paletteOpen = false;
+            paletteOpen = paletteTrustQuery ? readPaletteOpen() : false;
             changed = true;
           }
         }
         for (const node of record.addedNodes || []) {
+          if (node?.id === MODAL_PORTAL_ID) attachModalPortal(node);
           if (containsPalette(node)) {
             paletteOpen = true;
+            paletteTrustQuery = readPaletteOpen();
             changed = true;
           }
         }
@@ -1434,6 +1632,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       else hide();
     });
     portalObserver.observe(documentRef.body, { childList: true });
+    attachModalPortal(findModalPortal());
   }
 
   const docListeners = [
@@ -1449,6 +1648,9 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     ["animationstart", onMotionStart, true],
     ["pointermove", onPointerMove, true],
     ["pointerup", onPointerUp, true],
+    ["fullscreenchange", onFullscreenChange, false],
+    ["close", onTopLayerEvent, true],
+    ["toggle", onTopLayerEvent, true],
   ];
   for (const [type, fn, capture] of docListeners) {
     documentRef.addEventListener(type, fn, capture);
@@ -1497,6 +1699,9 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     } catch {
     }
     portalObserver = null;
+    observedModalPortal = null;
+    paletteBlockedTarget = null;
+    windowBlurred = false;
     for (const [type, fn, capture] of docListeners) {
       documentRef.removeEventListener(type, fn, capture);
     }
@@ -1509,6 +1714,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     visualViewport?.removeEventListener?.("resize", onScrollOrResize, PASSIVE_OPTS);
     motionQuery?.removeEventListener?.("change", onMotionChange);
     restoreNativeCaret();
+    restoreFallbackCaret();
     restoreComposeCaret();
     selection.clear();
     painter.dispose();

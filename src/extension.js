@@ -377,8 +377,9 @@ class CursorSmithRuntime {
     this.startCanvasFollower();
     try {
       const mod = await loadCursorEngine();
+      if (ticket !== this._engineTicket) return false;
       if (
-        ticket !== this._engineTicket || this.lifecycle.disposed || this._suspended
+        this.lifecycle.disposed || this._suspended
         || !needsCanvas(this._settings) || this._engine
       ) {
         if (!this._engine) this.stopCanvasFollower();
@@ -396,10 +397,12 @@ class CursorSmithRuntime {
         onFatal: (err) => this.engineFailed(err),
       });
       this._engine.start();
-      this._canvasFollower?.refresh();
+      if (!this._canvasFollower) this.startCanvasFollower();
+      else this._canvasFollower.refresh();
       this.applyBodyClasses();
       return true;
     } catch (err) {
+      if (ticket !== this._engineTicket) return false;
       console.error("[roam-caret] engine failed to start:", err);
       this.stopEngine();
       return false;

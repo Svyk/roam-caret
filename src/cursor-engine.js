@@ -30,7 +30,7 @@ __name(isDesktopAppDoc, "isDesktopAppDoc");
 function caretCoords(e) {
   if (!e.measurer?.latest) return null;
   const rect = e.measurer.latest();
-  if (!rect) return null;
+  if (!rect || rect.el?.isConnected === false) return null;
   const h = rect.height;
   const charWidth = rect.width;
   const scaleX = Number(rect.scaleX);
@@ -1337,13 +1337,12 @@ __name(getFullViewportRect, "getFullViewportRect");
 function shouldIgnoreTopbar(active, doc, topbarZ) {
   if (!active) return false;
   if (active.closest?.(".rm-topbar")) return true;
-  if (topLayerAncestor(active)) return true;
+  const top = topLayerAncestor(active);
+  if (top && top !== doc?.documentElement && top !== doc?.body) return true;
   if (isDemoElement(active)) return true;
   if (active.closest?.(ABOVE_TOPBAR_SELECTOR)) return true;
-  if (topbarZ > 0) {
-    const win = doc?.defaultView || globalThis;
-    if (stackingZIndex(active, doc, win) > topbarZ) return true;
-  }
+  const win = doc?.defaultView || globalThis;
+  if (stackingZIndex(active, doc, win) > (topbarZ || 0)) return true;
   return false;
 }
 __name(shouldIgnoreTopbar, "shouldIgnoreTopbar");
@@ -1407,7 +1406,7 @@ function getCaretClipRect(e, doc, targetEl) {
     if (b.bottom < bottom) bottom = b.bottom;
     if (b.right < right) right = b.right;
   }
-  if (bottom <= top || right <= left) return null;
+  if (bottom <= top || right <= left) return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
   return { top, bottom, left, right, width: right - left, height: bottom - top };
 }
 __name(getCaretClipRect, "getCaretClipRect");
@@ -1991,6 +1990,12 @@ var CursorEngine = class {
         this.animActive.top += dy;
         this.animActive.w = caret.w;
         this.animActive.h = caret.h;
+        if (this._ghost) {
+          this._ghost.x += dx;
+          this._ghost.top += dy;
+          this._ghost.w = caret.w;
+          this._ghost.h = caret.h;
+        }
         if (this.smearQuad) {
           for (const key in this.smearQuad) {
             this.smearQuad[key].x += dx;
