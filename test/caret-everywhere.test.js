@@ -6117,3 +6117,326 @@ test("R6-4: clip-chain resize drops kept clip and re-applies clip without measur
     }
   }
 });
+
+test("R7-1: goal column matches Chromium across all truth-r6 sequences (lazy set, kept through no-op keys/clicks/clamped ends/scrolls, unset on real non-vertical moves)", () => {
+  const lineH = 22.5;
+  const boxLeft = 100;
+  const boxTop = 100;
+
+  // Fixture B / B2 geometry from truth-r6.md:
+  // Row 0 (visible row 1):  0..9   endX 64.6  (short row above long row)
+  // Row 1 (visible row 2):  9..36  endX 251.6 (pos 16 -> x 65.0)
+  // Row 2 (visible row 3): 36..78  endX 250.0 (pos 44 -> x 66.4)
+  // Row 3 (visible row 4): 78..86  endX 62.8  (EOF 86 -> x 62.8)
+  const textB = "aa bb cc ddddddddddddddddddddddddddddd eeeee fffff ggggg hhhhh iiiii jjjjj kkkkk lllll";
+  const rowsB = [
+    { start: 0, end: 9, endX: 64.6, top: 0 },
+    { start: 9, end: 36, endX: 251.6, top: lineH },
+    { start: 36, end: 78, endX: 250.0, top: lineH * 2 },
+    { start: 78, end: 86, endX: 62.8, top: lineH * 3 },
+  ];
+
+  // Fixture C geometry from truth-r6.md (3 rows tall, 8 rows of text, scrolls on vertical moves):
+  const sentence = "The quick brown fox jumps over the lazy dog near the riverbank while seventeen extraordinarily long caterpillars promenade past.";
+  const textC = `${sentence} ${sentence}`;
+  const rowsC = [
+    { start: 0, end: 35, endX: 253.4, top: 0 },
+    { start: 35, end: 69, endX: 239.2, top: lineH },
+    { start: 69, end: 100, endX: 218.2, top: lineH * 2 },
+    { start: 100, end: 133, endX: 237.8, top: lineH * 3 },
+    { start: 133, end: 164, endX: 225.8, top: lineH * 4 },
+    { start: 164, end: 198, endX: 239.1, top: lineH * 5 },
+    { start: 198, end: 229, endX: 218.1, top: lineH * 6 },
+    { start: 229, end: 257, endX: 202.2, top: lineH * 7 },
+  ];
+
+  const makeTruthFixture = ({ text, rows, fieldHeight }) => {
+    const env = createFakeEnv();
+    let fakeNow = 1000;
+    env.win.performance = { now: () => fakeNow };
+    env.win.navigator = { platform: "MacIntel" };
+    const raf = rafQueue(env.win);
+    let latest = null;
+    const subs = new Set();
+    const measurer = {
+      measure(el, opts) {
+        const pos = el.selectionStart ?? 0;
+        const box = el.getBoundingClientRect();
+        const scrollTop = el.scrollTop || 0;
+        const boundary = rows.findIndex((r, idx) => idx > 0 && r.start === pos);
+        let rowIdx;
+        let localX;
+        let wrapAffinity = null;
+        if (boundary > 0) {
+          const upRow = rows[boundary - 1];
+          const downRow = rows[boundary];
+          const upLocalX = upRow.endX;
+          const downLocalX = 0;
+          const aff = opts?.affinity;
+          let pickUp = false;
+          if (aff?.mode === "upstream") {
+            pickUp = true;
+          } else if (aff?.mode === "pointer" && Number.isFinite(aff.clientY)) {
+            const upCenter = box.top + upRow.top - scrollTop + lineH / 2;
+            const downCenter = box.top + downRow.top - scrollTop + lineH / 2;
+            pickUp = Math.abs(aff.clientY - upCenter) < Math.abs(aff.clientY - downCenter);
+          } else if ((aff?.mode === "up" || aff?.mode === "down") && Number.isFinite(aff.goalX)) {
+            pickUp = Math.abs(aff.goalX - upLocalX) < Math.abs(aff.goalX - downLocalX);
+          }
+          if (pickUp) {
+            rowIdx = boundary - 1;
+            localX = upLocalX;
+            wrapAffinity = "upstream";
+          } else {
+            rowIdx = boundary;
+            localX = downLocalX;
+            wrapAffinity = "downstream";
+          }
+        } else {
+          rowIdx = rows.findIndex((r) => pos >= r.start && pos < r.end);
+          if (rowIdx < 0) rowIdx = rows.length - 1;
+          const row = rows[rowIdx];
+          if (pos === text.length) localX = row.endX;
+          else if (row === rowsB[1] && pos === 16) localX = 65.0;
+          else if (row === rowsB[2] && pos === 44) localX = 66.4;
+          else localX = ((pos - row.start) / Math.max(1, row.end - row.start)) * row.endX;
+        }
+        const markerTop = rows[rowIdx].top;
+        const rect = {
+          x: box.left + localX,
+          y: box.top + markerTop - scrollTop,
+          width: 8,
+          height: lineH,
+          visible: true,
+          glyph: wrapAffinity === "upstream" ? "" : (text[pos] || ""),
+          color: "rgb(20, 20, 20)",
+          fontSize: "15px",
+          fontFamily: "Inter",
+          box,
+          el,
+          pos,
+          markerLeft: localX,
+          markerTop,
+          wrapAffinity,
+        };
+        latest = rect;
+        for (const fn of subs) fn(rect);
+        return rect;
+      },
+      latest() { return latest; },
+      clear() { latest = null; for (const fn of subs) fn(null); },
+      subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+      invalidate() {},
+    };
+    const settings = { ...DEFAULTS, cursorStyle: "Box", hideNativeCaret: true };
+    const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+    const block = makeField({
+      tagName: "TEXTAREA",
+      className: "rm-block__input",
+      parent: env.body,
+      doc: env.doc,
+      box: { left: boxLeft, top: boxTop, width: 270, height: fieldHeight },
+    });
+    block.value = text;
+    block.selectionStart = 0;
+    block.selectionEnd = 0;
+    block.scrollTop = 0;
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    for (let i = 0; i < 6; i += 1) {
+      fakeNow += 16;
+      raf.flush();
+    }
+
+    const clickAt = (pos, clientY, { flush = true } = {}) => {
+      env.fireDoc("pointerdown", { target: block, button: 0, isPrimary: true, clientY, isTrusted: true });
+      env.fireDoc("mousedown", { target: block, button: 0, clientY, isTrusted: true });
+      if (pos !== block.selectionStart || pos !== block.selectionEnd) {
+        block.selectionStart = pos;
+        block.selectionEnd = pos;
+        env.fireDoc("selectionchange", {});
+      }
+      env.fireDoc("pointerup", { target: block, button: 0, isPrimary: true, clientY, isTrusted: true });
+      env.fireDoc("mouseup", { target: block, button: 0, clientY, isTrusted: true });
+      if (flush) {
+        fakeNow += 16;
+        raf.flush();
+      }
+    };
+
+    const sendKey = (key, newPos, { metaKey = false, shiftKey = false, scrollTop = null, flush = true, keyup = true } = {}) => {
+      env.fireDoc("keydown", { key, metaKey, ctrlKey: false, altKey: false, shiftKey, isComposing: false });
+      if (newPos != null) {
+        block.selectionStart = newPos;
+        block.selectionEnd = newPos;
+        env.fireDoc("selectionchange", {});
+      }
+      if (scrollTop != null) {
+        block.scrollTop = scrollTop;
+        env.fireWin("scroll", { target: block });
+      }
+      if (keyup) env.fireDoc("keyup", { key, metaKey, shiftKey, target: block, isTrusted: true });
+      if (flush) {
+        fakeNow += 16;
+        raf.flush();
+      }
+    };
+
+    const advance = (ms) => { fakeNow += ms; };
+    const flushFrame = () => { fakeNow += 16; raf.flush(); };
+
+    return { env, block, measurer, lite, clickAt, sendKey, advance, flushFrame };
+  };
+
+  // --- Table row 1, 2, 3 (both with frame AND with no frame between chained keys, matching rc-candidate.mjs) ---
+  for (const subFrame of [false, true]) {
+    const f = makeTruthFixture({ text: textB, rows: rowsB, fieldHeight: lineH * 7 });
+
+    // Row 1: click in row 2 (x ~ 28 < 32.3), line-end key -> pos 36 (row 2 end, 251.6), ArrowUp -> pos 9 (end of row 1, 64.6).
+    f.clickAt(12, boxTop + lineH * 1.5);
+    assert.ok(f.measurer.latest().markerLeft < 32.3, "click in row 2 is left of row 1 midpoint");
+    f.sendKey("ArrowRight", 36, { metaKey: true, flush: !subFrame });
+    f.sendKey("ArrowUp", 9);
+    assert.equal(f.measurer.latest().y, boxTop, `subFrame=${subFrame}: click row 2, line-end, ArrowUp -> end of row 1`);
+    assert.equal(f.measurer.latest().x, boxLeft + 64.6);
+
+    // Row 2: then a Shift tap (moves nothing), then ArrowDown -> end of row 2 (251.6).
+    f.sendKey("Shift", null, { shiftKey: true, flush: !subFrame });
+    f.sendKey("ArrowDown", 36);
+    assert.equal(f.measurer.latest().y, boxTop + lineH, `subFrame=${subFrame}: Shift tap leaves goalX untouched -> end of row 2`);
+    assert.equal(f.measurer.latest().x, boxLeft + 251.6);
+
+    // Row 3: ArrowUp -> end of row 1, Cmd+C (moves nothing), ArrowDown -> end of row 2 (251.6).
+    f.sendKey("ArrowUp", 9, { flush: !subFrame });
+    f.sendKey("c", null, { metaKey: true });
+    f.sendKey("ArrowDown", 36);
+    assert.equal(f.measurer.latest().y, boxTop + lineH, `subFrame=${subFrame}: ArrowUp, Cmd+C, ArrowDown -> end of row 2`);
+    assert.equal(f.measurer.latest().x, boxLeft + 251.6);
+
+    // Click on the caret's own place during a vertical run leaves goalX alone too:
+    f.sendKey("ArrowUp", 9);
+    f.clickAt(9, boxTop + lineH * 0.5); // click on row 1 end (caret's own place)
+    f.sendKey("ArrowDown", 36);
+    assert.equal(f.measurer.latest().y, boxTop + lineH, `subFrame=${subFrame}: click on caret's own place leaves goalX untouched -> end of row 2`);
+    assert.equal(f.measurer.latest().x, boxLeft + 251.6);
+
+    // Additional truth-r6 sequence: line-start then line-end in the short row, then ArrowDown -> row 2 at short row's end x (65.0).
+    f.sendKey("ArrowUp", 9, { flush: !subFrame });
+    f.sendKey("ArrowLeft", 0, { metaKey: true, flush: !subFrame });
+    f.sendKey("ArrowRight", 9, { metaKey: true, flush: !subFrame });
+    f.sendKey("ArrowDown", 16);
+    assert.equal(f.measurer.latest().y, boxTop + lineH, `subFrame=${subFrame}: Home+End in short row, ArrowDown -> row 2`);
+    assert.equal(f.measurer.latest().x, boxLeft + 65.0);
+
+    // ArrowDown again -> row 3 at the same x (66.4).
+    f.sendKey("ArrowDown", 44);
+    assert.equal(f.measurer.latest().y, boxTop + lineH * 2, `subFrame=${subFrame}: ArrowDown again -> row 3`);
+    assert.equal(f.measurer.latest().x, boxLeft + 66.4);
+
+    // Two ArrowUp back to row 1 -> row 1 end (64.6).
+    f.sendKey("ArrowUp", 16, { flush: !subFrame });
+    f.sendKey("ArrowUp", 9);
+    assert.equal(f.measurer.latest().y, boxTop, `subFrame=${subFrame}: two ArrowUp back to row 1 -> row 1 end`);
+    assert.equal(f.measurer.latest().x, boxLeft + 64.6);
+
+    // ArrowLeft and ArrowRight, then ArrowDown -> ArrowRight lands at start of row 2, so ArrowDown goes to start of row 3 (x 0).
+    f.sendKey("ArrowLeft", 8, { flush: !subFrame });
+    f.sendKey("ArrowRight", 9, { flush: !subFrame });
+    f.sendKey("ArrowDown", 36);
+    assert.equal(f.measurer.latest().y, boxTop + lineH * 2, `subFrame=${subFrame}: ArrowLeft+ArrowRight resets goalX -> start of row 3`);
+    assert.equal(f.measurer.latest().x, boxLeft);
+
+    f.lite.dispose();
+  }
+
+  // --- Table row 4 (B2): from left edge ArrowDown 6x (clamps to EOF 86, x=62.8), no-op line-end, ArrowUp, ArrowUp -> row 3 start, row 2 start ---
+  {
+    const f = makeTruthFixture({ text: textB, rows: rowsB, fieldHeight: lineH * 7 });
+    f.sendKey("ArrowDown", 9);
+    f.sendKey("ArrowDown", 36);
+    f.sendKey("ArrowDown", 78);
+    f.sendKey("ArrowDown", 86); // clamped to EOF (row 4, x 62.8) — keeps goalX = 0!
+    f.sendKey("ArrowDown", null); // already at EOF
+    f.sendKey("ArrowDown", null); // already at EOF
+    assert.equal(f.measurer.latest().x, boxLeft + 62.8);
+    f.sendKey("ArrowRight", null, { metaKey: true }); // line-end at EOF moves nothing!
+    f.sendKey("ArrowUp", 36);
+    assert.equal(f.measurer.latest().y, boxTop + lineH * 2, "B2: first ArrowUp lands on start of row 3");
+    assert.equal(f.measurer.latest().x, boxLeft);
+    f.sendKey("ArrowUp", 9);
+    assert.equal(f.measurer.latest().y, boxTop + lineH, "B2: second ArrowUp keeps goalX=0 -> start of row 2 (NOT end of row 1)");
+    assert.equal(f.measurer.latest().x, boxLeft);
+    f.lite.dispose();
+  }
+
+  // --- Two ArrowDown presses with no frame between, from start of row 1 (A sequence from truth-r6.md) ---
+  {
+    const f = makeTruthFixture({ text: sentence, rows: rowsC.slice(0, 4), fieldHeight: lineH * 7 });
+    f.sendKey("ArrowDown", 35, { flush: false });
+    f.sendKey("ArrowDown", 69, { flush: true });
+    assert.equal(f.measurer.latest().y, boxTop + lineH * 2, "two ArrowDown with no frame between -> start of row 3");
+    assert.equal(f.measurer.latest().x, boxLeft);
+    f.sendKey("ArrowDown", 100);
+    assert.equal(f.measurer.latest().y, boxTop + lineH * 3, "one more ArrowDown -> start of row 4");
+    assert.equal(f.measurer.latest().x, boxLeft);
+    f.lite.dispose();
+  }
+
+  // --- Table row 5 (C, scrolling field): 5 ArrowDown along left edge to EOF, no-op line-end, 4 ArrowUp -> start of each row ---
+  {
+    const f = makeTruthFixture({ text: textC, rows: rowsC, fieldHeight: lineH * 3 });
+    // Start at row 5 start (pos 164, scrolled so row 5 is visible at top) and move down along left edge:
+    f.block.scrollTop = lineH * 5;
+    f.clickAt(164, boxTop + lineH * 0.5);
+    assert.equal(f.measurer.latest().x, boxLeft);
+
+    f.sendKey("ArrowDown", 198, { scrollTop: lineH * 5 });
+    assert.equal(f.measurer.latest().x, boxLeft, "C: ArrowDown 1 stays at left edge");
+    f.sendKey("ArrowDown", 229, { scrollTop: lineH * 5 });
+    assert.equal(f.measurer.latest().x, boxLeft, "C: ArrowDown 2 stays at left edge");
+    f.sendKey("ArrowDown", 257, { scrollTop: lineH * 5 });
+    assert.equal(f.measurer.latest().x, boxLeft + 202.2, "C: ArrowDown 3 clamps to EOF");
+    f.sendKey("ArrowDown", null); // ArrowDown 4 (already at EOF)
+    f.sendKey("ArrowDown", null); // ArrowDown 5 (already at EOF)
+    f.sendKey("ArrowRight", null, { metaKey: true }); // no-op line-end at EOF
+
+    const upSteps = [
+      { pos: 198, row: 6, scrollTop: lineH * 5 },
+      { pos: 164, row: 5, scrollTop: lineH * 5 },
+      { pos: 133, row: 4, scrollTop: lineH * 4 },
+      { pos: 100, row: 3, scrollTop: lineH * 2 },
+    ];
+    for (let i = 0; i < upSteps.length; i += 1) {
+      const step = upSteps[i];
+      f.sendKey("ArrowUp", step.pos, { scrollTop: step.scrollTop });
+      assert.equal(f.measurer.latest().x, boxLeft, `C: ArrowUp ${i + 1} stays at start of row (goalX=0)`);
+      assert.equal(f.measurer.latest().y, boxTop + step.row * lineH - step.scrollTop, `C: ArrowUp ${i + 1} lands on row ${step.row}`);
+    }
+    // PageDown / PageUp that scroll without changing selection preserve downstream place and goalX:
+    f.sendKey("PageDown", null, { scrollTop: lineH * 5 });
+    f.sendKey("PageUp", null, { scrollTop: lineH * 2 });
+    assert.equal(f.measurer.latest().x, boxLeft, "C: PageUp after PageDown stays at start of row");
+    assert.equal(f.measurer.latest().y, boxTop + 3 * lineH - lineH * 2);
+
+    f.lite.dispose();
+  }
+
+  // --- Reviewer R5 held no-op key followed by script selection comes out as "no key" (downstream) ---
+  {
+    const f = makeTruthFixture({ text: textB, rows: rowsB, fieldHeight: lineH * 7 });
+    f.block.selectionStart = 86;
+    f.block.selectionEnd = 86;
+    f.env.fireDoc("selectionchange", {});
+    f.flushFrame();
+    // Hold End at EOF (moves nothing, no keyup), wait 20ms, then script sets selection to boundary 9:
+    f.sendKey("End", null, { flush: false, keyup: false });
+    f.advance(20);
+    f.block.selectionStart = 9;
+    f.block.selectionEnd = 9;
+    f.env.fireDoc("selectionchange", {});
+    f.flushFrame();
+    assert.equal(f.measurer.latest().y, boxTop + lineH, "held no-op key + script selection lands downstream as no-key");
+    assert.equal(f.measurer.latest().x, boxLeft);
+    f.lite.dispose();
+  }
+});

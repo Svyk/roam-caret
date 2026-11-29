@@ -1505,12 +1505,15 @@ test("R3-Item1: soft-wrapped start-aligned and aligned textareas wrap identicall
     if (align === "left" || align === "start") sim.resetStats();
     const downFromLeft = measurer.measure(field, { affinity: { mode: "down", goalX: row2StartLocal } });
     assert.equal(downFromLeft.y, boxTop + 2 * lineH, `${align}: down with goalX at start picks Row 2 start`);
+    assert.equal(downFromLeft.markerLeft, downFromLeft.x - boxLeft, `${align}: downstream markerLeft is the drawn place`);
     if (align === "left" || align === "start") {
       assert.equal(sim.stats().rangeRectReads, 0, `${align}: downstream on inline path takes 0 Range reads`);
     }
     // (b) down with goalX at right end -> upstream (Row 1 end).
     const downFromRight = measurer.measure(field, { affinity: { mode: "down", goalX: contentW } });
     assert.equal(downFromRight.y, boxTop + lineH, `${align}: down with goalX at right picks Row 1 end`);
+    assert.equal(downFromRight.markerLeft, downFromRight.x - boxLeft, `${align}: upstream markerLeft is the end-of-row drawn place`);
+    assert.ok(downFromRight.markerLeft > downFromLeft.markerLeft, `${align}: upstream end-of-row markerLeft > downstream row-start markerLeft`);
     // (c) up with goalX at right end -> upstream (Row 1 end).
     const upFromRight = measurer.measure(field, { affinity: { mode: "up", goalX: contentW } });
     assert.equal(upFromRight.y, boxTop + lineH, `${align}: up with goalX at right picks Row 1 end`);

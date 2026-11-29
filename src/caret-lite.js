@@ -1333,12 +1333,16 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   const nav = windowRef?.navigator || globalThis.navigator;
   const isMac = /Mac|iPhone|iPad|iPod/i.test(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
   // Soft-wrap affinity tracking: reused mutable records, zero per-key allocation.
-  const goalColumn = { el: null, len: -1, x: NaN, pos: -1, inRun: false };
+  const goalColumn = { el: null, len: -1, x: NaN };
+  const lastDrawn = { el: null, len: -1, pos: -1, x: NaN };
   const pointerHint = { active: false, el: null, clientY: 0, pressed: false };
   const savedUpstream = { el: null, pos: -1, len: -1 };
   const affinitySpec = { mode: "", clientY: NaN, goalX: NaN };
   const affinityMeasureOpts = { verified: true, affinity: null };
   let lastKeyKind = "";
+  let lastKeyAt = 0;
+  let lastKeyMatched = false;
+  let selectionChangedSinceMeasure = false;
   // One document query per focus change, never per key. Re-read only while
   // blocked by the palette so an unobserved unmount still recovers.
   const readPaletteOpen = () => !!documentRef.querySelector?.(COMMAND_PALETTE_SELECTOR);
@@ -1381,21 +1385,30 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
 
   const clearLastKeyKind = () => {
     lastKeyKind = "";
+    lastKeyAt = 0;
+    lastKeyMatched = false;
   };
 
   const clearGoalColumn = () => {
     goalColumn.el = null;
     goalColumn.len = -1;
     goalColumn.x = NaN;
-    goalColumn.pos = -1;
-    goalColumn.inRun = false;
+  };
+
+  const clearLastDrawn = () => {
+    lastDrawn.el = null;
+    lastDrawn.len = -1;
+    lastDrawn.pos = -1;
+    lastDrawn.x = NaN;
   };
 
   const clearWrapAffinity = () => {
     clearGoalColumn();
+    clearLastDrawn();
     clearPointerHint();
     clearSavedUpstream();
     clearLastKeyKind();
+    selectionChangedSinceMeasure = false;
   };
 
   const isSavedUpstreamFor = (el, pos, len) =>
@@ -1792,8 +1805,16 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     follow(target);
     const curLen = target.value?.length ?? -1;
     const curPos = target.selectionStart ?? -1;
-    const keyKind = lastKeyKind;
-    lastKeyKind = "";
+    const hadDrawnForField = lastDrawn.el === target && lastDrawn.len === curLen && Number.isFinite(lastDrawn.x);
+    const prevDrawnX = hadDrawnForField ? lastDrawn.x : NaN;
+    const changed =
+      lastDrawn.el !== target
+      || curLen !== lastDrawn.len
+      || curPos !== lastDrawn.pos
+      || selectionChangedSinceMeasure;
+    selectionChangedSinceMeasure = false;
+    const keyKind = changed ? lastKeyKind : "";
+    if (changed) clearLastKeyKind();
     const hasPointer = pointerHint.active && pointerHint.el === target && !keyKind;
     const pointerY = pointerHint.clientY;
     if (keyKind) {
@@ -1804,6 +1825,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     } else if (!pointerHint.pressed && pointerHint.el === target) {
       clearPointerHint();
     }
+    const isVerticalKey = keyKind === "up" || keyKind === "down";
     let measureOpts = VERIFIED_MEASURE_OPTS;
     if (hasPointer) {
       affinitySpec.mode = "pointer";
@@ -1815,17 +1837,20 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       if (keyKind === "line-end") {
         affinityMeasureOpts.affinity = UPSTREAM_AFFINITY;
         measureOpts = affinityMeasureOpts;
-      } else if (
-        (keyKind === "up" || keyKind === "down")
-        && goalColumn.el === target
-        && goalColumn.len === curLen
-        && Number.isFinite(goalColumn.x)
-      ) {
-        affinitySpec.mode = keyKind;
-        affinitySpec.clientY = NaN;
-        affinitySpec.goalX = goalColumn.x;
-        affinityMeasureOpts.affinity = affinitySpec;
-        measureOpts = affinityMeasureOpts;
+      } else if (isVerticalKey) {
+        const hasGoal = goalColumn.el === target && goalColumn.len === curLen && Number.isFinite(goalColumn.x);
+        if (!hasGoal && hadDrawnForField) {
+          goalColumn.el = target;
+          goalColumn.len = curLen;
+          goalColumn.x = prevDrawnX;
+        }
+        if (goalColumn.el === target && goalColumn.len === curLen && Number.isFinite(goalColumn.x)) {
+          affinitySpec.mode = keyKind;
+          affinitySpec.clientY = NaN;
+          affinitySpec.goalX = goalColumn.x;
+          affinityMeasureOpts.affinity = affinitySpec;
+          measureOpts = affinityMeasureOpts;
+        }
       }
     } else if (isSavedUpstreamFor(target, curPos, curLen)) {
       affinityMeasureOpts.affinity = UPSTREAM_AFFINITY;
@@ -1839,27 +1864,20 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (rect) {
       const placedPos = rect.pos ?? curPos;
       const placedX = Number.isFinite(rect.markerLeft) ? rect.markerLeft : NaN;
-      const isVerticalKey = keyKind === "up" || keyKind === "down";
-      const keepGoal =
-        (isVerticalKey && goalColumn.el === target && goalColumn.len === curLen && Number.isFinite(goalColumn.x))
-        || (!isVerticalKey && !keyKind && !hasPointer
-          && goalColumn.inRun
-          && goalColumn.el === target
-          && goalColumn.len === curLen
-          && goalColumn.pos === placedPos
-          && Number.isFinite(goalColumn.x));
-      if (keepGoal) {
-        goalColumn.pos = placedPos;
-        goalColumn.inRun = true;
-      } else if (isVerticalKey) {
+      if (changed) {
+        if (!isVerticalKey) clearGoalColumn();
+      } else if (
+        hasPointer
+        && Number.isFinite(prevDrawnX)
+        && Number.isFinite(placedX)
+        && Math.abs(placedX - prevDrawnX) > 0.5
+      ) {
         clearGoalColumn();
-      } else {
-        goalColumn.el = target;
-        goalColumn.len = curLen;
-        goalColumn.x = placedX;
-        goalColumn.pos = placedPos;
-        goalColumn.inRun = false;
       }
+      lastDrawn.el = target;
+      lastDrawn.len = curLen;
+      lastDrawn.pos = placedPos;
+      lastDrawn.x = placedX;
       if (rect.wrapAffinity === "upstream") {
         savedUpstream.el = target;
         savedUpstream.pos = placedPos;
@@ -1869,6 +1887,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       }
     } else {
       clearGoalColumn();
+      clearLastDrawn();
       if (savedUpstream.el !== null) clearSavedUpstream();
     }
     lastMeasuredRect = rect || null;
@@ -2347,11 +2366,13 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
   };
 
   // Passive capture keydown: records only the navigation key kind into one
-  // variable when a caret host is active. No DOM read, no call, no allocation.
+  // variable when a caret host is active. No DOM read, no call, no allocation
+  // on typing; flushes a pending unmeasured move only when a key changes kind
+  // across a vertical/line-end boundary before rAF.
   const onKeyDown = (event) => {
     if (!active || composing) return;
     if (event.isComposing) {
-      lastKeyKind = "";
+      clearLastKeyKind();
       return;
     }
     const key = event.key;
@@ -2359,29 +2380,46 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     const ctrl = event.ctrlKey;
     const alt = event.altKey;
     const shift = event.shiftKey;
+    let nextKind;
     if (key === "End" && !meta && !ctrl && !alt) {
-      lastKeyKind = "line-end";
+      nextKind = "line-end";
     } else if (key === "Home" && !meta && !ctrl && !alt) {
-      lastKeyKind = "line-start";
+      nextKind = "line-start";
     } else if (
       isMac
       && ((meta && !ctrl && !alt && key === "ArrowRight")
         || (ctrl && !meta && !alt && !shift && (key === "e" || key === "E")))
     ) {
-      lastKeyKind = "line-end";
+      nextKind = "line-end";
     } else if (
       isMac
       && ((meta && !ctrl && !alt && key === "ArrowLeft")
         || (ctrl && !meta && !alt && !shift && (key === "a" || key === "A")))
     ) {
-      lastKeyKind = "line-start";
+      nextKind = "line-start";
     } else if ((key === "ArrowUp" || key === "PageUp") && !meta && !ctrl && !alt) {
-      lastKeyKind = "up";
+      nextKind = "up";
     } else if ((key === "ArrowDown" || key === "PageDown") && !meta && !ctrl && !alt) {
-      lastKeyKind = "down";
+      nextKind = "down";
     } else {
-      lastKeyKind = "other";
+      nextKind = "other";
     }
+    if (frame && dirty && lastKeyKind !== nextKind) {
+      const wasVertical = lastKeyKind === "up" || lastKeyKind === "down";
+      const isVertical = nextKind === "up" || nextKind === "down";
+      if ((wasVertical && !isVertical) || (!wasVertical && isVertical) || lastKeyKind === "line-end") {
+        const target = documentRef.activeElement;
+        const targetMoved =
+          selectionChangedSinceMeasure
+          || (target === lastDrawn.el
+            && ((target.selectionStart ?? -1) !== lastDrawn.pos
+              || (target.value?.length ?? -1) !== lastDrawn.len));
+        if (targetMoved) flushPending();
+      }
+    }
+    lastKeyKind = nextKind;
+    lastKeyAt = nextKind !== "other" ? clock() : 0;
+    lastKeyMatched = false;
   };
 
   const onInput = (event) => {
@@ -2440,17 +2478,42 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     if (type === "selectionchange") {
       if (target && hasRangeSelection(target)) {
         clearWrapAffinity();
-      } else if (
-        savedUpstream.el !== null
-        && (!target
-          || target !== savedUpstream.el
-          || (target.selectionStart ?? -1) !== savedUpstream.pos
-          || (target.value?.length ?? -1) !== savedUpstream.len)
-      ) {
-        clearSavedUpstream();
+      } else {
+        const posChanged =
+          !target
+          || lastDrawn.el !== target
+          || (target.selectionStart ?? -1) !== lastDrawn.pos
+          || (target.value?.length ?? -1) !== lastDrawn.len;
+        if (posChanged && target && lastDrawn.el === target) {
+          selectionChangedSinceMeasure = true;
+        }
+        if (lastKeyKind) {
+          if (!lastKeyMatched && lastKeyAt && clock() - lastKeyAt >= 16) {
+            clearLastKeyKind();
+          } else if (posChanged) {
+            lastKeyMatched = true;
+          }
+        }
+        if (
+          savedUpstream.el !== null
+          && (!target
+            || target !== savedUpstream.el
+            || (target.selectionStart ?? -1) !== savedUpstream.pos
+            || (target.value?.length ?? -1) !== savedUpstream.len)
+        ) {
+          clearSavedUpstream();
+        }
       }
     } else if (type === "keyup") {
       clearPointerHint();
+      if (
+        target
+        && lastDrawn.el === target
+        && ((target.selectionStart ?? -1) !== lastDrawn.pos
+          || (target.value?.length ?? -1) !== lastDrawn.len)
+      ) {
+        selectionChangedSinceMeasure = true;
+      }
     } else if (type === "mouseup") {
       const pressedEl = pointerHint.el;
       if (
@@ -2478,6 +2541,9 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     }
 
     if (frame && dirty) {
+      if (type === "keyup" && !selectionChangedSinceMeasure && target === lastEl && sameTargetSig(target)) {
+        clearLastKeyKind();
+      }
       framePing = true;
       return;
     }
@@ -2486,13 +2552,6 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         clearPointerHint();
       }
       if (type === "keyup") {
-        if (lastKeyKind && lastKeyKind !== "up" && lastKeyKind !== "down" && goalColumn.inRun) {
-          const latest = measurer.latest?.();
-          if (latest && latest.el === target && Number.isFinite(latest.markerLeft)) {
-            goalColumn.x = latest.markerLeft;
-          }
-          goalColumn.inRun = false;
-        }
         clearLastKeyKind();
       }
       if (type === "mouseup" && target === active) painter.restartBlink?.();
@@ -2556,13 +2615,6 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       hit = src;
     }
     if (hit && typeof event?.clientY === "number") {
-      if (hit === target && goalColumn.inRun) {
-        const latest = measurer.latest?.();
-        if (latest && latest.el === target && Number.isFinite(latest.markerLeft)) {
-          goalColumn.x = latest.markerLeft;
-        }
-        goalColumn.inRun = false;
-      }
       pointerHint.active = true;
       pointerHint.el = hit;
       pointerHint.clientY = event.clientY;
