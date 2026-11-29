@@ -1189,16 +1189,18 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
       if ("_clipChainFor" in engine) engine._clipChainFor = null;
     }
     const clip = engine.getClipRect(el);
-    if (engine._inFrame || engine.canvasRaf) {
-      engine._frameClip = clip;
-      engine._frameClipAt = typeof performance?.now === "function" ? performance.now() : Date.now();
-    }
+    engine._frameClip = clip;
+    engine._frameClipFor = el;
+    engine._frameClipAt = typeof performance?.now === "function" ? performance.now() : Date.now();
     return clip;
   };
 
   const hide = () => {
     const engine = typeof getEngine === "function" ? getEngine() : null;
-    if (engine && "_frameClip" in engine) engine._frameClip = undefined;
+    if (engine && "_frameClip" in engine) {
+      engine._frameClip = undefined;
+      engine._frameClipFor = null;
+    }
     measurer?.clear?.();
     topLayer.demote();
     const wrap = getWrap();
@@ -1253,6 +1255,10 @@ export function createCanvasPainter({ measurer, getEngine } = {}) {
     lastTarget = null;
     const engine = typeof getEngine === "function" ? getEngine() : null;
     if (engine && "_clipChainFor" in engine) engine._clipChainFor = null;
+    if (engine && "_frameClip" in engine) {
+      engine._frameClip = undefined;
+      engine._frameClipFor = null;
+    }
   };
 
   const isWindowUnfocused = () => {

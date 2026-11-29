@@ -1374,7 +1374,11 @@ function resolveClipChain(el2, fallbackDoc) {
 __name(resolveClipChain, "resolveClipChain");
 function getCaretClipRect(e, doc, targetEl) {
   const active = targetEl || (doc && doc.activeElement);
-  if (!active || active === doc?.body || (!targetEl && active === e._keyNonHost)) return null;
+  if (
+    !active
+    || active === doc?.body
+    || (!targetEl && (active === e._keyNonHost || (active.tagName && !isTextTarget(active))))
+  ) return null;
   const win = doc.defaultView || window;
   const vw = Number(win?.innerWidth);
   const { top: chromeTop, bottom: chromeBottom, topbarZ } = chromeInsets(e, doc);
@@ -1417,8 +1421,16 @@ function installWakeListeners(e) {
   const doc = e._doc || document;
   const win = doc.defaultView || window;
   const onActivity = /* @__PURE__ */ __name(() => e.markActivity(), "onActivity");
+  const onCaretKeyOrSel = /* @__PURE__ */ __name(() => {
+    if (e.lastActive || e.measurer?.latest?.()) {
+      e.markActivity();
+    } else if (e.torchEngineActive) {
+      e.wakeTorch();
+    }
+  }, "onCaretKeyOrSel");
   const onCaretActivity = /* @__PURE__ */ __name(() => {
     e._frameClip = undefined;
+    e._frameClipFor = null;
     if (e.lastActive || e.measurer?.latest?.()) {
       e.markActivity();
     } else if (e.torchEngineActive) {
@@ -1434,6 +1446,8 @@ function installWakeListeners(e) {
   const onFocusChange = /* @__PURE__ */ __name(() => {
     e._keyHost = null;
     e._keyNonHost = null;
+    e._frameClip = undefined;
+    e._frameClipFor = null;
     e._lastPrintableKey = "";
     e._lastPrintableKeyT = 0;
     e._lastPrintableKeyEl = null;
@@ -1485,11 +1499,17 @@ function installWakeListeners(e) {
   const onResize = /* @__PURE__ */ __name(() => {
     e._chromeCache = null;
     e._frameClip = undefined;
+    e._frameClipFor = null;
     e._lastWrapperRect = "";
     e._lastOverlayRect = "";
     resizeCanvas(e);
     e.markActivity();
   }, "onResize");
+  const onViewportResize = /* @__PURE__ */ __name(() => {
+    e._frameClip = undefined;
+    e._frameClipFor = null;
+    e.markActivity();
+  }, "onViewportResize");
   const bound = [];
   const on = /* @__PURE__ */ __name((target, type, fn, opts) => {
     if (!target) return;
@@ -1499,7 +1519,7 @@ function installWakeListeners(e) {
   const cap = { capture: true };
   const capPassive = { capture: true, passive: true };
   on(win, "keydown", onKeyDown, cap);
-  on(win, "keyup", onActivity, capPassive);
+  on(win, "keyup", onCaretKeyOrSel, capPassive);
   on(win, "pointerdown", onCaretActivity, capPassive);
   on(win, "pointerup", onCaretActivity, capPassive);
   on(win, "mouseup", onCaretActivity, capPassive);
@@ -1511,8 +1531,8 @@ function installWakeListeners(e) {
   on(win, "resize", onResize);
   on(win, "focus", onActivity);
   on(win, "blur", onActivity);
-  on(doc, "selectionchange", onActivity);
-  on(win.visualViewport, "resize", onActivity, { passive: true });
+  on(doc, "selectionchange", onCaretKeyOrSel);
+  on(win.visualViewport, "resize", onViewportResize, { passive: true });
   on(win.visualViewport, "scroll", onCaretActivity, { passive: true });
   return () => {
     for (const [target, type, fn, opts] of bound) {
@@ -1898,6 +1918,7 @@ var CursorEngine = class {
     this._beforeFrame = null;
     this._inFrame = false;
     this._frameClip = undefined;
+    this._frameClipFor = null;
     this._frameClipAt = 0;
     this._keyHost = null;
     this._keyNonHost = null;
@@ -2659,15 +2680,23 @@ var CursorEngine = class {
     this._suspendCleared = false;
     ensureCanvas(this);
     this._inFrame = true;
-    // Reuse a clip freshly read by the follower's flush right before this frame
-    // (e.g. selectionchange wake or settle); drop anything older than one frame.
-    if (this._frameClip !== undefined && performance.now() - (this._frameClipAt || 0) > 20) {
+    const doc = this._doc || document;
+    if (this._frameClip !== undefined && this._frameClipFor && this._frameClipFor !== doc?.activeElement) {
       this._frameClip = undefined;
+      this._frameClipFor = null;
     }
     try {
       this._beforeFrame?.();
-      const r = this._frameClip !== undefined ? this._frameClip : currentClipRect(this);
-      this._frameClip = undefined;
+      const activeEl = doc?.activeElement || null;
+      let r;
+      if (this._frameClip !== undefined && (!this._frameClipFor || this._frameClipFor === activeEl)) {
+        r = this._frameClip;
+      } else {
+        r = currentClipRect(this);
+        this._frameClip = r;
+        this._frameClipFor = activeEl;
+        this._frameClipAt = performance.now();
+      }
       if (r) {
         const prev = this._lastWrapperRect;
         this._clipTop = Math.round(r.top);
@@ -2692,7 +2721,6 @@ var CursorEngine = class {
       this.decideGear();
     } finally {
       this._inFrame = false;
-      this._frameClip = undefined;
     }
   }
   /** Pick this frame's gear and decide whether the draw can be skipped. */
@@ -2787,6 +2815,7 @@ var CursorEngine = class {
     this._beforeFrame = null;
     this._inFrame = false;
     this._frameClip = undefined;
+    this._frameClipFor = null;
     this._frameClipAt = 0;
     this._keyHost = null;
     this._keyNonHost = null;

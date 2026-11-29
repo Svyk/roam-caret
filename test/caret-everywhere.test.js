@@ -3925,7 +3925,7 @@ test("H2: per-key DOM call counts stay within budget in browser, lite, and canva
         assert.ok(counts.getBoundingClientRect <= 2, `lite: getBoundingClientRect (${counts.getBoundingClientRect}) <= 2`);
       } else {
         assert.equal(counts.elementFromPoint, 0, "canvas: elementFromPoint must be 0 on same line");
-        assert.ok(counts.getBoundingClientRect <= 6, `canvas: getBoundingClientRect (${counts.getBoundingClientRect}) <= 6`);
+        assert.ok(counts.getBoundingClientRect <= 2, `canvas: getBoundingClientRect (${counts.getBoundingClientRect}) <= 2`);
       }
 
       // R2-F1: typing in non-host fields (CodeMirror code block at depth 25 and Roam Grid cell)
@@ -3951,8 +3951,9 @@ test("H2: per-key DOM call counts stay within budget in browser, lite, and canva
       env.fireWin("keydown", { key: "x", target: cmContent });
       env.fireDoc("input", { target: cmContent, isTrusted: true });
       env.fireDoc("selectionchange", {});
-      runFrame();
+      env.fireWin("keyup", { key: "x", target: cmContent, isTrusted: true });
       env.fireDoc("keyup", { key: "x", target: cmContent, isTrusted: true });
+      runFrame();
       results[`${mode}:codeblock`] = { ...counts };
       assert.equal(counts.closest, 0, `${mode} codeblock: closest must be 0 per key`);
       assert.equal(counts.matches, 0, `${mode} codeblock: matches must be 0 per key`);
@@ -3960,6 +3961,7 @@ test("H2: per-key DOM call counts stay within budget in browser, lite, and canva
       assert.equal(counts.getAttribute, 0, `${mode} codeblock: getAttribute must be 0 per key`);
       assert.equal(counts.getRootNode, 0, `${mode} codeblock: getRootNode must be 0 per key`);
       assert.equal(counts.elementFromPoint, 0, `${mode} codeblock: elementFromPoint must be 0 per key`);
+      assert.equal(counts.getBoundingClientRect, 0, `${mode} codeblock: getBoundingClientRect must be 0 per key`);
 
       const gridRoot = instrument(makeChainNode({ className: "rg-root", parent: env.body }));
       const gridCell = instrument(makeField({ tagName: "TEXTAREA", parent: gridRoot, doc: env.doc }));
@@ -3982,8 +3984,9 @@ test("H2: per-key DOM call counts stay within budget in browser, lite, and canva
       gridCell.selectionEnd = 5;
       env.fireDoc("input", { target: gridCell, isTrusted: true });
       env.fireDoc("selectionchange", {});
-      runFrame();
+      env.fireWin("keyup", { key: "2", target: gridCell, isTrusted: true });
       env.fireDoc("keyup", { key: "2", target: gridCell, isTrusted: true });
+      runFrame();
       results[`${mode}:grid`] = { ...counts };
       assert.equal(counts.closest, 0, `${mode} grid: closest must be 0 per key`);
       assert.equal(counts.matches, 0, `${mode} grid: matches must be 0 per key`);
@@ -3991,6 +3994,7 @@ test("H2: per-key DOM call counts stay within budget in browser, lite, and canva
       assert.equal(counts.getAttribute, 0, `${mode} grid: getAttribute must be 0 per key`);
       assert.equal(counts.getRootNode, 0, `${mode} grid: getRootNode must be 0 per key`);
       assert.equal(counts.elementFromPoint, 0, `${mode} grid: elementFromPoint must be 0 per key`);
+      assert.equal(counts.getBoundingClientRect, 0, `${mode} grid: getBoundingClientRect must be 0 per key`);
 
       ctrl.dispose();
       engine?.stop();
@@ -4474,5 +4478,191 @@ test("R4-1a: hit test reuses cached result while typing on one line and re-reads
     assert.equal(shown(), true, `${mode}: recovers when cover removed without a key`);
 
     ctrl.dispose();
+  }
+});
+
+test("R4-1c: canvas mode reads clip chain only before style writes, reuses it across smooth frames, and does 0 getBoundingClientRect in non-host fields", () => {
+  const env = createFakeEnv();
+  let nowMs = 1000;
+  const origNow = performance.now;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCaf = globalThis.cancelAnimationFrame;
+
+  let nextId = 1;
+  const queue = new Map();
+  const cancelled = new Set();
+  const enqueue = (fn) => {
+    const id = nextId++;
+    queue.set(id, fn);
+    return id;
+  };
+  const cancel = (id) => {
+    queue.delete(id);
+    cancelled.add(id);
+  };
+  const runOneFrame = (stepMs = 16) => {
+    nowMs += stepMs;
+    const entries = [...queue.entries()];
+    queue.clear();
+    cancelled.clear();
+    for (const [id, fn] of entries) {
+      if (!cancelled.has(id)) fn();
+    }
+  };
+
+  env.win.requestAnimationFrame = enqueue;
+  env.win.cancelAnimationFrame = cancel;
+  env.win.performance = { now: () => nowMs };
+  globalThis.requestAnimationFrame = enqueue;
+  globalThis.cancelAnimationFrame = cancel;
+  performance.now = () => nowMs;
+
+  let scrollerReads = 0;
+  let readsAfterWrite = 0;
+  let wroteThisFrame = false;
+  let scrollerTop = 45;
+  const scroller = makeChainNode({
+    className: "roam-article",
+    parent: env.body,
+    box: { left: 0, top: 45, right: 1000, bottom: 700, width: 1000, height: 655 },
+  });
+  scroller.getBoundingClientRect = () => {
+    scrollerReads += 1;
+    if (wroteThisFrame) readsAfterWrite += 1;
+    return { left: 0, top: scrollerTop, right: 1000, bottom: 700, width: 1000, height: 700 - scrollerTop };
+  };
+  env.styles.set(scroller, { position: "relative", zIndex: "auto", overflowX: "auto", overflowY: "auto" });
+
+  const block = makeField({
+    tagName: "TEXTAREA",
+    className: "rm-block__input",
+    parent: scroller,
+    doc: env.doc,
+    box: { left: 100, top: 100, width: 400, height: 40 },
+  });
+  block.value = "a";
+  block.selectionStart = 1;
+  block.selectionEnd = 1;
+
+  const subs = new Set();
+  let latestRect = null;
+  const measurer = {
+    measure(el) {
+      const b = el.getBoundingClientRect();
+      const rect = {
+        x: b.left + (el.selectionStart || 0) * 12,
+        y: b.top + 8,
+        width: 8,
+        height: 19,
+        visible: true,
+        glyph: "",
+        color: "rgb(225, 232, 237)",
+        fontSize: "14px",
+        fontFamily: "Inter",
+        box: b,
+        el,
+        pos: el.selectionStart ?? 0,
+      };
+      latestRect = rect;
+      for (const fn of subs) fn(rect);
+      return rect;
+    },
+    latest() { return latestRect; },
+    clear() { latestRect = null; for (const fn of subs) fn(null); },
+    subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
+    invalidate() {},
+  };
+
+  const engine = new CursorEngine({
+    settings: { ...DEFAULTS, cursorStyle: "Box", smoothEnabled: true, ghostEnabled: true, blinkingEnabled: false },
+    doc: env.doc,
+    measurer,
+  });
+
+  try {
+    const follower = installCanvasCaret({
+      doc: env.doc,
+      win: env.win,
+      measurer,
+      getSettings: () => engine.settings,
+      getEngine: () => engine,
+    });
+    engine.start();
+
+    // Observe wrapper style writes.
+    const origWrapStyle = engine.canvasWrapper.style;
+    engine.canvasWrapper.style = new Proxy(origWrapStyle, {
+      set(target, prop, value) {
+        wroteThisFrame = true;
+        target[prop] = value;
+        return true;
+      },
+    });
+
+    env.doc.activeElement = block;
+    env.fireDoc("focusin", { target: block });
+    env.fireWin("focusin", { target: block });
+    for (let i = 0; i < 6; i += 1) {
+      wroteThisFrame = false;
+      runOneFrame();
+    }
+
+    // Type a key and run the key frame + 4 smooth-animation frames:
+    // exactly 1 scroller clip read (before any style writes), and 0 on the 4 follow-up animation frames.
+    scrollerReads = 0;
+    readsAfterWrite = 0;
+    wroteThisFrame = false;
+    env.fireWin("keydown", { key: "b", target: block });
+    block.value = "ab";
+    block.selectionStart = 2;
+    block.selectionEnd = 2;
+    env.fireDoc("input", { target: block, isTrusted: true });
+    env.fireDoc("selectionchange", {});
+    env.fireWin("keyup", { key: "b", target: block, isTrusted: true });
+    runOneFrame();
+    assert.equal(scrollerReads, 1, "keystroke frame reads scroller clip chain once");
+    assert.equal(readsAfterWrite, 0, "no scroller clip read after wrapper style writes in the same frame");
+
+    for (let f = 0; f < 4; f += 1) {
+      wroteThisFrame = false;
+      runOneFrame();
+    }
+    assert.equal(scrollerReads, 1, "smooth animation frames between keys reuse cached clip with 0 extra reads");
+
+    // Scroll invalidates the cached clip so the next frame picks up the new clip top.
+    scrollerTop = 80;
+    env.fireWin("scroll", { target: scroller });
+    wroteThisFrame = false;
+    runOneFrame();
+    assert.equal(scrollerReads, 2, "scroll triggers 1 fresh clip read");
+    assert.equal(engine._clipTop, 80, "engine wrapper clip updates to scrolled scroller top");
+
+    // Non-host contenteditable field inside the scrolling container: 0 getBoundingClientRect calls per key.
+    const cm = makeChainNode({ tagName: "DIV", className: "cm-content", parent: scroller });
+    cm.isContentEditable = true;
+    cm.isConnected = true;
+    env.doc.activeElement = cm;
+    env.fireDoc("focusin", { target: cm });
+    env.fireWin("focusin", { target: cm });
+    runOneFrame();
+    runOneFrame();
+
+    scrollerReads = 0;
+    for (let i = 0; i < 10; i += 1) {
+      env.fireWin("keydown", { key: "x", target: cm });
+      env.fireDoc("input", { target: cm, isTrusted: true });
+      env.fireDoc("selectionchange", {});
+      env.fireWin("keyup", { key: "x", target: cm, isTrusted: true });
+      env.fireDoc("keyup", { key: "x", target: cm, isTrusted: true });
+      runOneFrame();
+    }
+    assert.equal(scrollerReads, 0, "canvas engine makes 0 getBoundingClientRect calls per key in a non-host field");
+
+    follower.dispose();
+    engine.stop();
+  } finally {
+    performance.now = origNow;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCaf;
   }
 });
