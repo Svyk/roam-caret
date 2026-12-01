@@ -1385,6 +1385,48 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     lastKeyKind = "";
   };
 
+  // A navigation key that moves nothing (Arrow Up on the first line) leaves its
+  // kind pending, and a script's later selection change would consume it. One
+  // zero-delay timeout forgets the kind when the selection provably did not
+  // change. One handle and one record are reused for every key.
+  const keyProbe = { el: null, start: -1, end: -1, len: -1, kind: "" };
+  let keyProbeTimer = null;
+
+  const cancelKeyProbe = () => {
+    if (keyProbeTimer === null) return;
+    const clear = typeof windowRef.clearTimeout === "function" ? windowRef.clearTimeout : globalThis.clearTimeout;
+    clear.call(windowRef, keyProbeTimer);
+    keyProbeTimer = null;
+    keyProbe.el = null;
+  };
+
+  const runKeyProbe = () => {
+    keyProbeTimer = null;
+    const el = keyProbe.el;
+    keyProbe.el = null;
+    if (disposed || !el || lastKeyKind !== keyProbe.kind) return;
+    if (
+      documentRef.activeElement === el
+      && el.selectionStart === keyProbe.start
+      && el.selectionEnd === keyProbe.end
+      && (el.value?.length ?? -1) === keyProbe.len
+    ) {
+      clearLastKeyKind();
+    }
+  };
+
+  const armKeyProbe = (el, kind) => {
+    cancelKeyProbe();
+    if (!el) return;
+    keyProbe.el = el;
+    keyProbe.start = el.selectionStart;
+    keyProbe.end = el.selectionEnd;
+    keyProbe.len = el.value?.length ?? -1;
+    keyProbe.kind = kind;
+    const set = typeof windowRef.setTimeout === "function" ? windowRef.setTimeout : globalThis.setTimeout;
+    keyProbeTimer = set.call(windowRef, runKeyProbe, 0);
+  };
+
   const clearGoalColumn = () => {
     goalColumn.el = null;
     goalColumn.len = -1;
@@ -1404,6 +1446,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     clearPointerHint();
     clearSavedUpstream();
     clearLastKeyKind();
+    cancelKeyProbe();
     selectionChangedSinceMeasure = false;
   };
 
@@ -2457,6 +2500,8 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       }
     }
     lastKeyKind = nextKind;
+    if (nextKind !== "other") armKeyProbe(documentRef.activeElement, nextKind);
+    else if (keyProbeTimer !== null) cancelKeyProbe();
   };
 
   const onInput = (event) => {

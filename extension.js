@@ -1,4 +1,4 @@
-/* Roam Caret v0.9.0 | MIT | generated; edit src/ */
+/* Roam Caret v0.9.1 | MIT | generated; edit src/ */
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __esm = (fn, res, err) => function __init() {
@@ -3864,6 +3864,35 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   const clearLastKeyKind = () => {
     lastKeyKind = "";
   };
+  const keyProbe = { el: null, start: -1, end: -1, len: -1, kind: "" };
+  let keyProbeTimer = null;
+  const cancelKeyProbe = () => {
+    if (keyProbeTimer === null) return;
+    const clear = typeof windowRef.clearTimeout === "function" ? windowRef.clearTimeout : globalThis.clearTimeout;
+    clear.call(windowRef, keyProbeTimer);
+    keyProbeTimer = null;
+    keyProbe.el = null;
+  };
+  const runKeyProbe = () => {
+    keyProbeTimer = null;
+    const el = keyProbe.el;
+    keyProbe.el = null;
+    if (disposed || !el || lastKeyKind !== keyProbe.kind) return;
+    if (documentRef.activeElement === el && el.selectionStart === keyProbe.start && el.selectionEnd === keyProbe.end && (el.value?.length ?? -1) === keyProbe.len) {
+      clearLastKeyKind();
+    }
+  };
+  const armKeyProbe = (el, kind) => {
+    cancelKeyProbe();
+    if (!el) return;
+    keyProbe.el = el;
+    keyProbe.start = el.selectionStart;
+    keyProbe.end = el.selectionEnd;
+    keyProbe.len = el.value?.length ?? -1;
+    keyProbe.kind = kind;
+    const set = typeof windowRef.setTimeout === "function" ? windowRef.setTimeout : globalThis.setTimeout;
+    keyProbeTimer = set.call(windowRef, runKeyProbe, 0);
+  };
   const clearGoalColumn = () => {
     goalColumn.el = null;
     goalColumn.len = -1;
@@ -3881,6 +3910,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     clearPointerHint();
     clearSavedUpstream();
     clearLastKeyKind();
+    cancelKeyProbe();
     selectionChangedSinceMeasure = false;
   };
   const isSavedUpstreamFor = (el, pos, len) => savedUpstream.el === el && savedUpstream.len === len && savedUpstream.pos === pos;
@@ -4766,6 +4796,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       }
     }
     lastKeyKind = nextKind;
+    if (nextKind !== "other") armKeyProbe(documentRef.activeElement, nextKind);
+    else if (keyProbeTimer !== null) cancelKeyProbe();
   };
   const onInput = (event) => {
     noteUserInput(event);
@@ -9285,7 +9317,7 @@ function installCaretExtensionTools(win, registration) {
 
 // src/extension.js
 init_theme();
-var VERSION = "0.9.0";
+var VERSION = "0.9.1";
 var CANVAS_Z_INDEX = 40;
 var VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
 var DIAG_FLAG = "__ROAM_CARET_DIAG";

@@ -4,6 +4,14 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-01
+
+### Fixed
+- A navigation key held where it cannot move the caret (Arrow Up on the first line, Cmd+Left already at the line start), followed by a script that sets the selection before the key is released, no longer counts as that key's move. At a wrapped line the caret could be drawn at the end of the line above instead of the start of the line. The extension now forgets the key as soon as the browser has had its turn and the selection has not changed.
+
+### Known limits
+- A caret that lands directly on a tall fallback glyph (some emoji and symbols) can sit about 2 px higher or lower than the browser's.
+
 ## [0.9.0] - 2026-11-29
 
 ### Added
@@ -39,7 +47,6 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 - Turning Roam Caret off removes its hidden measuring copy from the page. Running "Diagnose caret" and unloading within five seconds no longer leaves a listener behind.
 
 ### Known limits
-- A navigation key held where it cannot move the caret, followed by a script that sets the selection before the key is released, is treated as that key's move. At a wrapped line the caret can then be drawn at the end of the line above instead of the start of the line.
 - A caret that lands directly on a tall fallback glyph (some emoji and symbols) can sit about 2 px higher or lower than the browser's.
 
 ## [0.8.0] - 2026-11-29

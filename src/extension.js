@@ -40,7 +40,7 @@ import { renderStudio, STUDIO_CSS } from "./studio.js";
 import { createCaretExtensionTools, installCaretExtensionTools } from "./ai-tools.js";
 import { isRoamDark } from "./theme.js";
 
-export const VERSION = "0.9.0";
+export const VERSION = "0.9.1";
 const CANVAS_Z_INDEX = 40; // PROVISIONAL
 const VERSION_FLAG = "__ROAM_CURSOR_SMITH_VERSION";
 const DIAG_FLAG = "__ROAM_CARET_DIAG";

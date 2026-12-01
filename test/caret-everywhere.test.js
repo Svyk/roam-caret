@@ -6798,3 +6798,109 @@ test("R7-3 (R6-F2): reapplyClip measures when index or text length changed, and 
     }
   }
 });
+
+function keyProbeEnv() {
+  const env = createFakeEnv();
+  const raf = rafQueue(env.win);
+  const timers = new Map();
+  let nextId = 1;
+  let cleared = 0;
+  env.win.setTimeout = (fn, ms) => {
+    assert.equal(ms, 0, "key probe uses a zero-delay timeout");
+    timers.set(nextId, fn);
+    return nextId++;
+  };
+  env.win.clearTimeout = (id) => {
+    if (timers.delete(id)) cleared += 1;
+  };
+  const modes = [];
+  const measurer = {
+    measure(el, opts) {
+      modes.push(opts?.affinity?.mode ?? "none");
+      const box = el.getBoundingClientRect();
+      return {
+        x: box.left, y: box.top, width: 8, height: 20, visible: true, glyph: "a",
+        color: "rgb(225, 232, 237)", fontSize: "14px", fontFamily: "Inter",
+        box, el, pos: el.selectionStart ?? 0, markerLeft: 0, markerTop: 0, wrapAffinity: null,
+      };
+    },
+    latest() { return null; },
+    clear() {},
+    subscribe() { return () => {}; },
+    invalidate() {},
+  };
+  const settings = { ...DEFAULTS, cursorStyle: "Box", hideNativeCaret: true };
+  const lite = installLiteCaret({ doc: env.doc, win: env.win, measurer, getSettings: () => settings });
+  const block = makeField({
+    tagName: "TEXTAREA", className: "rm-block__input", parent: env.body, doc: env.doc,
+    box: { left: 100, top: 100, width: 120, height: 100 },
+  });
+  block.value = "alpha bravo seventeen huge caterpillars crawl";
+  block.selectionStart = 12;
+  block.selectionEnd = 12;
+  env.doc.activeElement = block;
+  env.fireDoc("focusin", { target: block });
+  raf.flush();
+  return {
+    env, raf, lite, block, modes, timers,
+    get cleared() { return cleared; },
+    runTimers() {
+      const run = [...timers.values()];
+      timers.clear();
+      run.forEach((fn) => fn());
+    },
+    key(key, extra = {}) {
+      env.fireDoc("keydown", { key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, ...extra });
+    },
+    select(pos) {
+      block.selectionStart = pos;
+      block.selectionEnd = pos;
+      env.fireDoc("selectionchange", {});
+      raf.flush();
+    },
+  };
+}
+
+test("0.9.1: a held navigation key that moves nothing does not tag a later script selection", () => {
+  const t = keyProbeEnv();
+  t.modes.length = 0;
+  t.key("ArrowUp");
+  t.runTimers();
+  t.select(27);
+  assert.equal(t.modes.at(-1), "none", "a script selection after a no-move key is not treated as Arrow Up");
+  t.lite.dispose();
+});
+
+test("0.9.1: a navigation key that moves keeps its kind, before or after the timeout", () => {
+  for (const timeoutFirst of [false, true]) {
+    const t = keyProbeEnv();
+    t.modes.length = 0;
+    t.key("ArrowUp");
+    t.block.selectionStart = 27;
+    t.block.selectionEnd = 27;
+    if (timeoutFirst) t.runTimers();
+    t.env.fireDoc("selectionchange", {});
+    t.raf.flush();
+    assert.notEqual(t.modes.at(-1), "none", `timeoutFirst=${timeoutFirst}: key kind reaches the measure`);
+    if (!timeoutFirst) t.runTimers();
+    t.select(5);
+    assert.equal(t.modes.at(-1), "none", `timeoutFirst=${timeoutFirst}: kind is consumed once`);
+    t.lite.dispose();
+  }
+});
+
+test("0.9.1: repeated keydowns re-arm one timeout, typing arms none, dispose clears it", () => {
+  const t = keyProbeEnv();
+  t.key("ArrowUp");
+  t.key("ArrowUp");
+  t.key("ArrowUp");
+  assert.equal(t.timers.size, 1, "one pending timeout for a held key");
+  assert.equal(t.cleared, 2, "each repeat cancels the previous timeout");
+  t.runTimers();
+  t.key("a");
+  assert.equal(t.timers.size, 0, "typing arms no timeout");
+  t.key("ArrowDown");
+  assert.equal(t.timers.size, 1);
+  t.lite.dispose();
+  assert.equal(t.timers.size, 0, "dispose cancels the pending timeout");
+});
