@@ -1406,7 +1406,15 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
     keyProbe.el = null;
     // A move this key or an earlier same-kind key made is still unmeasured:
     // its kind belongs to that move, not to a later script selection.
-    if (disposed || !el || lastKeyKind !== keyProbe.kind || selectionChangedSinceMeasure) return;
+    if (disposed || !el || lastKeyKind !== keyProbe.kind) return;
+    // Covered by a panel or behind the palette: nothing is drawn, so the key's
+    // kind can only mislead the measure after the cover goes.
+    if (blockedTarget === el) {
+      clearLastKeyKind();
+      return;
+    }
+    // A field not drawn since focus has no measured position to compare with.
+    if (selectionChangedSinceMeasure || lastDrawn.el !== el) return;
     if (
       documentRef.activeElement === el
       && el.selectionStart === keyProbe.start
@@ -1805,6 +1813,10 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
       invalidateHitTest();
       clearPointerHint();
       clearLastKeyKind();
+      // Nothing is drawn while covered: forget the last drawn place so a key
+      // pressed now is not read as an unmeasured move. The goal column stays.
+      clearLastDrawn();
+      selectionChangedSinceMeasure = false;
       outcomes.record(target, "none", covered ? DIAG_REASONS.COVERED_PANEL : DIAG_REASONS.PALETTE_OPEN, documentRef);
       return;
     }
@@ -2497,7 +2509,7 @@ export function installCaretFollower({ doc, win, measurer, getSettings, recordTi
         const isVertical = nextKind === "up" || nextKind === "down";
         // Draw the pending move now when the two keys treat the goal column or
         // the end-of-row place differently. Same-kind repeats still share a frame.
-        if (wasVertical !== isVertical || pendingKind === "line-end") {
+        if (wasVertical !== isVertical || pendingKind === "line-end" || nextKind === "line-end") {
           schedule(false);
           flushPending();
         }

@@ -6929,3 +6929,53 @@ test("0.9.1: composition keydown cancels the pending key probe", () => {
   assert.equal(t.timers.size, 0, "an isComposing keydown cancels the probe");
   t.lite.dispose();
 });
+
+test("0.9.1: a no-move End after an unmeasured move of another kind flushes that move first", () => {
+  const t = keyProbeEnv();
+  t.modes.length = 0;
+  t.key("ArrowRight");
+  t.block.selectionStart = 45;
+  t.block.selectionEnd = 45;
+  t.key("End");
+  t.runTimers();
+  t.select(27);
+  assert.equal(t.modes.at(-1), "none", "the script selection is not read as End");
+  t.lite.dispose();
+});
+
+test("0.9.1: a key pressed while the field is covered does not tag the selection after the cover goes", () => {
+  const t = keyProbeEnv();
+  t.env.body.classList.add("bp3-overlay-open");
+  const portal = makeChainNode({ className: "bp3-portal", parent: t.env.body });
+  t.env.observers[0].cb([{ addedNodes: [portal], removedNodes: [] }]);
+  t.raf.flush();
+  t.block.selectionStart = 0;
+  t.block.selectionEnd = 0;
+  t.env.fireDoc("selectionchange", {});
+  t.raf.flush();
+  t.key("ArrowUp");
+  t.runTimers();
+  t.env.body.classList.remove("bp3-overlay-open");
+  t.modes.length = 0;
+  t.select(27);
+  assert.equal(t.modes.at(-1), "none", "the selection after the cover is not read as Arrow Up");
+  t.lite.dispose();
+});
+
+test("0.9.1: a move and a no-move repeat before the first frame after focus keep the move's kind", () => {
+  const t = keyProbeEnv();
+  t.block.selectionStart = 12;
+  t.block.selectionEnd = 12;
+  t.env.fireDoc("focusout", { target: t.block, relatedTarget: null });
+  t.env.fireDoc("focusin", { target: t.block });
+  t.modes.length = 0;
+  t.key("End");
+  t.block.selectionStart = 45;
+  t.block.selectionEnd = 45;
+  t.key("End");
+  t.runTimers();
+  t.env.fireDoc("selectionchange", {});
+  t.raf.flush();
+  assert.notEqual(t.modes.at(-1), "none", "the End move is measured as End");
+  t.lite.dispose();
+});

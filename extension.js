@@ -3877,7 +3877,12 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     keyProbeTimer = null;
     const el = keyProbe.el;
     keyProbe.el = null;
-    if (disposed || !el || lastKeyKind !== keyProbe.kind || selectionChangedSinceMeasure) return;
+    if (disposed || !el || lastKeyKind !== keyProbe.kind) return;
+    if (blockedTarget === el) {
+      clearLastKeyKind();
+      return;
+    }
+    if (selectionChangedSinceMeasure || lastDrawn.el !== el) return;
     if (documentRef.activeElement === el && el.selectionStart === keyProbe.start && el.selectionEnd === keyProbe.end && (el.value?.length ?? -1) === keyProbe.len) {
       clearLastKeyKind();
     }
@@ -4200,6 +4205,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       invalidateHitTest();
       clearPointerHint();
       clearLastKeyKind();
+      clearLastDrawn();
+      selectionChangedSinceMeasure = false;
       outcomes.record(target, "none", covered ? DIAG_REASONS.COVERED_PANEL : DIAG_REASONS.PALETTE_OPEN, documentRef);
       return;
     }
@@ -4789,7 +4796,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
       if (selectionChangedSinceMeasure && pendingKind !== nextKind) {
         const wasVertical = pendingKind === "up" || pendingKind === "down";
         const isVertical = nextKind === "up" || nextKind === "down";
-        if (wasVertical !== isVertical || pendingKind === "line-end") {
+        if (wasVertical !== isVertical || pendingKind === "line-end" || nextKind === "line-end") {
           schedule(false);
           flushPending();
         }
