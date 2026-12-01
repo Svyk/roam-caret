@@ -6904,3 +6904,28 @@ test("0.9.1: repeated keydowns re-arm one timeout, typing arms none, dispose cle
   t.lite.dispose();
   assert.equal(t.timers.size, 0, "dispose cancels the pending timeout");
 });
+
+test("0.9.1: a same-kind repeat that moves nothing keeps the unmeasured move's kind", () => {
+  for (const [key, extra] of [["ArrowUp", {}], ["ArrowDown", {}], ["End", {}]]) {
+    const t = keyProbeEnv();
+    t.modes.length = 0;
+    t.key(key, extra);
+    t.block.selectionStart = 27;
+    t.block.selectionEnd = 27;
+    t.key(key, extra);
+    t.runTimers();
+    t.env.fireDoc("selectionchange", {});
+    t.raf.flush();
+    assert.notEqual(t.modes.at(-1), "none", `${key}: the first key's move is measured with its kind`);
+    t.lite.dispose();
+  }
+});
+
+test("0.9.1: composition keydown cancels the pending key probe", () => {
+  const t = keyProbeEnv();
+  t.key("ArrowUp");
+  assert.equal(t.timers.size, 1);
+  t.key("Process", { isComposing: true });
+  assert.equal(t.timers.size, 0, "an isComposing keydown cancels the probe");
+  t.lite.dispose();
+});

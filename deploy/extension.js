@@ -3868,8 +3868,8 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
   let keyProbeTimer = null;
   const cancelKeyProbe = () => {
     if (keyProbeTimer === null) return;
-    const clear = typeof windowRef.clearTimeout === "function" ? windowRef.clearTimeout : globalThis.clearTimeout;
-    clear.call(windowRef, keyProbeTimer);
+    if (typeof windowRef.clearTimeout === "function") windowRef.clearTimeout(keyProbeTimer);
+    else globalThis.clearTimeout(keyProbeTimer);
     keyProbeTimer = null;
     keyProbe.el = null;
   };
@@ -3877,7 +3877,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     keyProbeTimer = null;
     const el = keyProbe.el;
     keyProbe.el = null;
-    if (disposed || !el || lastKeyKind !== keyProbe.kind) return;
+    if (disposed || !el || lastKeyKind !== keyProbe.kind || selectionChangedSinceMeasure) return;
     if (documentRef.activeElement === el && el.selectionStart === keyProbe.start && el.selectionEnd === keyProbe.end && (el.value?.length ?? -1) === keyProbe.len) {
       clearLastKeyKind();
     }
@@ -3890,8 +3890,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     keyProbe.end = el.selectionEnd;
     keyProbe.len = el.value?.length ?? -1;
     keyProbe.kind = kind;
-    const set = typeof windowRef.setTimeout === "function" ? windowRef.setTimeout : globalThis.setTimeout;
-    keyProbeTimer = set.call(windowRef, runKeyProbe, 0);
+    keyProbeTimer = typeof windowRef.setTimeout === "function" ? windowRef.setTimeout(runKeyProbe, 0) : globalThis.setTimeout(runKeyProbe, 0);
   };
   const clearGoalColumn = () => {
     goalColumn.el = null;
@@ -4757,6 +4756,7 @@ function installCaretFollower({ doc, win, measurer, getSettings, recordTiming, p
     if (!active || composing) return;
     if (event.isComposing) {
       clearLastKeyKind();
+      cancelKeyProbe();
       return;
     }
     const key = event.key;
